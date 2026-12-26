@@ -527,11 +527,12 @@ func TestCheckWebTypesStagedScriptBehavior(t *testing.T) {
 			}
 		}
 
-		mustWrite("internal/api/dto/items.go", "package dto\ntype Item struct{ Name string }\n")
+		const v1DTO = "package dto\ntype Item struct{ Name string }\n"
+		mustWrite("internal/api/dto/items.go", v1DTO)
 		mustWrite("internal/api/dto/items_test.go", "package dto\n")
 		mustWrite("README.md", "hello\n")
 		mustWrite("web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"web/src/types.generated.ts\"\n")
-		mustWrite("web/src/types.generated.ts", "// generated from items.go v1\n")
+		mustWrite("web/src/types.generated.ts", "// generated from:\n"+v1DTO)
 
 		runGit("add", ".")
 		runGit("commit", "-q", "-m", "init")
@@ -553,7 +554,8 @@ done
 re='output_path:[[:space:]]*"([^"]+)"'
 while IFS= read -r line; do
   if [[ "$line" =~ $re ]]; then
-    printf '%s\n' "$FAKE_TYGO_CONTENT" > "${BASH_REMATCH[1]}"
+    printf '// generated from:\n' > "${BASH_REMATCH[1]}"
+    cat internal/api/dto/items.go >> "${BASH_REMATCH[1]}"
   fi
 done < "$cfg"
 `
@@ -563,14 +565,11 @@ done < "$cfg"
 		return repoDir, fakeTygo, markerFile
 	}
 
-	runCheck := func(t *testing.T, repoDir, fakeTygo, markerFile, content string) (string, error) {
+	runCheck := func(t *testing.T, repoDir, fakeTygo, markerFile string) (string, error) {
 		t.Helper()
 		cmd := exec.Command("/bin/bash", scriptPath, fakeTygo)
 		cmd.Dir = repoDir
-		cmd.Env = append(cleanGitEnv(),
-			"FAKE_TYGO_MARKER="+markerFile,
-			"FAKE_TYGO_CONTENT="+content,
-		)
+		cmd.Env = append(cleanGitEnv(), "FAKE_TYGO_MARKER="+markerFile)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -592,12 +591,14 @@ done < "$cfg"
 		}
 	}
 
+	const v2DTO = "package dto\ntype Item struct{ SKU string }\n"
+
 	t.Run("skips without running tygo when only unrelated or dto test files are staged", func(t *testing.T) {
 		repoDir, fakeTygo, marker := initRepo(t)
 		stageFile(t, repoDir, "README.md", "updated\n")
 		stageFile(t, repoDir, "internal/api/dto/items_test.go", "package dto // test\n")
 
-		out, err := runCheck(t, repoDir, fakeTygo, marker, "// should not run")
+		out, err := runCheck(t, repoDir, fakeTygo, marker)
 		if err != nil {
 			t.Fatalf("expected skip success, got err=%v\n%s", err, out)
 		}
@@ -606,14 +607,21 @@ done < "$cfg"
 		}
 	})
 
-	t.Run("passes when staged DTO and staged generated types match", func(t *testing.T) {
+	t.Run("passes from staged snapshot even when unstaged working tree differs", func(t *testing.T) {
 		repoDir, fakeTygo, marker := initRepo(t)
-		stageFile(t, repoDir, "internal/api/dto/items.go", "package dto\ntype Item struct{ SKU string }\n")
-		stageFile(t, repoDir, "web/src/types.generated.ts", "// generated from items.go v2\n")
+		stageFile(t, repoDir, "internal/api/dto/items.go", v2DTO)
+		stageFile(t, repoDir, "web/src/types.generated.ts", "// generated from:\n"+v2DTO)
+		// Unstaged working-tree edits must not poison the staged-index snapshot.
+		if err := os.WriteFile(filepath.Join(repoDir, "internal/api/dto/items.go"), []byte("package dto\ntype Unstaged struct{}\n"), 0o644); err != nil {
+			t.Fatalf("write unstaged dto: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, "web/tygo.yaml"), []byte("output_path: \"../bad.ts\"\n"), 0o644); err != nil {
+			t.Fatalf("write unstaged tygo.yaml: %v", err)
+		}
 
-		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v2")
+		out, err := runCheck(t, repoDir, fakeTygo, marker)
 		if err != nil {
-			t.Fatalf("expected pass, got err=%v\n%s", err, out)
+			t.Fatalf("expected pass from staged snapshot, got err=%v\n%s", err, out)
 		}
 		if _, statErr := os.Stat(marker); statErr != nil {
 			t.Fatalf("expected tygo to run: %v", statErr)
@@ -622,14 +630,14 @@ done < "$cfg"
 
 	t.Run("fails without mutating working tree when staged types are stale or unstaged", func(t *testing.T) {
 		repoDir, fakeTygo, marker := initRepo(t)
-		stageFile(t, repoDir, "internal/api/dto/items.go", "package dto\ntype Item struct{ SKU string }\n")
+		stageFile(t, repoDir, "internal/api/dto/items.go", v2DTO)
 		// Even if working tree has updated generated types, forgetting git add must fail.
 		wtPath := filepath.Join(repoDir, "web", "src", "types.generated.ts")
 		if err := os.WriteFile(wtPath, []byte("// working tree untouched sentinel\n"), 0o644); err != nil {
 			t.Fatalf("write wt file: %v", err)
 		}
 
-		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v2")
+		out, err := runCheck(t, repoDir, fakeTygo, marker)
 		if err == nil {
 			t.Fatalf("expected failure on stale staged types, got success:\n%s", out)
 		}
@@ -645,11 +653,28 @@ done < "$cfg"
 		}
 	})
 
+	t.Run("fails when staged tygo.yaml renames output even if working tree was reverted", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"web/src/types.renamed.generated.ts\"\n")
+		// Revert working-tree web/tygo.yaml without staging; staged config must still fail.
+		if err := os.WriteFile(filepath.Join(repoDir, "web/tygo.yaml"), []byte("packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"web/src/types.generated.ts\"\n"), 0o644); err != nil {
+			t.Fatalf("revert wt tygo.yaml: %v", err)
+		}
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker)
+		if err == nil {
+			t.Fatalf("expected failure for renamed staged output, got success:\n%s", out)
+		}
+		if !strings.Contains(out, "types.renamed.generated.ts") {
+			t.Fatalf("expected missing renamed output in error, got:\n%s", out)
+		}
+	})
+
 	t.Run("fails when a stale tracked generated file is no longer emitted", func(t *testing.T) {
 		repoDir, fakeTygo, marker := initRepo(t)
 		stageFile(t, repoDir, "web/src/types.stale.generated.ts", "// obsolete\n")
 
-		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v1")
+		out, err := runCheck(t, repoDir, fakeTygo, marker)
 		if err == nil {
 			t.Fatalf("expected failure for stale tracked generated file, got success:\n%s", out)
 		}
@@ -658,16 +683,20 @@ done < "$cfg"
 		}
 	})
 
-	t.Run("refuses unsupported output_path outside web/src", func(t *testing.T) {
-		repoDir, fakeTygo, marker := initRepo(t)
-		stageFile(t, repoDir, "web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"../escape.ts\"\n")
+	t.Run("refuses output_path traversal and paths outside web/src", func(t *testing.T) {
+		for _, badPath := range []string{"../escape.ts", "web/src/../escape.generated.ts", "web/src/nested/types.generated.ts"} {
+			t.Run(badPath, func(t *testing.T) {
+				repoDir, fakeTygo, marker := initRepo(t)
+				stageFile(t, repoDir, "web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \""+badPath+"\"\n")
 
-		out, err := runCheck(t, repoDir, fakeTygo, marker, "// bad")
-		if err == nil {
-			t.Fatalf("expected refusal for output_path outside web/src/, got success:\n%s", out)
-		}
-		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
-			t.Fatal("tygo must not execute when output_path cannot be redirected safely")
+				out, err := runCheck(t, repoDir, fakeTygo, marker)
+				if err == nil {
+					t.Fatalf("expected refusal for %q, got success:\n%s", badPath, out)
+				}
+				if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+					t.Fatalf("tygo must not execute when output_path %q cannot be redirected safely", badPath)
+				}
+			})
 		}
 	})
 }
