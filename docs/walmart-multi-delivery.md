@@ -52,7 +52,7 @@ Both the per-charge path and the multi-transaction aggregate fallback enforce th
 4. **Transaction consolidation (`Consolidator.ConsolidateTransactions`, called via `handlers.mergeCharges`):**
    - Uses the first matched transaction as the primary and `transactions[1:]` as extras.
    - On live runs, captures a `consolidated_primary` snapshot in SQLite before updating primary.
-   - Updates primary to the target total (`Order.GetTotal()` on the per-charge path, the summed ledger charges on the multi-transaction aggregate fallback, or the already-merged amount when finishing a recorded merge), matching primary's sign, and writes the merge note from `handlers.MergeNote`:
+   - Updates primary to the target total (the sum of matched Monarch charges on the per-charge path, the summed ledger charges on the multi-transaction aggregate fallback, or the already-merged amount when finishing a recorded merge), matching primary's sign, and writes the merge note from `handlers.MergeNote`:
      ```text
      Multi-delivery order (2 charges: $75.00, $25.00)
      ```
