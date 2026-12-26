@@ -732,4 +732,43 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 			assert.Equal(t, http.StatusInternalServerError, rec.Code)
 		})
 	})
+
+	t.Run("Get decodes percent-encoded order IDs, preserves literal percent, and rejects malformed encoding", func(t *testing.T) {
+		mockRepo := storage.NewMockRepository()
+		now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		for _, id := range []string{"homedepot-refund:WN123456", "ORD%100"} {
+			mockRepo.AddRecord(&storage.ProcessingRecord{
+				OrderID:     id,
+				Provider:    "homedepot",
+				OrderDate:   now,
+				ProcessedAt: now,
+				Status:      "success",
+			})
+		}
+
+		r := chi.NewRouter()
+		h := handlers.NewOrdersHandler(mockRepo)
+		r.Get("/api/orders/{id}", h.Get)
+
+		recHD := httptest.NewRecorder()
+		r.ServeHTTP(recHD, httptest.NewRequest(http.MethodGet, "/api/orders/homedepot-refund%3AWN123456", nil))
+		require.Equal(t, http.StatusOK, recHD.Code)
+		var hdResp dto.OrderDetailResponse
+		require.NoError(t, json.Unmarshal(recHD.Body.Bytes(), &hdResp))
+		assert.Equal(t, "homedepot-refund:WN123456", hdResp.OrderID)
+
+		recPct := httptest.NewRecorder()
+		r.ServeHTTP(recPct, httptest.NewRequest(http.MethodGet, "/api/orders/ORD%25100", nil))
+		require.Equal(t, http.StatusOK, recPct.Code)
+		var pctResp dto.OrderDetailResponse
+		require.NoError(t, json.Unmarshal(recPct.Body.Bytes(), &pctResp))
+		assert.Equal(t, "ORD%100", pctResp.OrderID)
+
+		recBad := httptest.NewRecorder()
+		badReq := httptest.NewRequest(http.MethodGet, "/api/orders/bad%25ZZ", nil)
+		badReq.URL.RawPath = "/api/orders/bad%ZZ"
+		badReq = badReq.WithContext(setChiURLParam(badReq.Context(), "id", "bad%ZZ"))
+		h.Get(recBad, badReq)
+		assert.Equal(t, http.StatusBadRequest, recBad.Code)
+	})
 }

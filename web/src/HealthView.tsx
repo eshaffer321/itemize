@@ -9,6 +9,7 @@ import type {
   DoctorResponse,
   StatusResponse,
 } from "./types.generated";
+import { orderHref, orderStatusClass } from "./views/orders/api";
 
 type DoctorLoadResult =
   | { kind: "ok"; report: DoctorResponse }
@@ -335,16 +336,15 @@ export function HealthView() {
                   {(order) => (
                     <tr>
                       <td>
-                        <Link
-                          href={`/orders/${encodeURIComponent(order.order_id)}`}
-                          class="order-link mono"
-                        >
+                        <Link href={orderHref(order.order_id)} class="order-link mono">
                           {order.order_id}
                         </Link>
                       </td>
                       <td>{order.provider}</td>
                       <td>
-                        <span class={["badge", runStatusClass(order.status)]}>{order.status}</span>
+                        <span class={["badge", orderStatusClass(order.status)]}>
+                          {order.status}
+                        </span>
                       </td>
                       <td class="num tabular">{formatCurrency(order.order_total)}</td>
                       <td>{order.reason || "—"}</td>

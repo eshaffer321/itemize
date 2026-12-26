@@ -198,6 +198,9 @@ export function OrdersView() {
   async function runItemSearch() {
     const trimmed = itemQueryDraft().trim();
     if (!trimmed) {
+      ++itemSeq;
+      setItemError(null);
+      setItemLoading(false);
       setItemValidation("Enter an item name or SKU to search.");
       return;
     }

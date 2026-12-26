@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -313,5 +314,59 @@ func TestLedgersHandler_GetByOrderIDAndHistory(t *testing.T) {
 		rec500 := httptest.NewRecorder()
 		errH.GetHistoryByOrderID(rec500, req200)
 		assert.Equal(t, http.StatusInternalServerError, rec500.Code)
+	})
+
+	t.Run("GetByOrderID and GetHistoryByOrderID decode percent-encoded order IDs and reject malformed encoding", func(t *testing.T) {
+		mockRepo := storage.NewMockRepository()
+		now := time.Now().UTC()
+		for _, id := range []string{"homedepot-refund:WN123456", "ORD%100"} {
+			require.NoError(t, mockRepo.SaveLedger(&storage.OrderLedger{
+				OrderID:     id,
+				Provider:    "homedepot",
+				FetchedAt:   now,
+				LedgerState: storage.LedgerStateCharged,
+			}))
+		}
+
+		r := chi.NewRouter()
+		h := handlers.NewLedgersHandler(mockRepo)
+		r.Get("/api/orders/{orderID}/ledger", h.GetByOrderID)
+		r.Get("/api/orders/{orderID}/ledgers", h.GetHistoryByOrderID)
+
+		for _, tc := range []struct {
+			rawID string
+			want  string
+		}{
+			{rawID: "homedepot-refund%3AWN123456", want: "homedepot-refund:WN123456"},
+			{rawID: "ORD%25100", want: "ORD%100"},
+		} {
+			recLatest := httptest.NewRecorder()
+			r.ServeHTTP(recLatest, httptest.NewRequest(http.MethodGet, "/api/orders/"+tc.rawID+"/ledger", nil))
+			require.Equal(t, http.StatusOK, recLatest.Code, tc.rawID)
+			var latest dto.LedgerResponse
+			require.NoError(t, json.NewDecoder(recLatest.Body).Decode(&latest))
+			assert.Equal(t, tc.want, latest.OrderID)
+
+			recHist := httptest.NewRecorder()
+			r.ServeHTTP(recHist, httptest.NewRequest(http.MethodGet, "/api/orders/"+tc.rawID+"/ledgers", nil))
+			require.Equal(t, http.StatusOK, recHist.Code, tc.rawID)
+			var hist dto.LedgerListResponse
+			require.NoError(t, json.NewDecoder(recHist.Body).Decode(&hist))
+			require.Equal(t, 1, hist.TotalCount, tc.rawID)
+			assert.Equal(t, tc.want, hist.Ledgers[0].OrderID)
+		}
+
+		for _, path := range []string{"/api/orders/bad%ZZ/ledger", "/api/orders/bad%ZZ/ledgers"} {
+			recBad := httptest.NewRecorder()
+			badReq := httptest.NewRequest(http.MethodGet, "/api/orders/bad%25ZZ/ledger", nil)
+			badReq.URL.RawPath = path
+			badReq = badReq.WithContext(setChiURLParam(badReq.Context(), "orderID", "bad%ZZ"))
+			if path == "/api/orders/bad%ZZ/ledger" {
+				h.GetByOrderID(recBad, badReq)
+			} else {
+				h.GetHistoryByOrderID(recBad, badReq)
+			}
+			assert.Equal(t, http.StatusBadRequest, recBad.Code, path)
+		}
 	})
 }

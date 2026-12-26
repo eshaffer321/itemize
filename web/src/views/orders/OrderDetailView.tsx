@@ -914,10 +914,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                           when={s().snapshot_order_id && s().snapshot_order_id !== s().order_id}
                         >
                           <span class="meta-label">
-                            Snapshot owner:{" "}
-                            <Link href={orderHref(s().snapshot_order_id)} class="order-link mono">
-                              {s().snapshot_order_id}
-                            </Link>
+                            Snapshot owner: <code class="mono">{s().snapshot_order_id}</code>
                           </span>
                         </Show>
                       </div>
