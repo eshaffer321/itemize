@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../../App";
 import { clearStoredToken } from "../../api";
 import { navigate } from "../../router";
+import { routes } from "../../routes";
 import {
   type ClearUnmatchedResponse,
   type DismissUnmatchedResponse,
@@ -331,11 +332,10 @@ describe("UnmatchedView", () => {
       ["Resolved", "4"],
     ]);
 
-    // Verify suggested retries deep-link to /sync?provider=...&days=...
-    const retryLinks = Array.from(container.querySelectorAll(".unmatched-retries a"));
-    expect(retryLinks).toHaveLength(2);
-    expect(retryLinks[0]?.getAttribute("href")).toBe("/sync?provider=walmart&days=12");
-    expect(retryLinks[1]?.getAttribute("href")).toBe("/sync?provider=amazon&account=wife&days=10");
+    // Verify suggested retries omit dead /sync links when /sync is not registered.
+    expect(container.querySelectorAll(".unmatched-retries a")).toHaveLength(0);
+    expect(container.textContent).toContain("Retry lookback: 12d");
+    expect(container.textContent).toContain("Retry lookback: 10d");
     expect(container.textContent).toContain("itemize walmart -days 12");
     expect(container.textContent).toContain("itemize amazon -account wife -days 10");
 
@@ -359,6 +359,33 @@ describe("UnmatchedView", () => {
     await vi.waitFor(() => {
       flush();
       expect(container.textContent).toContain("No unmatched orders match the current filters.");
+    });
+  });
+
+  it("renders suggested retry links when /sync route is registered", async () => {
+    vi.spyOn(routes, "some").mockImplementation((predicate) =>
+      Boolean(predicate({ path: "/sync", label: "Sync", component: () => null }, 0, routes)),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/unmatched") {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+
+    await vi.waitFor(() => {
+      flush();
+      const retryLinks = Array.from(container.querySelectorAll(".unmatched-retries a"));
+      expect(retryLinks).toHaveLength(2);
+      expect(retryLinks[0]?.getAttribute("href")).toBe("/sync?provider=walmart&days=12");
+      expect(retryLinks[1]?.getAttribute("href")).toBe(
+        "/sync?provider=amazon&account=wife&days=10",
+      );
     });
   });
 
@@ -395,6 +422,7 @@ describe("UnmatchedView", () => {
         "/api/unmatched?provider=amazon%3Awife",
         expect.objectContaining({ headers: { Accept: "application/json" } }),
       );
+      expect(findButton(container, "Refresh")?.disabled).toBe(false);
     });
 
     // Toggle All states -> sends all=true&provider=amazon%3Awife.
@@ -412,6 +440,7 @@ describe("UnmatchedView", () => {
         "/api/unmatched?provider=amazon%3Awife&all=true",
         expect.objectContaining({ headers: { Accept: "application/json" } }),
       );
+      expect(findButton(container, "Refresh")?.disabled).toBe(false);
     });
 
     // Checking Stale only while All states is checked clears All and sends stale=true without all=true.
@@ -443,6 +472,7 @@ describe("UnmatchedView", () => {
         "/api/unmatched?stale=true",
         expect.objectContaining({ headers: { Accept: "application/json" } }),
       );
+      expect(findButton(container, "Refresh")?.disabled).toBe(false);
     });
 
     // Switching state to dismissed clears stale and renders dismissed row metadata.
@@ -504,6 +534,15 @@ describe("UnmatchedView", () => {
     stateSelect.value = "dismissed";
     stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
     flush();
+
+    // During a GET refresh without an active mutation, filter inputs stay enabled
+    // so rapid filter changes can supersede and abort the slow request.
+    expect(stateSelect.disabled).toBe(false);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-provider")?.disabled).toBe(false);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-stale")?.disabled).toBe(false);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-all")?.disabled).toBe(false);
+    expect(findButton(container, "Apply")?.disabled).toBe(true);
+    expect(findButton(container, "Refresh")?.disabled).toBe(true);
 
     // Request B (fast): resolved — supersedes Request A.
     stateSelect.value = "resolved";
@@ -908,11 +947,25 @@ describe("UnmatchedView", () => {
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(savedToken);
       expect(container.textContent).toContain("homedepot-refund:WN123456");
       expect(findButton(container, "Clear token")).toBeDefined();
+      expect(stateSelect?.value).toBe("open");
     });
 
     failWith502 = false;
     findButton(container, "Refresh")?.click();
     flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+      expect(findButton(container, "Refresh")?.disabled).toBe(false);
+    });
+
+    if (stateSelect) {
+      stateSelect.value = "dismissed";
+      stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+    }
 
     await vi.waitFor(() => {
       flush();
@@ -923,19 +976,36 @@ describe("UnmatchedView", () => {
 
   it("scopes bulk clear to canonical loaded provider and invalidates open forms on filter, refresh, or switch", async () => {
     const clearBodies: Array<Record<string, unknown>> = [];
+    let wifeListCalls = 0;
+    const baseWifeOrder = sampleOpenResponse.orders[1] as UnmatchedListResponse["orders"][number];
     const wifeResponse: UnmatchedListResponse = {
       ...sampleOpenResponse,
       provider: "amazon:wife",
-      orders: sampleOpenResponse.orders.slice(1),
+      orders: [baseWifeOrder],
       summary: { total: 1, open: 1, pending: 1, stale: 0, dismissed: 0, resolved: 0 },
       suggested_retries: [],
+    };
+    const wifePostClearResponse: UnmatchedListResponse = {
+      ...wifeResponse,
+      orders: [{ ...baseWifeOrder, order_id: "AMZ-WIFE-POST-CLEAR" }],
+    };
+    const wifePostRefreshResponse: UnmatchedListResponse = {
+      ...wifeResponse,
+      orders: [{ ...baseWifeOrder, order_id: "AMZ-WIFE-POST-REFRESH" }],
     };
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
       if (url === "/api/unmatched") {
         return Promise.resolve(jsonResponse(sampleOpenResponse));
       }
       if (url === "/api/unmatched?provider=amazon%3Awife") {
-        return Promise.resolve(jsonResponse(wifeResponse));
+        wifeListCalls++;
+        if (wifeListCalls <= 2) {
+          return Promise.resolve(jsonResponse(wifeResponse));
+        }
+        if (wifeListCalls === 3) {
+          return Promise.resolve(jsonResponse(wifePostClearResponse));
+        }
+        return Promise.resolve(jsonResponse(wifePostRefreshResponse));
       }
       if (url === "/api/unmatched?provider=walmart") {
         return Promise.resolve(
@@ -945,9 +1015,6 @@ describe("UnmatchedView", () => {
             "Bad Request",
           ),
         );
-      }
-      if (url === "/api/unmatched?provider=amazon%3Awife&stale=true") {
-        return Promise.resolve(jsonResponse(wifeResponse));
       }
       if (url === "/api/unmatched/clear") {
         const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -1052,9 +1119,15 @@ describe("UnmatchedView", () => {
     await vi.waitFor(() => {
       flush();
       expect(clearBodies).toEqual([{ older_than_days: 5, provider: "amazon:wife" }]);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.querySelector('[role="status"]')?.textContent).toContain(
         "Dismissed 1 unmatched order (older than 5d for amazon:wife).",
       );
+      expect(wifeListCalls).toBe(3);
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain(
+        "AMZ-WIFE-POST-CLEAR",
+      );
+      expect(container.querySelector(".unmatched-list")?.textContent).not.toContain("AMZ-WIFE-2");
     });
 
     // Opening Dismiss closes Clear confirmation, and Refresh closes Dismiss form with cleared draft.
@@ -1074,6 +1147,127 @@ describe("UnmatchedView", () => {
     await vi.waitFor(() => {
       flush();
       expect(findButton(container, "Refresh")?.disabled).toBe(false);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(wifeListCalls).toBe(4);
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain(
+        "AMZ-WIFE-POST-REFRESH",
+      );
+      expect(container.querySelector(".unmatched-list")?.textContent).not.toContain(
+        "AMZ-WIFE-POST-CLEAR",
+      );
+    });
+  });
+
+  it("keeps committed filters and resyncs controls when filter fetches fail, including before dismiss", async () => {
+    let openCalls = 0;
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/unmatched") {
+          openCalls++;
+          if (openCalls === 1) {
+            return Promise.resolve(jsonResponse(sampleOpenResponse));
+          }
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleOpenResponse,
+              orders: sampleOpenResponse.orders.slice(1),
+              summary: { ...sampleOpenResponse.summary, total: 1, open: 1, stale: 0, dismissed: 4 },
+              suggested_retries: [],
+            } satisfies UnmatchedListResponse),
+          );
+        }
+        if (
+          url === "/api/unmatched?state=dismissed" ||
+          url === "/api/unmatched?stale=true" ||
+          url === "/api/unmatched?all=true"
+        ) {
+          return Promise.resolve(
+            jsonResponse({ code: "bad_request", message: "filter request failed" }, 400),
+          );
+        }
+        if (url === "/api/unmatched/homedepot-refund%3AWN123456/dismiss") {
+          return Promise.resolve(
+            jsonResponse({
+              order_id: "homedepot-refund:WN123456",
+              reason: "",
+              dismissed: true,
+            } satisfies DismissUnmatchedResponse),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+
+    const stateSelect = container.querySelector<HTMLSelectElement>("#unmatched-state");
+    const staleCheckbox = container.querySelector<HTMLInputElement>("#unmatched-stale");
+    const allCheckbox = container.querySelector<HTMLInputElement>("#unmatched-all");
+    expect(stateSelect).not.toBeNull();
+    expect(staleCheckbox).not.toBeNull();
+    expect(allCheckbox).not.toBeNull();
+    if (!stateSelect || !staleCheckbox || !allCheckbox) return;
+
+    // Failed state change resyncs select back to committed "open".
+    stateSelect.value = "dismissed";
+    stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "filter request failed",
+      );
+      expect(stateSelect.value).toBe("open");
+    });
+
+    // Failed stale toggle resyncs checkbox back to false.
+    staleCheckbox.checked = true;
+    staleCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(staleCheckbox.checked).toBe(false);
+      expect(stateSelect.value).toBe("open");
+    });
+
+    // Failed all toggle resyncs checkbox back to false and state select back to "open".
+    allCheckbox.checked = true;
+    allCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(allCheckbox.checked).toBe(false);
+      expect(stateSelect.value).toBe("open");
+    });
+
+    // Dismiss after failed filter changes refreshes using committed /api/unmatched (not failed filter).
+    const firstRow = container.querySelector(".unmatched-row");
+    findButton(firstRow as HTMLElement, "Dismiss")?.click();
+    flush();
+    firstRow
+      ?.querySelector<HTMLFormElement>("form.unmatched-dismiss-form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(openCalls).toBe(2);
+      expect(requestedUrls.at(-1)).toBe("/api/unmatched");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "Dismissed order homedepot-refund:WN123456.",
+      );
+      const listText = container.querySelector(".unmatched-list")?.textContent ?? "";
+      expect(listText).not.toContain("homedepot-refund:WN123456");
+      expect(listText).toContain("AMZ-WIFE-2");
     });
   });
 
@@ -1224,7 +1418,10 @@ describe("UnmatchedView", () => {
       expect(container.textContent).toContain("homedepot-refund:WN123456");
     });
 
-    // 503 on filter fetch.
+    // 503 on filter fetch closes open forms and unmounts the list and bulk buttons.
+    findButton(container, "Clear All")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')).not.toBeNull();
     mode = "filter503";
     const stateSelect = container.querySelector<HTMLSelectElement>("#unmatched-state");
     if (stateSelect) {
@@ -1234,6 +1431,10 @@ describe("UnmatchedView", () => {
     }
     await vi.waitFor(() => {
       flush();
+      expect(container.querySelector('section[aria-label="Confirm clear"]')).toBeNull();
+      expect(container.querySelector(".unmatched-list")).toBeNull();
+      expect(findButton(container, "Clear Stale (>5d)")).toBeUndefined();
+      expect(findButton(container, "Clear All")).toBeUndefined();
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.querySelector('[role="status"]')?.textContent).toContain(
         "queue down for filter",
@@ -1429,6 +1630,7 @@ describe("UnmatchedView", () => {
     let filterSignal: AbortSignal | undefined;
     let dismissCalls = 0;
     let clearCalls = 0;
+    let filterCalls = 0;
 
     vi.stubGlobal(
       "fetch",
@@ -1447,6 +1649,7 @@ describe("UnmatchedView", () => {
           return Promise.resolve(jsonResponse(sampleOpenResponse));
         }
         if (url === "/api/unmatched?state=dismissed") {
+          filterCalls++;
           filterSignal = init?.signal ?? undefined;
           return new Promise<Response>((resolve) => {
             resolveFilter = resolve;
@@ -1487,8 +1690,30 @@ describe("UnmatchedView", () => {
     expect(findButton(container, "Clear All")?.disabled).toBe(true);
     expect(findButton(container, "Dismissing…")?.disabled).toBe(true);
     expect(findButton(container, "Cancel")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLSelectElement>("#unmatched-state")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-provider")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-stale")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-all")?.disabled).toBe(true);
+    expect(findButton(container, "Apply")?.disabled).toBe(true);
+    expect(findButton(container, "Refresh")?.disabled).toBe(true);
+
+    // Forced filter/refresh events during dismiss submission must not start a fetch or unmount the form.
+    const stateDuringDismiss = container.querySelector<HTMLSelectElement>("#unmatched-state");
+    if (stateDuringDismiss) {
+      stateDuringDismiss.value = "dismissed";
+      stateDuringDismiss.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+      expect(stateDuringDismiss.value).toBe("open");
+    }
+    container
+      .querySelector<HTMLFormElement>("form.unmatched-filters")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    findButton(container, "Refresh")?.click();
     findButton(container, "Dismissing…")?.click();
+    flush();
+    expect(filterCalls).toBe(0);
     expect(dismissCalls).toBe(1);
+    expect(findButton(container, "Dismissing…")).toBeDefined();
 
     // Clear token unmounts while dismiss is in flight; late 500 must be ignored.
     findButton(container, "Clear token")?.click();
@@ -1514,7 +1739,13 @@ describe("UnmatchedView", () => {
       expect(findButton(container, "Clear All")?.disabled).toBe(false);
     });
 
-    // While clear is in flight, confirm/cancel/row Dismiss/bulk actions are disabled.
+    // Enter a provider draft (unsubmitted) so Clear provider is visible while clear submits.
+    const providerDuringClear = container.querySelector<HTMLInputElement>("#unmatched-provider");
+    if (providerDuringClear) {
+      setInputValue(providerDuringClear, "walmart");
+    }
+
+    // While clear is in flight, confirm/cancel/row Dismiss/bulk actions and filter/refresh controls are disabled.
     findButton(container, "Clear All")?.click();
     flush();
     findButton(container, "Confirm Clear All")?.click();
@@ -1524,8 +1755,21 @@ describe("UnmatchedView", () => {
     expect(findButton(container, "Clearing…")?.disabled).toBe(true);
     expect(findButton(container, "Cancel")?.disabled).toBe(true);
     expect(findButton(container, "Dismiss")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLSelectElement>("#unmatched-state")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-provider")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-stale")?.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>("#unmatched-all")?.disabled).toBe(true);
+    expect(findButton(container, "Apply")?.disabled).toBe(true);
+    expect(findButton(container, "Clear provider")?.disabled).toBe(true);
+    expect(findButton(container, "Refresh")?.disabled).toBe(true);
+
+    findButton(container, "Clear provider")?.click();
+    findButton(container, "Refresh")?.click();
     findButton(container, "Clearing…")?.click();
+    flush();
     expect(clearCalls).toBe(1);
+    expect(filterCalls).toBe(0);
+    expect(findButton(container, "Clearing…")).toBeDefined();
 
     resolveClear(
       jsonResponse({
