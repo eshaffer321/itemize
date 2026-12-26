@@ -532,10 +532,10 @@ describe("OwnersView", () => {
 
   it("propagates 401 unauthorized from GET and PUT to TokenPrompt and remounts cleanly", async () => {
     const oldToken = "old-owners-token-0123456789abcd";
+    const midToken = "mid-owners-token-0123456789abcd";
     const newToken = "new-owners-token-0123456789abcd";
     window.sessionStorage.setItem("itemize.apiToken", oldToken);
     let getCalls = 0;
-    let rejectPut = true;
 
     vi.stubGlobal(
       "fetch",
@@ -543,15 +543,24 @@ describe("OwnersView", () => {
         const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
         if (url === "/api/owners" && !init?.method) {
           getCalls++;
-          if (getCalls === 1 && auth === `Bearer ${oldToken}`) {
-            return Promise.resolve(jsonResponse(sampleOwners));
+          if (auth === `Bearer ${oldToken}`) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeUnauthorized, message: "authentication required" },
+                401,
+                "Unauthorized",
+              ),
+            );
           }
-          if (auth === `Bearer ${newToken}`) {
+          if (auth === `Bearer ${midToken}` || auth === `Bearer ${newToken}`) {
             return Promise.resolve(jsonResponse(sampleOwners));
           }
         }
-        if (url === "/api/owners/walmart" && init?.method === "PUT" && rejectPut) {
-          rejectPut = false;
+        if (
+          url === "/api/owners/walmart" &&
+          init?.method === "PUT" &&
+          auth === `Bearer ${midToken}`
+        ) {
           return Promise.resolve(
             jsonResponse(
               { code: ErrCodeUnauthorized, message: "authentication required" },
@@ -560,20 +569,26 @@ describe("OwnersView", () => {
             ),
           );
         }
-        return Promise.resolve(
-          jsonResponse(
-            { code: ErrCodeUnauthorized, message: "authentication required" },
-            401,
-            "Unauthorized",
-          ),
-        );
+        throw new Error(`unexpected fetch call: ${init?.method ?? "GET"} ${url}`);
       }),
     );
 
     const container = mountOwners();
     await vi.waitFor(() => {
       flush();
+      expect(getCalls).toBe(1);
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    submitToken(container, midToken);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(getCalls).toBe(2);
+      expect(container.querySelector("form")).toBeNull();
       expect(findRow(container, "walmart")).toBeDefined();
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(midToken);
     });
 
     const walmartRow = mustFindRow(container, "walmart");
@@ -594,7 +609,7 @@ describe("OwnersView", () => {
 
     await vi.waitFor(() => {
       flush();
-      expect(getCalls).toBe(2);
+      expect(getCalls).toBe(3);
       expect(container.querySelector("form")).toBeNull();
       expect(container.textContent).toContain("Household Alpha");
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(newToken);
@@ -875,6 +890,85 @@ describe("OwnersView", () => {
       expect(container.querySelector('[role="alert"]')?.textContent).toBe(
         "Could not update household owner: invalid owner",
       );
+    });
+  });
+
+  it("handles DELETE non-403 errors by preserving row state and propagates DELETE 401 to TokenPrompt", async () => {
+    const oldToken = "del-old-owners-token-0123456789";
+    const newToken = "del-new-owners-token-0123456789";
+    window.sessionStorage.setItem("itemize.apiToken", oldToken);
+    let deleteCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        if (url === "/api/owners" && !init?.method) {
+          return Promise.resolve(jsonResponse(sampleOwners));
+        }
+        if (
+          url === "/api/owners/walmart" &&
+          init?.method === "DELETE" &&
+          auth === `Bearer ${oldToken}`
+        ) {
+          deleteCalls++;
+          if (deleteCalls === 1) {
+            return Promise.resolve(
+              jsonResponse({ code: "internal_error", message: "clear failed" }, 500, "Error"),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch call: ${init?.method ?? "GET"} ${url}`);
+      }),
+    );
+
+    const container = mountOwners();
+    await vi.waitFor(() => {
+      flush();
+      expect(findRow(container, "walmart")).toBeDefined();
+    });
+
+    // Non-403 DELETE error shows actionBanner and keeps the existing owner row unchanged.
+    mustFindButton(mustFindRow(container, "walmart"), "Clear").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        "Could not update household owner: clear failed",
+      );
+      const walmartRow = mustFindRow(container, "walmart");
+      expect(walmartRow.querySelectorAll("td")[2]?.textContent).toContain(
+        "Alex (alex@example.com)",
+      );
+      expect(mustSelect(walmartRow).value).toBe("Alex");
+    });
+
+    // 401 on DELETE clears the stored token, shows TokenPrompt, and remounts cleanly after unlocking.
+    mustFindButton(mustFindRow(container, "walmart"), "Clear").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(deleteCalls).toBe(2);
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    submitToken(container, newToken);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("form")).toBeNull();
+      expect(findRow(container, "walmart")).toBeDefined();
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(newToken);
     });
   });
 });

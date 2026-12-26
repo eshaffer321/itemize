@@ -835,6 +835,86 @@ describe("TransactionsView", () => {
     });
   });
 
+  it("propagates 401 unauthorized from transaction detail and categories to TokenPrompt", async () => {
+    const token1 = "txn-detail-401-token-0123456789";
+    const token2 = "txn-cats-401-token-0123456789ab";
+    const token3 = "txn-recovered-token-0123456789a";
+    window.sessionStorage.setItem("itemize.apiToken", token1);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const auth = (init?.headers as Record<string, string> | undefined)?.Authorization;
+        if (url === "/api/transactions?days_back=30&limit=50&offset=0") {
+          return Promise.resolve(jsonResponse(page1Response));
+        }
+        if (url === "/api/transactions/txn%2F1%3Aa" && auth === `Bearer ${token1}`) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        if (url === "/api/categories" && auth === `Bearer ${token2}`) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountTransactions();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Costco")).toBeDefined();
+    });
+
+    // 401 on GET /api/transactions/{id} clears token and transitions to TokenPrompt.
+    mustFindButton(container, "Costco").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    submitToken(container, token2);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+      expect(container.querySelector("h2")?.textContent).not.toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token2);
+    });
+
+    // 401 on GET /api/categories clears token and transitions to TokenPrompt.
+    mustQuery<HTMLButtonElement>(container, "#tab-categories").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    submitToken(container, token3);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+      expect(container.querySelector("h2")?.textContent).not.toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token3);
+    });
+  });
+
   it("ignores stale list responses and handles empty categories and transactions", async () => {
     let resolveSlowList!: (res: Response) => void;
     const slowListPending = new Promise<Response>((resolve) => {
