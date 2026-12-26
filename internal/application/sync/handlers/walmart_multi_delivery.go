@@ -115,7 +115,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"original_count", len(matchedTxns))
 
 	// Categorize and apply splits to consolidated transaction
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidatedTxn, catCategories, monarchCategories, dryRun, false)
 	if err != nil {
 		return nil, failedAfterMerge(consolidatedTxn, err)
 	}
@@ -167,7 +167,7 @@ func (h *WalmartHandler) finishRecordedMerge(
 			return nil, fmt.Errorf("finish unfinished merge: %w", err)
 		}
 	}
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun, false)
 	if err != nil {
 		return nil, failedAfterMerge(merged, err)
 	}
@@ -221,7 +221,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			"ledger_charge_count", len(charges),
 			"ledger_total", ledgerTotal,
 			"transaction_id", matchedTxns[0].ID)
-		return h.applySingleTransaction(ctx, order, matchedTxns[0], usedTxnIDs, catCategories, monarchCategories, dryRun)
+		return h.applySingleTransaction(ctx, order, matchedTxns[0], usedTxnIDs, catCategories, monarchCategories, dryRun, !IsMergeNote(matchedTxns[0].Notes))
 	}
 
 	if h.consolidator == nil {
@@ -257,7 +257,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		return nil, fmt.Errorf("aggregate fallback consolidation error: %w", err)
 	}
 
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun, false)
 	if err != nil {
 		return nil, failedAfterMerge(merged, err)
 	}

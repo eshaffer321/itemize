@@ -93,6 +93,8 @@ func (h *AmazonHandler) ProcessRefund(
 	result.CategorizedItems = splitRes.Items
 	result.Categorizations = splitRes.Categorizations
 	result.MatchedTransactionCount = 1
+	meta := h.syncMeta
+	meta.RequireSnapshot = true
 	if splitRes.Splits == nil {
 		categoryID := splitRes.CategoryID
 		notes := splitRes.Notes
@@ -108,17 +110,17 @@ func (h *AmazonHandler) ProcessRefund(
 		}
 		result.MonarchNotes = notes
 		if !dryRun {
-			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+			needsReview := ShouldReviewOrder(result.Categorizations, true, meta)
 			if updateErr := ApplySingleTransaction(ctx, h.monarch, transaction, &monarch.UpdateTransactionParams{
 				CategoryID: &categoryID,
 				Notes:      &notes,
-			}, needsReview, h.syncMeta, h.logger, refund.GetID()); updateErr != nil {
+			}, needsReview, meta, h.logger, refund.GetID()); updateErr != nil {
 				return nil, fmt.Errorf("amazon refund transaction update error: %w", updateErr)
 			}
 		}
 	} else if !dryRun {
-		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-		if updateErr := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, refund.GetID()); updateErr != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, meta)
+		if updateErr := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, meta, h.logger, refund.GetID()); updateErr != nil {
 			return nil, fmt.Errorf("amazon refund split update error: %w", updateErr)
 		}
 	}
@@ -318,10 +320,12 @@ func (h *AmazonHandler) ProcessRefundGroup(
 	results := make([]*ProcessResult, 0, len(candidates))
 	for i, transaction := range candidates {
 		if !dryRun {
+			meta := h.syncMeta
+			meta.RequireSnapshot = i == 0
 			if err := ApplySingleTransaction(ctx, h.monarch, transaction, &monarch.UpdateTransactionParams{
 				CategoryID: &categoryID,
 				Notes:      &notes,
-			}, groupNeedsReview, h.syncMeta, h.logger, "amazon-refund-group"); err != nil {
+			}, groupNeedsReview, meta, h.logger, "amazon-refund-group"); err != nil {
 				return results, "", fmt.Errorf("amazon refund group transaction update failed: %w", err)
 			}
 		}
