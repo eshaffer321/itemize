@@ -1682,4 +1682,318 @@ describe("SyncView", () => {
     );
     expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("");
   });
+
+  it("resets liveConfirmed when editing orderId, Clear Order ID, lookbackDays, maxOrders, or multi-target selectors", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    // 1. Single-target scope inputs: orderId, lookbackDays, maxOrders.
+    mountAt("/sync?provider=costco");
+    await waitForLauncher();
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+
+    const confirmAndEditSingle = (edit: () => void) => {
+      findButton("Confirm live sync").click();
+      flush();
+      expect(findButton("Start live sync").disabled).toBe(false);
+      edit();
+      flush();
+      expect(findButton("Start live sync").disabled).toBe(true);
+    };
+
+    confirmAndEditSingle(() => {
+      setInputValue(document.body.querySelector("#sync-order-id") as HTMLInputElement, "ORD-42");
+    });
+    confirmAndEditSingle(() => {
+      setInputValue(document.body.querySelector("#sync-order-id") as HTMLInputElement, "");
+    });
+    confirmAndEditSingle(() => {
+      setInputValue(document.body.querySelector("#sync-lookback-days") as HTMLInputElement, "90");
+    });
+    confirmAndEditSingle(() => {
+      setInputValue(document.body.querySelector("#sync-max-orders") as HTMLInputElement, "5");
+    });
+
+    // 2. Walmart Clear Order ID button clears liveConfirmed.
+    unmount();
+    mountAt("/sync?provider=walmart&order_id=ORD-W1");
+    await waitForLauncher();
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(false);
+    findButton("Clear Order ID").click();
+    flush();
+    expect((document.body.querySelector("#sync-order-id") as HTMLInputElement).value).toBe("");
+    expect(findButton("Start live sync").disabled).toBe(true);
+
+    // 3. Multi-target include/exclude checkboxes clear liveConfirmed.
+    findButton("Multi-target").click();
+    flush();
+    const confirmAndEditMulti = (edit: () => void) => {
+      findButton("Confirm live sync").click();
+      flush();
+      expect(findButton("Start multi live sync").disabled).toBe(false);
+      edit();
+      flush();
+      expect(findButton("Start multi live sync").disabled).toBe(true);
+    };
+
+    const fieldsets = [...document.body.querySelectorAll("fieldset")];
+    const includeCheckbox = fieldsets[0]?.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    const excludeCheckbox = fieldsets[1]?.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    confirmAndEditMulti(() => setCheckbox(includeCheckbox, true));
+    confirmAndEditMulti(() => setCheckbox(excludeCheckbox, true));
+
+    // 4. Multi-target fallback text inputs clear liveConfirmed.
+    unmount();
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        providers: async () => jsonResponse({ providers: [], count: 0 }),
+      }),
+    );
+    mountAt("/sync");
+    await waitForLauncher();
+    findButton("Multi-target").click();
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+
+    confirmAndEditMulti(() => {
+      setInputValue(
+        document.body.querySelector("#sync-multi-providers") as HTMLInputElement,
+        "costco",
+      );
+    });
+    confirmAndEditMulti(() => {
+      setInputValue(
+        document.body.querySelector("#sync-multi-exclude") as HTMLInputElement,
+        "walmart",
+      );
+    });
+  });
+
+  it("stops polling and ignores stale running poll response after refreshJobs observes job terminal", async () => {
+    vi.useFakeTimers();
+    const runningJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-race",
+      status: "running",
+      completed_at: undefined,
+      result: undefined,
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 2,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:01Z",
+      },
+    };
+    const terminalJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-race",
+      status: "completed",
+    };
+
+    let activeCall = 0;
+    let getCalls = 0;
+    let capturedSignal: AbortSignal | undefined;
+    let resolveLatePoll!: (res: Response) => void;
+    let latePollPromise!: Promise<Response>;
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => {
+          activeCall++;
+          if (activeCall === 1) {
+            return jsonResponse({ jobs: [runningJob], count: 1 });
+          }
+          return jsonResponse({ jobs: [], count: 0 });
+        },
+        allJobs: async () => {
+          if (activeCall === 1) {
+            return jsonResponse({ jobs: [runningJob], count: 1 });
+          }
+          return jsonResponse({ jobs: [terminalJob], count: 1 });
+        },
+        startSync: async () =>
+          jsonResponse({ code: "sync_conflict", message: "already running" }, 409),
+        getJob: async (_jobId, init) => {
+          getCalls++;
+          capturedSignal = init?.signal as AbortSignal | undefined;
+          latePollPromise = new Promise<Response>((resolve) => {
+            resolveLatePoll = resolve;
+          });
+          return latePollPromise;
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(getCalls).toBe(1);
+      expect(document.body.textContent).toContain("job-race");
+    });
+
+    // Trigger refreshJobs() via 409 sync_conflict while the first pollOnce GET is still in flight.
+    findButton("Run dry-run sync").click();
+    await vi.waitFor(() => {
+      expect(activeCall).toBe(2);
+      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.textContent).toContain("ORD-100");
+    });
+
+    expect(capturedSignal?.aborted).toBe(true);
+
+    // Even if the stale poll ignores AbortSignal and resolves late with "running", it must not resurrect.
+    resolveLatePoll(jsonResponse(runningJob));
+    await latePollPromise;
+    await vi.advanceTimersByTimeAsync(1000);
+    flush();
+
+    const activeSection = document.body.querySelector("#active-jobs-heading")?.closest("section");
+    expect(activeSection?.textContent).toContain("No active sync jobs.");
+    expect(activeSection?.textContent).not.toContain("job-race");
+    expect(getCalls).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps displayed runs page and retries the same offset when Next or Previous fails with 500", async () => {
+    const requestedOffsets: number[] = [];
+    const requestedProviders: (string | null)[] = [];
+    let failNext = false;
+    let failPrev = false;
+    let failFilter = false;
+
+    const page1Runs = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 - i,
+      provider: "costco",
+      started_at: "2026-12-25T10:00:00Z",
+      completed_at: "2026-12-25T10:00:05Z",
+      lookback_days: 30,
+      dry_run: true,
+      orders_found: 2,
+      orders_processed: 2,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    }));
+    const page2Runs = [
+      {
+        id: 80,
+        provider: "costco",
+        started_at: "2026-12-20T10:00:00Z",
+        completed_at: "2026-12-20T10:00:05Z",
+        lookback_days: 30,
+        dry_run: false,
+        orders_found: 1,
+        orders_processed: 1,
+        orders_skipped: 0,
+        orders_errored: 0,
+        status: "completed",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        runs: async (url) => {
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          const provider = url.searchParams.get("provider");
+          requestedOffsets.push(offset);
+          requestedProviders.push(provider);
+
+          if (failFilter && provider === "walmart") {
+            return jsonResponse({ code: "internal_error", message: "filter boom" }, 500);
+          }
+          if (failNext && offset === 20) {
+            return jsonResponse({ code: "internal_error", message: "page 2 boom" }, 500);
+          }
+          if (failPrev && offset === 0) {
+            return jsonResponse({ code: "internal_error", message: "page 1 boom" }, 500);
+          }
+          if (offset === 0) {
+            return jsonResponse(makeRunList(page1Runs, 21, 0, 20));
+          }
+          return jsonResponse(makeRunList(page2Runs, 21, 20, 20));
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+    });
+
+    // Fail Next (offset=20); page 1 stays displayed, Previous stays disabled, retry still requests offset=20.
+    failNext = true;
+    findButton("Next").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: page 2 boom");
+    });
+    expect(document.body.textContent).toContain("Showing 1–20 of 21");
+    expect(findButton("Previous").disabled).toBe(true);
+    expect(findButton("Next").disabled).toBe(false);
+
+    failNext = false;
+    findButton("Next").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 21–21 of 21");
+      expect(document.body.textContent).toContain("#80");
+    });
+    expect(requestedOffsets).toEqual([0, 20, 20]);
+    expect(findButton("Previous").disabled).toBe(false);
+    expect(findButton("Next").disabled).toBe(true);
+
+    // Fail Previous (offset=0); page 2 stays displayed and retrying Previous still requests offset=0.
+    failPrev = true;
+    findButton("Previous").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: page 1 boom");
+    });
+    expect(document.body.textContent).toContain("Showing 21–21 of 21");
+    expect(findButton("Previous").disabled).toBe(false);
+
+    // Fail filter change from page 2; Refresh runs retries the failed filter and offset=0.
+    failPrev = false;
+    failFilter = true;
+    setInputValue(
+      document.body.querySelector("#runs-filter-provider") as HTMLSelectElement,
+      "walmart",
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: filter boom");
+    });
+    failFilter = false;
+    findButton("Refresh runs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+    });
+    expect(requestedOffsets.slice(-2)).toEqual([0, 0]);
+    expect(requestedProviders.slice(-2)).toEqual(["walmart", "walmart"]);
+  });
+
+  it("distinguishes provider config lookback days from the 14d single-target default", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    mountAt("/sync?provider=costco");
+    await waitForLauncher();
+
+    expect(document.body.textContent).not.toContain("default lookback 30d");
+    expect(document.body.textContent).toContain(
+      "config lookback 30d; blank single-target runs use 14d",
+    );
+    expect(
+      (document.body.querySelector("#sync-lookback-days") as HTMLInputElement).placeholder,
+    ).toBe("14 (default)");
+  });
 });
