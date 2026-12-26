@@ -765,6 +765,18 @@ func (a *allocatedAmazonOrder) GetTax() float64 {
 	return 0
 }
 
+// GetTip returns zero for the same reason as GetTax: allocated item prices
+// already include their share of order-level extras.
+func (a *allocatedAmazonOrder) GetTip() float64 {
+	return 0
+}
+
+// GetFees returns zero for the same reason as GetTax: allocated item prices
+// already include their share of Amazon shipping and fees.
+func (a *allocatedAmazonOrder) GetFees() float64 {
+	return 0
+}
+
 // GetOrderReference forwards the optional order reference from the wrapped order.
 func (a *allocatedAmazonOrder) GetOrderReference() string {
 	return providers.OrderReference(a.Order)

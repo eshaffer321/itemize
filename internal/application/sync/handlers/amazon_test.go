@@ -31,6 +31,8 @@ type mockAmazonOrder struct {
 	total          float64
 	subtotal       float64
 	tax            float64
+	tip            float64
+	fees           float64
 	items          []providers.OrderItem
 	bankCharges    []float64
 	chargeDates    []time.Time
@@ -44,8 +46,8 @@ func (m *mockAmazonOrder) GetDate() time.Time              { return m.date }
 func (m *mockAmazonOrder) GetTotal() float64               { return m.total }
 func (m *mockAmazonOrder) GetSubtotal() float64            { return m.subtotal }
 func (m *mockAmazonOrder) GetTax() float64                 { return m.tax }
-func (m *mockAmazonOrder) GetTip() float64                 { return 0 }
-func (m *mockAmazonOrder) GetFees() float64                { return 0 }
+func (m *mockAmazonOrder) GetTip() float64                 { return m.tip }
+func (m *mockAmazonOrder) GetFees() float64                { return m.fees }
 func (m *mockAmazonOrder) GetItems() []providers.OrderItem { return m.items }
 func (m *mockAmazonOrder) GetProviderName() string         { return "Amazon" }
 func (m *mockAmazonOrder) GetRawData() interface{}         { return nil }
@@ -1137,14 +1139,14 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 		allocations: allocation.Allocations,
 		baseItems:   baseItems,
 	}
-	categorizer := &fixedCategorizer{result: &categorizer.CategorizationResult{Categorizations: []categorizer.ItemCategorization{
+	fixedCat := &fixedCategorizer{result: &categorizer.CategorizationResult{Categorizations: []categorizer.ItemCategorization{
 		{ItemName: "item 1", CategoryID: "clothing", CategoryName: "Clothing"},
 		{ItemName: "item 2", CategoryID: "clothing", CategoryName: "Clothing"},
 		{ItemName: "item 3", CategoryID: "clothing", CategoryName: "Clothing"},
 		{ItemName: "sheet set", CategoryID: "home", CategoryName: "Home & Garden"},
 		{ItemName: "item 5", CategoryID: "clothing", CategoryName: "Clothing"},
 	}}}
-	realSplitter := splitter.NewSplitter(categorizer)
+	realSplitter := splitter.NewSplitter(fixedCat)
 
 	res, err := realSplitter.SplitOrder(
 		context.Background(),
@@ -1167,6 +1169,52 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 	assert.Equal(t, -75.19, amountsByCategory["clothing"])
 	assert.Equal(t, -148.84, amountsByCategory["home"]+amountsByCategory["clothing"])
 	assert.Contains(t, notesByCategory["home"], "$73.65")
+
+	// Small allocated charge with order-level shipping/fees or tip must not double-count
+	// extras (which otherwise stays inside roundingTolerance and shifts a cent between splits).
+	for _, tc := range []struct {
+		name string
+		tip  float64
+		fees float64
+	}{
+		{name: "shipping fees", fees: 1.00},
+		{name: "tip", tip: 1.00},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			smallOrder := &mockAmazonOrder{
+				id:       "amazon-extras-regression",
+				total:    101.00,
+				subtotal: 100.00,
+				tip:      tc.tip,
+				fees:     tc.fees,
+			}
+			allocatedSmall := &allocatedAmazonOrder{
+				Order: smallOrder,
+				allocations: []allocator.Allocation{
+					{Name: "item a", AllocatedCost: 0.50},
+					{Name: "item b", AllocatedCost: 0.50},
+				},
+			}
+			cat := &fixedCategorizer{result: &categorizer.CategorizationResult{Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "item a", CategoryID: "clothing", CategoryName: "Clothing"},
+				{ItemName: "item b", CategoryID: "home", CategoryName: "Home & Garden"},
+			}}}
+
+			res, err := splitter.NewSplitter(cat).SplitOrder(
+				context.Background(),
+				allocatedSmall,
+				&monarch.Transaction{ID: "txn-small", Amount: -1.00},
+				nil,
+				nil,
+			)
+			require.NoError(t, err)
+			require.Len(t, res.Splits, 2)
+			assert.Equal(t, -0.50, res.Splits[0].Amount)
+			assert.Equal(t, -0.50, res.Splits[1].Amount)
+			assert.Equal(t, 0.0, allocatedSmall.GetTip())
+			assert.Equal(t, 0.0, allocatedSmall.GetFees())
+		})
+	}
 }
 
 // Regression: a $58.11 order whose mattress pad was exchanged. Amazon lists
