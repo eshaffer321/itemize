@@ -10,6 +10,7 @@ import type {
   SourceCounts,
   StartMultiSyncRequest,
   StartSyncRequest,
+  StartSyncResponse,
   SyncJobResponse,
   SyncResultResponse,
   SyncRunListResponse,
@@ -145,7 +146,7 @@ function parseInitialPrefill(search: string): InitialPrefill {
   }
 
   const rawOrderId = params.get("order_id")?.trim() ?? "";
-  if (rawOrderId && !/[\r\n]/.test(rawOrderId)) {
+  if (prefill.provider && rawOrderId && !/[\r\n]/.test(rawOrderId)) {
     prefill.orderId = rawOrderId;
   }
 
@@ -680,6 +681,7 @@ export function SyncView() {
   let jobsSeq = 0;
   let runsAbort: AbortController | undefined;
   let runsSeq = 0;
+  let runsUserInFlight = false;
   let activeJobsSnapshot: SyncJobResponse[] = [];
   let recentJobsSnapshot: SyncJobResponse[] = [];
   let selectedJobIdSnapshot: string | null = null;
@@ -1052,6 +1054,22 @@ export function SyncView() {
     }
   }
 
+  function hasUnappliedRunsFilter(): boolean {
+    return (
+      runsFilterProviderDraft !== runsProviderSnapshot ||
+      runsFilterDryRunDraft !== runsDryRunSnapshot
+    );
+  }
+
+  function paginateRuns(targetOffset: number) {
+    const offset = hasUnappliedRunsFilter() ? 0 : targetOffset;
+    void loadRuns({
+      provider: runsFilterProviderDraft,
+      dryRun: runsFilterDryRunDraft,
+      offset,
+    });
+  }
+
   async function loadRuns(
     overrides?: {
       provider?: string;
@@ -1060,13 +1078,21 @@ export function SyncView() {
     },
     trackRequest = true,
   ) {
+    if (!trackRequest && runsUserInFlight) {
+      return;
+    }
+
     runsAbort?.abort();
     const controller = new AbortController();
     runsAbort = controller;
     const seq = ++runsSeq;
+    runsUserInFlight = trackRequest;
 
+    const preserveError = !trackRequest && hasUnappliedRunsFilter() && runsError() !== null;
     setRunsLoading(true);
-    setRunsError(null);
+    if (!preserveError) {
+      setRunsError(null);
+    }
 
     const provider = overrides?.provider ?? runsProviderSnapshot;
     const dryFilter = overrides?.dryRun ?? runsDryRunSnapshot;
@@ -1100,9 +1126,12 @@ export function SyncView() {
         setAuthError(err);
         return;
       }
-      setRunsError(err instanceof Error ? err.message : String(err));
+      if (!preserveError) {
+        setRunsError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (!disposed && seq === runsSeq) {
+        runsUserInFlight = false;
         setRunsLoading(false);
       }
     }
@@ -1149,6 +1178,66 @@ export function SyncView() {
       }
       return prev.filter((item) => item !== targetKey);
     });
+  }
+
+  async function launchJob(
+    run: () => Promise<StartSyncResponse>,
+    isDryRun: boolean,
+    includeAccount: boolean,
+  ) {
+    setLaunching(true);
+    try {
+      const started = await run();
+      if (disposed) {
+        return;
+      }
+      if (!isDryRun) {
+        setLiveConfirmed(false);
+      }
+      const now = new Date().toISOString();
+      const placeholder: SyncJobResponse = {
+        job_id: started.job_id,
+        provider: started.provider,
+        ...(includeAccount && started.account !== undefined ? { account: started.account } : {}),
+        status: started.status,
+        dry_run: isDryRun,
+        started_at: now,
+        progress: {
+          current_phase: "pending",
+          total_orders: 0,
+          processed_orders: 0,
+          skipped_orders: 0,
+          errored_orders: 0,
+          last_update: now,
+        },
+      };
+      invalidateJobsRefresh();
+      commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
+      commitSelectedJobId(started.job_id);
+      setJobsUnavailable(null);
+      setJobsError(null);
+      setPollError(null);
+      startPollingNow();
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return;
+      }
+      const formatted = formatLaunchError(err);
+      setLaunchError(formatted.message);
+      setLaunchConflict(formatted.isConflict);
+      if (formatted.isConflict) {
+        void refreshJobs();
+      }
+    } finally {
+      if (!disposed) {
+        setLaunching(false);
+      }
+    }
   }
 
   async function handleSubmit(e: SubmitEvent) {
@@ -1203,58 +1292,7 @@ export function SyncView() {
         req.account = trimmedAccount;
       }
 
-      setLaunching(true);
-      try {
-        const started = await startSync(req);
-        if (disposed) {
-          return;
-        }
-        if (!isDryRun) {
-          setLiveConfirmed(false);
-        }
-        const placeholder: SyncJobResponse = {
-          job_id: started.job_id,
-          provider: started.provider,
-          account: started.account,
-          status: started.status,
-          dry_run: isDryRun,
-          started_at: new Date().toISOString(),
-          progress: {
-            current_phase: "pending",
-            total_orders: 0,
-            processed_orders: 0,
-            skipped_orders: 0,
-            errored_orders: 0,
-            last_update: new Date().toISOString(),
-          },
-        };
-        invalidateJobsRefresh();
-        commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
-        commitSelectedJobId(started.job_id);
-        setJobsUnavailable(null);
-        setJobsError(null);
-        setPollError(null);
-        startPollingNow();
-      } catch (err) {
-        if (disposed) {
-          return;
-        }
-        if (isUnauthorizedError(err)) {
-          stopPolling();
-          setAuthError(err);
-          return;
-        }
-        const formatted = formatLaunchError(err);
-        setLaunchError(formatted.message);
-        setLaunchConflict(formatted.isConflict);
-        if (formatted.isConflict) {
-          void refreshJobs();
-        }
-      } finally {
-        if (!disposed) {
-          setLaunching(false);
-        }
-      }
+      await launchJob(() => startSync(req), isDryRun, true);
       return;
     }
 
@@ -1284,57 +1322,7 @@ export function SyncView() {
       req.max_orders = maxOrdersParsed;
     }
 
-    setLaunching(true);
-    try {
-      const started = await startMultiSync(req);
-      if (disposed) {
-        return;
-      }
-      if (!isDryRun) {
-        setLiveConfirmed(false);
-      }
-      const placeholder: SyncJobResponse = {
-        job_id: started.job_id,
-        provider: started.provider,
-        status: started.status,
-        dry_run: isDryRun,
-        started_at: new Date().toISOString(),
-        progress: {
-          current_phase: "pending",
-          total_orders: 0,
-          processed_orders: 0,
-          skipped_orders: 0,
-          errored_orders: 0,
-          last_update: new Date().toISOString(),
-        },
-      };
-      invalidateJobsRefresh();
-      commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
-      commitSelectedJobId(started.job_id);
-      setJobsUnavailable(null);
-      setJobsError(null);
-      setPollError(null);
-      startPollingNow();
-    } catch (err) {
-      if (disposed) {
-        return;
-      }
-      if (isUnauthorizedError(err)) {
-        stopPolling();
-        setAuthError(err);
-        return;
-      }
-      const formatted = formatLaunchError(err);
-      setLaunchError(formatted.message);
-      setLaunchConflict(formatted.isConflict);
-      if (formatted.isConflict) {
-        void refreshJobs();
-      }
-    } finally {
-      if (!disposed) {
-        setLaunching(false);
-      }
-    }
+    await launchJob(() => startMultiSync(req), isDryRun, false);
   }
 
   async function handleCancelJob(jobId: string) {
@@ -2174,7 +2162,7 @@ export function SyncView() {
                     disabled={runsLoading() || !canGoPrev()}
                     onClick={() => {
                       const nextOffset = Math.max(0, data().offset - RUNS_PAGE_SIZE);
-                      void loadRuns({ offset: nextOffset });
+                      paginateRuns(nextOffset);
                     }}
                   >
                     Previous
@@ -2185,7 +2173,7 @@ export function SyncView() {
                     disabled={runsLoading() || !canGoNext()}
                     onClick={() => {
                       const nextOffset = data().offset + RUNS_PAGE_SIZE;
-                      void loadRuns({ offset: nextOffset });
+                      paginateRuns(nextOffset);
                     }}
                   >
                     Next

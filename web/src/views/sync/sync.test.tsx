@@ -361,7 +361,7 @@ function createBaseFetch(overrides?: {
   providers?: () => Promise<Response>;
   activeJobs?: () => Promise<Response>;
   allJobs?: () => Promise<Response>;
-  runs?: (url: URL) => Promise<Response>;
+  runs?: (url: URL, init?: RequestInit) => Promise<Response>;
   startSync?: (init?: RequestInit) => Promise<Response>;
   startMultiSync?: (init?: RequestInit) => Promise<Response>;
   getJob?: (jobId: string, init?: RequestInit) => Promise<Response>;
@@ -406,7 +406,7 @@ function createBaseFetch(overrides?: {
       return jsonResponse({ message: "Sync job cancelled successfully" });
     }
     if (method === "GET" && url.pathname === "/api/runs") {
-      return overrides?.runs ? overrides.runs(url) : jsonResponse(sampleRuns);
+      return overrides?.runs ? overrides.runs(url, init) : jsonResponse(sampleRuns);
     }
     return jsonResponse({ code: "not_found", message: `unexpected ${method} ${raw}` }, 404);
   });
@@ -1718,6 +1718,39 @@ describe("SyncView", () => {
     expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("");
   });
 
+  it("ignores order_id prefill when provider is missing or unknown", async () => {
+    const costcoOnly: ProvidersResponse = {
+      count: 1,
+      providers: sampleProviders.providers.filter((p) => p.provider === "costco"),
+    };
+    vi.stubGlobal("fetch", createBaseFetch({ providers: async () => jsonResponse(costcoOnly) }));
+
+    mountAt("/sync?order_id=ORD-999");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "costco",
+    );
+    expect((document.body.querySelector("#sync-order-id") as HTMLInputElement).value).toBe("");
+
+    unmount();
+    mountAt("/sync?provider=unknown_shop&order_id=ORD-999");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "costco",
+    );
+    expect((document.body.querySelector("#sync-order-id") as HTMLInputElement).value).toBe("");
+
+    unmount();
+    mountAt("/sync?provider=costco&order_id=ORD-999");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "costco",
+    );
+    expect((document.body.querySelector("#sync-order-id") as HTMLInputElement).value).toBe(
+      "ORD-999",
+    );
+  });
+
   it("resets liveConfirmed when editing orderId, Clear Order ID, lookbackDays, maxOrders, or multi-target selectors", async () => {
     vi.stubGlobal("fetch", createBaseFetch());
 
@@ -2160,14 +2193,20 @@ describe("SyncView", () => {
       expect(document.body.textContent).toContain("Could not load runs: walmart failed");
     });
 
-    // Job completes via pollOnce: must refresh committed (provider=null, offset=20), NOT walmart+offset=20.
+    // Job completes via pollOnce: must refresh committed (provider=null, offset=20), NOT walmart+offset=20,
+    // and must keep the failed-filter alert visible while the dropdown still reads "walmart".
     await vi.advanceTimersByTimeAsync(1000);
     await vi.waitFor(() => {
       expect(pollCount).toBe(2);
       expect(runQueries.length).toBe(4);
       expect(document.body.textContent).toContain("Showing 21–21 of 21");
       const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
-      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+      expect(runsSection?.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not load runs: walmart failed",
+      );
+      expect(
+        (document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value,
+      ).toBe("walmart");
     });
     expect(runQueries[3]).toEqual({ provider: null, offset: 20 });
 
@@ -2176,8 +2215,264 @@ describe("SyncView", () => {
     findButton("Refresh runs").click();
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("0 runs");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        (document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value,
+      ).toBe("walmart");
     });
     expect(runQueries[4]).toEqual({ provider: "walmart", offset: 0 });
+  });
+
+  it("does not abort an in-flight user filter request when pollOnce sees a job complete", async () => {
+    vi.useFakeTimers();
+    const runningJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-inflight-filter",
+      status: "running",
+      completed_at: undefined,
+      result: undefined,
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 1,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:01Z",
+      },
+    };
+    const doneJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-inflight-filter",
+      status: "completed",
+    };
+
+    let pollCount = 0;
+    let walmartSignal: AbortSignal | undefined;
+    let resolveWalmart: ((res: Response) => void) | undefined;
+    const runQueries: Array<{ provider: string | null; offset: number }> = [];
+
+    const initialRun = {
+      id: 200,
+      provider: "costco",
+      started_at: "2026-12-25T10:00:00Z",
+      completed_at: "2026-12-25T10:00:05Z",
+      lookback_days: 30,
+      dry_run: true,
+      orders_found: 1,
+      orders_processed: 1,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [runningJob], count: 1 }),
+        getJob: async () => {
+          pollCount++;
+          return jsonResponse(pollCount === 1 ? runningJob : doneJob);
+        },
+        runs: async (url, init) => {
+          const provider = url.searchParams.get("provider");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          runQueries.push({ provider, offset });
+          if (provider === "walmart") {
+            walmartSignal = init?.signal ?? undefined;
+            return new Promise<Response>((resolve) => {
+              resolveWalmart = resolve;
+            });
+          }
+          return jsonResponse(makeRunList([initialRun], 1, 0, 20));
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("#200");
+      expect(pollCount).toBe(1);
+    });
+
+    // Start a manual filter change and keep it in flight.
+    setInputValue(
+      document.body.querySelector("#runs-filter-provider") as HTMLSelectElement,
+      "walmart",
+    );
+    await vi.waitFor(() => {
+      expect(runQueries.length).toBe(2);
+      expect(resolveWalmart).toBeDefined();
+    });
+
+    // Job completes while the user's filter request is still in flight.
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(pollCount).toBe(2);
+      expect(document.body.textContent).toContain("No active sync jobs.");
+    });
+
+    expect(walmartSignal?.aborted).toBe(false);
+    expect(runQueries).toEqual([
+      { provider: null, offset: 0 },
+      { provider: "walmart", offset: 0 },
+    ]);
+
+    resolveWalmart?.(jsonResponse(makeRunList([], 0, 0, 20)));
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("0 runs");
+      expect(
+        (document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value,
+      ).toBe("walmart");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+    });
+  });
+
+  it("uses visible filter values with offset 0 when paginating after a failed filter change", async () => {
+    const page1Runs = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 - i,
+      provider: "costco",
+      started_at: "2026-12-25T10:00:00Z",
+      completed_at: "2026-12-25T10:00:05Z",
+      lookback_days: 30,
+      dry_run: true,
+      orders_found: 1,
+      orders_processed: 1,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    }));
+    const page2Runs = [
+      {
+        id: 80,
+        provider: "costco",
+        started_at: "2026-12-20T10:00:00Z",
+        completed_at: "2026-12-20T10:00:05Z",
+        lookback_days: 30,
+        dry_run: false,
+        orders_found: 1,
+        orders_processed: 1,
+        orders_skipped: 0,
+        orders_errored: 0,
+        status: "completed",
+      },
+    ];
+
+    let failWalmart = true;
+    const runQueries: Array<{ provider: string | null; dryRun: string | null; offset: number }> =
+      [];
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        runs: async (url) => {
+          const provider = url.searchParams.get("provider");
+          const dryRun = url.searchParams.get("dry_run");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          runQueries.push({ provider, dryRun, offset });
+          if (failWalmart && provider === "walmart") {
+            return jsonResponse({ code: "internal_error", message: "walmart failed" }, 500);
+          }
+          if (provider === "walmart") {
+            return jsonResponse(makeRunList([], 0, 0, 20));
+          }
+          return jsonResponse(
+            offset === 0 ? makeRunList(page1Runs, 21, 0, 20) : makeRunList(page2Runs, 21, 20, 20),
+          );
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+    });
+
+    // From page 1: fail filter change to walmart, then click Next -> must stay on walmart with offset 0.
+    setInputValue(
+      document.body.querySelector("#runs-filter-provider") as HTMLSelectElement,
+      "walmart",
+    );
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+      expect(findButton("Next").disabled).toBe(false);
+    });
+
+    findButton("Next").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(runQueries.length).toBe(3);
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+      expect(findButton("Refresh runs").disabled).toBe(false);
+    });
+    expect(runQueries[2]).toEqual({ provider: "walmart", dryRun: null, offset: 0 });
+    expect((document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value).toBe(
+      "walmart",
+    );
+
+    // Reset filter to All providers, go to page 2, fail walmart + dry_run=true, then click Previous.
+    setInputValue(document.body.querySelector("#runs-filter-provider") as HTMLSelectElement, "");
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+      expect(findButton("Next").disabled).toBe(false);
+    });
+
+    findButton("Next").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 21–21 of 21");
+      expect(findButton("Previous").disabled).toBe(false);
+    });
+
+    setInputValue(
+      document.body.querySelector("#runs-filter-provider") as HTMLSelectElement,
+      "walmart",
+    );
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+      expect(findButton("Previous").disabled).toBe(false);
+    });
+
+    setInputValue(document.body.querySelector("#runs-filter-dry-run") as HTMLSelectElement, "true");
+    flush();
+    await vi.waitFor(() => {
+      expect(runQueries.length).toBe(7);
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+      expect(findButton("Previous").disabled).toBe(false);
+    });
+
+    findButton("Previous").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(runQueries.length).toBe(8);
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+      expect(findButton("Refresh runs").disabled).toBe(false);
+    });
+    expect(runQueries[7]).toEqual({ provider: "walmart", dryRun: "true", offset: 0 });
+    expect((document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value).toBe(
+      "walmart",
+    );
+    expect((document.body.querySelector("#runs-filter-dry-run") as HTMLSelectElement).value).toBe(
+      "true",
+    );
+
+    // Refresh runs must still target walmart + dry_run=true + offset 0.
+    failWalmart = false;
+    findButton("Refresh runs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("0 runs");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(runQueries[8]).toEqual({ provider: "walmart", dryRun: "true", offset: 0 });
   });
 
   it("clears pollError and refreshes runs when refreshJobs sees an active job become terminal", async () => {
@@ -2370,5 +2665,153 @@ describe("SyncView", () => {
     expect(
       (document.body.querySelector("#sync-lookback-days") as HTMLInputElement).placeholder,
     ).toBe("14 (default)");
+  });
+
+  it("resets liveConfirmed and handles 409, 503, 400, 502, and 401 errors on multi-target sync", async () => {
+    setStoredToken("multi-token-123");
+    let mode: "ok" | "conflict" | "unavailable" | "bad_request" | "monarch_502" | "unauth" = "ok";
+    let submittedBody: unknown;
+    let activeJobsCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => {
+          activeJobsCalls++;
+          return jsonResponse({ jobs: [], count: 0 });
+        },
+        startMultiSync: async (init) => {
+          submittedBody = JSON.parse(String(init?.body));
+          switch (mode) {
+            case "ok":
+              return jsonResponse(
+                { job_id: "multi-live-1", provider: "all", status: "pending" },
+                202,
+              );
+            case "conflict":
+              return jsonResponse(
+                { code: "sync_conflict", message: "sync already running" },
+                409,
+                "Conflict",
+              );
+            case "unavailable":
+              return jsonResponse(
+                { code: ErrCodeNotConfigured, message: "LLM API key not configured" },
+                503,
+                "Service Unavailable",
+              );
+            case "bad_request":
+              return jsonResponse(
+                { code: "bad_request", message: "invalid provider target" },
+                400,
+                "Bad Request",
+              );
+            case "monarch_502":
+              return jsonResponse(
+                { code: "monarch_auth_failed", message: "Monarch session expired" },
+                502,
+                "Bad Gateway",
+              );
+            case "unauth":
+              return jsonResponse(
+                { code: ErrCodeUnauthorized, message: "token rejected" },
+                401,
+                "Unauthorized",
+              );
+          }
+        },
+        getJob: async (jobId) => jsonResponse({ ...multiCompletedJob, job_id: jobId }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    findButton("Multi-target").click();
+    flush();
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(true);
+
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(false);
+
+    // 1. Live launch succeeds and resets liveConfirmed.
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(submittedBody).toMatchObject({ dry_run: false });
+      expect(findButton("Start multi live sync").disabled).toBe(true);
+      expect(document.body.textContent).toContain("multi-live-1");
+    });
+
+    const waitForIdleLaunch = async () => {
+      const confirmBtn = Array.from(document.body.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === "Confirm live sync",
+      );
+      if (confirmBtn) {
+        confirmBtn.click();
+        flush();
+      }
+      await vi.waitFor(() => {
+        expect(findButton("Start multi live sync").disabled).toBe(false);
+      });
+    };
+
+    // 2. 409 sync_conflict triggers refreshJobs() and preserves token.
+    const activeBeforeConflict = activeJobsCalls;
+    mode = "conflict";
+    await waitForIdleLaunch();
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Another sync is already running: sync already running",
+      );
+      expect(activeJobsCalls).toBeGreaterThan(activeBeforeConflict);
+    });
+    expect(getStoredToken()).toBe("multi-token-123");
+
+    // 3. 503 not_configured preserves token.
+    mode = "unavailable";
+    await waitForIdleLaunch();
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Sync is currently unavailable: LLM API key not configured",
+      );
+    });
+    expect(getStoredToken()).toBe("multi-token-123");
+
+    // 4. 400 bad_request preserves token.
+    mode = "bad_request";
+    await waitForIdleLaunch();
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Invalid sync request: invalid provider target",
+      );
+    });
+    expect(getStoredToken()).toBe("multi-token-123");
+
+    // 5. 502 monarch_auth_failed must NOT be treated as 401 or clear token.
+    mode = "monarch_502";
+    await waitForIdleLaunch();
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch session expired",
+      );
+    });
+    expect(document.body.textContent).not.toContain("API token required");
+    expect(getStoredToken()).toBe("multi-token-123");
+
+    // 6. 401 unauthorized propagates to TokenPrompt and clears stored token.
+    mode = "unauth";
+    await waitForIdleLaunch();
+    findButton("Start multi live sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
   });
 });
