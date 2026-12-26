@@ -32,7 +32,7 @@ const sampleStatus: StatusResponse = {
       provider: "walmart",
       run_id: 13,
       started_at: "2026-12-24T13:00:00Z",
-      status: "failed",
+      status: "completed_with_errors",
       dry_run: true,
       orders_found: 2,
       orders_processed: 0,
@@ -180,7 +180,19 @@ describe("App Health view", () => {
       expect(container.textContent).toContain("costco");
       expect(container.textContent).toContain("walmart");
       expect(container.textContent).toContain("dry-run");
+      expect(container.textContent).toContain("completed_with_errors");
+      expect(container.textContent).toContain("2026-12-24 12:00:08 UTC");
     });
+
+    // Run status badges map SQLite's actual statuses, and unfinished runs never show started_at as Finished.
+    const runRows = Array.from(container.querySelectorAll(".runs-table tbody tr"));
+    expect(runRows).toHaveLength(2);
+    expect(runRows[0]?.querySelector(".badge-ok")?.textContent).toBe("completed");
+    expect(runRows[1]?.querySelector(".badge-fail")?.textContent).toBe("completed_with_errors");
+    const walmartCells = runRows[1]?.querySelectorAll("td");
+    expect(walmartCells?.[6]?.textContent).toBe("—");
+    expect(walmartCells?.[6]?.querySelector("time")).toBeNull();
+    expect(container.textContent).not.toContain("2026-12-24 13:00:00 UTC");
 
     // Never sends offline=false on mount, and never sends Authorization on default loopback.
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -352,26 +364,39 @@ describe("App Health view", () => {
     });
   });
 
-  it("transitions to token prompt if Run live check receives 401 unauthorized", async () => {
-    const savedToken = "rotated-token-0123456789abcdef01";
-    window.sessionStorage.setItem("itemize.apiToken", savedToken);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
-        if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
-        if (url === "/api/doctor?offline=false") {
-          return Promise.resolve(
-            jsonResponse(
-              { code: ErrCodeUnauthorized, message: "authentication required" },
-              401,
-              "Unauthorized",
-            ),
-          );
+  it("recovers cleanly when Run live check receives 401 unauthorized and user submits a new token", async () => {
+    const oldToken = "rotated-token-0123456789abcdef01";
+    const newToken = "fresh-token-0123456789abcdef0123";
+    let statusCalls = 0;
+    let doctorCalls = 0;
+    window.sessionStorage.setItem("itemize.apiToken", oldToken);
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const headers = init?.headers as Record<string, string> | undefined;
+      const auth = headers?.Authorization;
+      if (url === "/api/status") {
+        statusCalls++;
+        if (auth === `Bearer ${oldToken}` || auth === `Bearer ${newToken}`) {
+          return Promise.resolve(jsonResponse(sampleStatus));
         }
-        throw new Error(`unexpected fetch URL: ${url}`);
-      }),
-    );
+      }
+      if (url === "/api/doctor") {
+        doctorCalls++;
+        if (auth === `Bearer ${oldToken}` || auth === `Bearer ${newToken}`) {
+          return Promise.resolve(jsonResponse(sampleDoctor));
+        }
+      }
+      if (url === "/api/doctor?offline=false" && auth === `Bearer ${newToken}`) {
+        return Promise.resolve(jsonResponse({ ...sampleDoctor, offline: false }));
+      }
+      return Promise.resolve(
+        jsonResponse(
+          { code: ErrCodeUnauthorized, message: "authentication required" },
+          401,
+          "Unauthorized",
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
 
     const container = mountApp();
 
@@ -390,10 +415,26 @@ describe("App Health view", () => {
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
       expect(findButton(container, "Clear token")).toBeUndefined();
     });
+
+    // Submitting a replacement token must remount HealthView and refetch instead of re-throwing stale 401.
+    submitToken(container, newToken);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(statusCalls).toBe(2);
+      expect(doctorCalls).toBe(2);
+      expect(container.textContent).toContain("Subsystems");
+      expect(container.textContent).toContain("Diagnostics");
+      expect(container.querySelector("form")).toBeNull();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(findButton(container, "Clear token")).toBeDefined();
+    });
+    expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(newToken);
   });
 
-  it("renders error alert on /api/status failure and retries when clicking Retry", async () => {
+  it("renders error alert on /api/status failure and refetches both status and doctor on Retry", async () => {
     let statusAttempts = 0;
+    let doctorAttempts = 0;
     const fetchMock = vi.fn((url: string) => {
       if (url === "/api/status") {
         statusAttempts++;
@@ -408,7 +449,19 @@ describe("App Health view", () => {
         }
         return Promise.resolve(jsonResponse(sampleStatus));
       }
-      if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+      if (url === "/api/doctor") {
+        doctorAttempts++;
+        if (doctorAttempts === 1) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: "internal_error", message: "doctor startup error" },
+              500,
+              "Internal Server Error",
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleDoctor));
+      }
       throw new Error(`unexpected fetch URL: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -429,11 +482,211 @@ describe("App Health view", () => {
     await vi.waitFor(() => {
       flush();
       expect(statusAttempts).toBe(2);
+      expect(doctorAttempts).toBe(2);
       expect(container.textContent).toContain("Subsystems");
       expect(container.textContent).toContain("Diagnostics");
+      expect(container.textContent).toContain("SQLite OK (12 cached items)");
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.textContent).not.toContain("Loading…");
     });
+  });
+
+  it("ignores delayed mount-time doctor 401 after unlocking with a valid token", async () => {
+    const staleToken = "stale-token-0123456789abcdef0123";
+    const validToken = "valid-token-0123456789abcdef0123";
+    window.sessionStorage.setItem("itemize.apiToken", staleToken);
+
+    let resolveStaleDoctor!: (res: Response) => void;
+    const staleDoctorPending = new Promise<Response>((resolve) => {
+      resolveStaleDoctor = resolve;
+    });
+    let doctorCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        const auth = headers?.Authorization;
+        if (url === "/api/doctor") {
+          doctorCalls++;
+          if (doctorCalls === 1) {
+            return staleDoctorPending;
+          }
+        }
+        if (auth === `Bearer ${validToken}`) {
+          if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+          if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+        }
+        return Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeUnauthorized, message: "authentication required" },
+            401,
+            "Unauthorized",
+          ),
+        );
+      }),
+    );
+
+    const container = mountApp();
+
+    // /api/status returns 401 first while the initial /api/doctor request is still in flight.
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Invalid API token");
+    });
+
+    // User unlocks with a valid replacement token before the original /api/doctor settles.
+    submitToken(container, validToken);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(doctorCalls).toBe(2);
+      expect(container.textContent).toContain("Subsystems");
+      expect(container.textContent).toContain("SQLite OK (12 cached items)");
+      expect(findButton(container, "Clear token")).toBeDefined();
+    });
+
+    // Delayed 401 from the initial /api/doctor must not clear validToken or re-open TokenPrompt.
+    resolveStaleDoctor(
+      jsonResponse(
+        { code: ErrCodeUnauthorized, message: "authentication required" },
+        401,
+        "Unauthorized",
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(validToken);
+    expect(container.querySelector("form")).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain("Subsystems");
+    expect(findButton(container, "Clear token")).toBeDefined();
+  });
+
+  it("shows diagnostics error alert on initial /api/doctor 500 and handles 503 during live check", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+        if (url === "/api/doctor") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: "internal_error", message: "doctor probe crashed" },
+              500,
+              "Internal Server Error",
+            ),
+          );
+        }
+        if (url === "/api/doctor?offline=false") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "doctor temporarily unavailable" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Subsystems");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not load diagnostics: doctor probe crashed",
+      );
+    });
+
+    findButton(container, "Run live check")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "Diagnostics unavailable: doctor temporarily unavailable",
+      );
+      expect(container.textContent).toContain("Subsystems");
+    });
+  });
+
+  it("renders empty checks message and ignores in-flight live check when Clear token unmounts view", async () => {
+    const savedToken = "live-clear-token-0123456789abcdef";
+    window.sessionStorage.setItem("itemize.apiToken", savedToken);
+    let resolveLive!: (res: Response) => void;
+    const livePending = new Promise<Response>((resolve) => {
+      resolveLive = resolve;
+    });
+    const emptyDoctor: DoctorResponse = {
+      offline: true,
+      timeout: "10s",
+      healthy: true,
+      checks: [],
+      summary: { ok: 0, warn: 0, failed: 0, skipped: 0 },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        if (headers?.Authorization !== `Bearer ${savedToken}`) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+        if (url === "/api/doctor") return Promise.resolve(jsonResponse(emptyDoctor));
+        if (url === "/api/doctor?offline=false") return livePending;
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("No diagnostic checks reported.");
+      expect(findButton(container, "Run live check")).toBeDefined();
+    });
+
+    // Start live check, then immediately Clear token before it settles.
+    findButton(container, "Run live check")?.click();
+    flush();
+    expect(findButton(container, "Running live check…")?.disabled).toBe(true);
+
+    findButton(container, "Clear token")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    // Late 500 from the cancelled view's live probe must be ignored cleanly.
+    resolveLive(
+      jsonResponse(
+        { code: "internal_error", message: "stale failure" },
+        500,
+        "Internal Server Error",
+      ),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    flush();
+
+    expect(container.querySelector("h2")?.textContent).toBe("API token required");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("handles 401 prompt, client validation, wrong token rejection, valid token unlock, and Clear token", async () => {

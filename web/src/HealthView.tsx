@@ -58,6 +58,7 @@ function runStatusClass(status: string): string {
     case "running":
     case "pending":
       return "badge-warn";
+    case "completed_with_errors":
     case "failed":
     case "error":
       return "badge-fail";
@@ -136,7 +137,8 @@ async function fetchDoctorSafe(opts?: { offline?: boolean }): Promise<DoctorLoad
 }
 
 export function HealthView() {
-  // Async memos live inside HealthView so Errored's reset() re-mounts them cleanly.
+  // Async memos live inside HealthView so bumping App's sessionEpoch remounts
+  // them cleanly on Retry, Unlock, and Clear token.
   // Initial load always calls GET /api/doctor offline (never offline=false on mount).
   const status = createMemo(() => getStatus());
   const initialDoctor = createMemo(() => fetchDoctorSafe());
@@ -486,9 +488,11 @@ export function HealthView() {
                         {run.orders_errored}
                       </td>
                       <td class="tabular">
-                        <time datetime={run.completed_at || run.started_at}>
-                          {formatTimestamp(run.completed_at || run.started_at)}
-                        </time>
+                        <Show when={run.completed_at} fallback="—">
+                          {(completedAt) => (
+                            <time datetime={completedAt()}>{formatTimestamp(completedAt())}</time>
+                          )}
+                        </Show>
                       </td>
                     </tr>
                   )}

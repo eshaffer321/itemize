@@ -79,9 +79,13 @@ export function App() {
     return subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
   });
 
+  function remountSession() {
+    setSessionEpoch((n) => n + 1);
+  }
+
   function handleClearToken() {
     clearStoredToken();
-    setSessionEpoch((n) => n + 1);
+    remountSession();
   }
 
   return (
@@ -99,19 +103,24 @@ export function App() {
       </header>
       <Show when={sessionEpoch()} keyed>
         <Errored
-          fallback={(err, reset) => (
+          // WHY: Solid 2.0's Errored reset() only recomputes failing sources and
+          // does not remount children, so Retry and Unlock bump sessionEpoch to
+          // dispose stale in-flight requests and reset HealthView state cleanly.
+          fallback={(err) => (
             <Show
               when={unauthorizedError(err())}
               fallback={
                 <div role="alert" class="error-banner error-panel">
                   <p>Could not load status: {String(err())}</p>
-                  <button type="button" class="btn-secondary" onClick={reset}>
+                  <button type="button" class="btn-secondary" onClick={remountSession}>
                     Retry
                   </button>
                 </div>
               }
             >
-              {(authErr) => <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={reset} />}
+              {(authErr) => (
+                <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={remountSession} />
+              )}
             </Show>
           )}
         >
