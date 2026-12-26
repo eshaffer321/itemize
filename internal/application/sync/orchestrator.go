@@ -96,8 +96,21 @@ func (o *Orchestrator) handleResult(
 				o.logger.Info("Order awaiting Monarch transaction", "order_id", order.GetID(), "reason", result.SkipReason)
 			}
 			if !opts.DryRun {
-				o.recordUnmatched(order, opts.Account, opts.Force, result, now)
-				o.recordPending(order, result.SkipReason)
+				alreadySynced := false
+				if o.storage != nil {
+					stored, err := o.storage.GetRecord(order.GetID())
+					if err != nil {
+						wrapped := fmt.Errorf("load processing record: %w", err)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+					alreadySynced = isSynced(stored)
+				}
+				if !alreadySynced {
+					o.recordUnmatched(order, opts.Account, opts.Force, result, now)
+					o.recordPending(order, result.SkipReason)
+				}
 				if len(result.Refunds) > 0 {
 					if saveErr := o.recordPendingRefundTransactions(order, result); saveErr != nil {
 						wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
