@@ -25,6 +25,11 @@ func NewRunsHandler(repo storage.Repository) *RunsHandler {
 
 // List handles GET /api/runs - returns filtered, paginated list of sync runs.
 func (h *RunsHandler) List(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	dryRun, err := ParseOptionalBoolParam(r, "dry_run")
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid dry_run parameter: must be a boolean"))
@@ -61,6 +66,11 @@ func (h *RunsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/runs/{id} - returns a single sync run by ID.
 func (h *RunsHandler) Get(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	idStr := chi.URLParam(r, "id")
 	if idStr == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("run ID is required"))

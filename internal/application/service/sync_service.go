@@ -280,9 +280,17 @@ func (s *SyncService) log() *slog.Logger {
 func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, error) {
 	req.Provider = NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
+	rawOrderID := req.OrderID
+	req.OrderID = strings.TrimSpace(req.OrderID)
 
 	if !s.isValidProvider(req.Provider) {
 		return "", fmt.Errorf("%w: invalid provider: %s", ErrInvalidSyncRequest, req.Provider)
+	}
+	if req.Provider == targets.ProviderWalmart && rawOrderID != "" {
+		return "", fmt.Errorf("%w: order_id is not supported for the walmart provider", ErrInvalidSyncRequest)
+	}
+	if rawOrderID != "" && req.OrderID == "" {
+		return "", fmt.Errorf("%w: order_id must not be whitespace-only", ErrInvalidSyncRequest)
 	}
 	if req.Account != "" && !targets.SupportsAccounts(req.Provider) {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)

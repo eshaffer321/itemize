@@ -1486,3 +1486,66 @@ func TestSyncHandler_NotConfiguredReturns503(t *testing.T) {
 		})
 	}
 }
+
+func TestSyncHandler_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
+	testenv.Isolate(t)
+
+	walmartCalled := make(chan struct{}, 1)
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			select {
+			case walmartCalled <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("intentional test stop")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{name: "walmart order_id", body: `{"provider":"walmart","order_id":"ORD-1","dry_run":true}`, wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "walmart padded order_id", body: `{"provider":"Walmart","order_id":"  ORD-1  ","dry_run":true}`, wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "walmart whitespace-only order_id", body: `{"provider":"walmart","order_id":"   ","dry_run":true}`, wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "costco whitespace-only order_id", body: `{"provider":"costco","order_id":"   ","dry_run":true}`, wantMsg: "order_id must not be whitespace-only"},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/sync", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.StartSync(rec, req)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+			assert.Contains(t, apiErr.Message, tc.wantMsg)
+		})
+	}
+	assert.Empty(t, walmartCalled, "walmart factory must not be called")
+	assert.Empty(t, svc.ListAllSyncJobs(), "rejected requests must not start sync jobs")
+
+	t.Run("trims order_id on non-walmart provider", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", strings.NewReader(`{"provider":"costco","order_id":"  COSTCO-99  ","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+
+		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		var resp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		job, err := svc.GetSyncJob(resp.JobID)
+		require.NoError(t, err)
+		assert.Equal(t, "COSTCO-99", job.Request.OrderID)
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(resp.JobID)
+			return getErr == nil && j.Status == service.StatusFailed
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1109,4 +1110,241 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 
 		assert.Equal(t, "Erick", ownersSvc.ResolveTargetOwner("walmart", "", false), "non-loopback 403 must not modify owners.yaml")
 	})
+}
+
+func TestServer_PercentEncodedPathParams(t *testing.T) {
+	const refundID = "homedepot-refund:WN123456"
+	const literalPctID = "ORD%201"
+	const encodedTxnID = "monarch-txn:123"
+
+	repo := storage.NewMockRepository()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for _, id := range []string{refundID, literalPctID} {
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID:       id,
+			Provider:      "homedepot",
+			OrderDate:     now,
+			ProcessedAt:   now,
+			TransactionID: "txn-" + id,
+			Status:        "success",
+		}))
+	}
+	require.NoError(t, repo.SaveLedger(&storage.OrderLedger{
+		OrderID:       refundID,
+		Provider:      "homedepot",
+		FetchedAt:     now,
+		LedgerState:   storage.LedgerStateCharged,
+		LedgerVersion: 1,
+		TotalCharged:  42.00,
+		ChargeCount:   1,
+	}))
+	require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    refundID,
+		Provider:   "homedepot",
+		OrderDate:  now.AddDate(0, 0, -7),
+		OrderTotal: 42.00,
+	}))
+
+	var gotTxnID string
+	stubMonarch, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: "https://monarch.test",
+		Cookie:  "session_id=test",
+		HTTPClient: &http.Client{
+			Transport: testRoundTripper(func(r *http.Request) (*http.Response, error) {
+				var gqlReq struct {
+					Variables struct {
+						ID string `json:"id"`
+					} `json:"variables"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&gqlReq)
+				gotTxnID = gqlReq.Variables.ID
+				body, _ := json.Marshal(map[string]any{
+					"data": map[string]any{
+						"getTransaction": map[string]any{
+							"id":        gqlReq.Variables.ID,
+							"date":      "2026-12-20",
+							"amount":    -42.00,
+							"plaidName": "HOME DEPOT",
+						},
+					},
+				})
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(body)),
+				}, nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+
+	srv := api.NewServer(
+		api.DefaultConfig(),
+		repo,
+		nil,
+		slog.New(slog.DiscardHandler),
+		api.WithMonarchProvider(func() (*monarch.Client, error) { return stubMonarch, nil }),
+	)
+
+	cases := []struct {
+		name        string
+		method      string
+		validPath   string
+		invalidBase string
+		invalidRaw  string
+		body        string
+		check       func(t *testing.T, rec *httptest.ResponseRecorder)
+	}{
+		{
+			name:        "GET /api/orders/{id}",
+			method:      http.MethodGet,
+			validPath:   "/api/orders/homedepot-refund%3AWN123456",
+			invalidBase: "/api/orders/ORD-1",
+			invalidRaw:  "/api/orders/%ZZ",
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.OrderDetailResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, refundID, resp.OrderID)
+			},
+		},
+		{
+			name:        "GET /api/orders/{orderID}/ledger",
+			method:      http.MethodGet,
+			validPath:   "/api/orders/homedepot-refund%3AWN123456/ledger",
+			invalidBase: "/api/orders/ORD-1/ledger",
+			invalidRaw:  "/api/orders/%ZZ/ledger",
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.LedgerResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, refundID, resp.OrderID)
+			},
+		},
+		{
+			name:        "GET /api/orders/{orderID}/ledgers",
+			method:      http.MethodGet,
+			validPath:   "/api/orders/homedepot-refund%3AWN123456/ledgers",
+			invalidBase: "/api/orders/ORD-1/ledgers",
+			invalidRaw:  "/api/orders/%ZZ/ledgers",
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.LedgerListResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, 1, resp.TotalCount)
+				require.Len(t, resp.Ledgers, 1)
+				assert.Equal(t, refundID, resp.Ledgers[0].OrderID)
+			},
+		},
+		{
+			name:        "GET /api/transactions/{id}",
+			method:      http.MethodGet,
+			validPath:   "/api/transactions/monarch-txn%3A123",
+			invalidBase: "/api/transactions/tx-1",
+			invalidRaw:  "/api/transactions/%ZZ",
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.TransactionDetailResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, encodedTxnID, gotTxnID)
+				assert.Equal(t, encodedTxnID, resp.ID)
+			},
+		},
+		{
+			name:        "GET /api/undo/snapshots/{orderId}",
+			method:      http.MethodGet,
+			validPath:   "/api/undo/snapshots/homedepot-refund%3AWN123456",
+			invalidBase: "/api/undo/snapshots/ORD-1",
+			invalidRaw:  "/api/undo/snapshots/%ZZ",
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.UndoSnapshotsResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, refundID, resp.OrderID)
+			},
+		},
+		{
+			name:        "POST /api/unmatched/{orderId}/dismiss",
+			method:      http.MethodPost,
+			validPath:   "/api/unmatched/homedepot-refund%3AWN123456/dismiss",
+			invalidBase: "/api/unmatched/ORD-1/dismiss",
+			invalidRaw:  "/api/unmatched/%ZZ/dismiss",
+			body:        `{"reason":"store credit"}`,
+			check: func(t *testing.T, rec *httptest.ResponseRecorder) {
+				var resp dto.DismissUnmatchedResponse
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+				assert.Equal(t, refundID, resp.OrderID)
+				assert.True(t, resp.Dismissed)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/decodes encoded id", func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req := newLoopbackRequest(tc.method, tc.validPath, body)
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			tc.check(t, rec)
+		})
+
+		t.Run(tc.name+"/rejects malformed escape", func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			req := newLoopbackRequest(tc.method, tc.invalidBase, body)
+			req.URL.RawPath = tc.invalidRaw
+			if tc.body != "" {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+			assert.Contains(t, apiErr.Message, "encoding")
+		})
+	}
+
+	t.Run("GET /api/orders/{id} does not double-decode literal percent sequence", func(t *testing.T) {
+		req := newLoopbackRequest(http.MethodGet, "/api/orders/ORD%25201", nil)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp dto.OrderDetailResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, literalPctID, resp.OrderID)
+	})
+}
+
+func TestServer_NilRepoReturns503(t *testing.T) {
+	srv := api.NewServer(api.DefaultConfig(), nil, nil, slog.New(slog.DiscardHandler))
+
+	for _, path := range []string{
+		"/api/orders",
+		"/api/orders/ORD-1",
+		"/api/items/search?q=milk",
+		"/api/items/search",
+		"/api/runs",
+		"/api/runs/1",
+		"/api/stats",
+		"/api/ledgers",
+		"/api/ledgers/1",
+		"/api/orders/ORD-1/ledger",
+		"/api/orders/ORD-1/ledgers",
+	} {
+		t.Run("GET "+path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+			assert.Equal(t, "storage is not configured", apiErr.Message)
+		})
+	}
 }
