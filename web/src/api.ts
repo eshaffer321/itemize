@@ -198,8 +198,8 @@ export async function requestJSON<T>(path: string, opts?: RequestOptions): Promi
   return (await res.json()) as T;
 }
 
-export function getJSON<T>(path: string): Promise<T> {
-  return requestJSON<T>(path);
+export function getJSON<T>(path: string, opts?: MutationOptions): Promise<T> {
+  return requestJSON<T>(path, opts);
 }
 
 export function postJSON<T>(path: string, body?: unknown, opts?: MutationOptions): Promise<T> {
