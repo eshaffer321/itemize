@@ -2303,14 +2303,24 @@ describe("ConnectView", () => {
       flush();
       expect(gptCancelCalls).toBe(1);
       expect(gptCard.querySelector('[role="alert"]')?.textContent).toContain("cancel boom");
+      expect(findButton(gptCard, "Retry status")).toBeDefined();
+      expect(findButton(gptCard, "Dismiss")).toBeDefined();
+      expect(findButton(gptCard, "Connect ChatGPT")?.disabled).toBe(false);
     });
+    const pollsAfterCancel500 = gptPollCalls;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(gptPollCalls).toBe(pollsAfterCancel500);
 
     findButton(gptCard, "Cancel")?.click();
     await vi.waitFor(() => {
       flush();
       expect(gptCancelCalls).toBe(2);
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
       expect(findButton(gptCard, "Retry status")).toBeDefined();
+      expect(findButton(gptCard, "Cancel")?.disabled).toBe(false);
     });
 
     const refreshesBeforeCancel404 = authStatusCalls;
@@ -2420,6 +2430,698 @@ describe("ConnectView", () => {
       expect(disconnectCalls).toBe(3);
       expect(container3.querySelector("h2")?.textContent).toBe("API token required");
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+  });
+
+  it("handles Cancel/Disconnect errors on live flows and start failures after stopped polling without freezing controls", async () => {
+    vi.useFakeTimers();
+    const token = "recovery-token-0123456789abcdef";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+
+    let costcoCancelCalls = 0;
+    let costcoPollCalls = 0;
+    let costcoDisconnectCalls = 0;
+    let costcoStartCalls = 0;
+    let walmartPollCalls = 0;
+    let authStartCalls = 0;
+    let authPollCalls = 0;
+    let authDisconnectCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets") {
+        return Promise.resolve(
+          jsonResponse({
+            targets: sampleTargets.targets.map((t) =>
+              t.name === "costco" ? { ...t, status: { connected: true, source: "keyring" } } : t,
+            ),
+          }),
+        );
+      }
+      if (url === "/api/connect/costco/start" && init?.method === "POST") {
+        costcoStartCalls++;
+        if (costcoStartCalls === 3) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeTooManyRequests, message: "active flow cap reached" },
+              429,
+              "Too Many Requests",
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: `cf-costco-${costcoStartCalls}`,
+              target: "costco",
+              state: "waiting_for_login",
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url.startsWith("/api/connect/flows/cf-costco-") && init?.method === "DELETE") {
+        costcoCancelCalls++;
+        if (costcoCancelCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "cancel failed" }, 500, "Error"),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ code: ErrCodeForbidden, message: "loopback required" }, 403, "Forbidden"),
+        );
+      }
+      if (url.startsWith("/api/connect/flows/cf-costco-")) {
+        costcoPollCalls++;
+        return Promise.resolve(
+          jsonResponse({ code: "internal_error", message: "costco poll failed" }, 500, "Error"),
+        );
+      }
+      if (url === "/api/connect/costco" && init?.method === "DELETE") {
+        costcoDisconnectCalls++;
+        return Promise.resolve(
+          jsonResponse({ code: "internal_error", message: "costco delete failed" }, 500, "Error"),
+        );
+      }
+      if (url === "/api/connect/walmart/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-walmart-409", target: "walmart", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/walmart" && init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({ code: ErrCodeConflict, message: "flow is committing" }, 409, "Conflict"),
+        );
+      }
+      if (url === "/api/connect/flows/cf-walmart-409") {
+        walmartPollCalls++;
+        return Promise.resolve(
+          jsonResponse({ flow_id: "cf-walmart-409", target: "walmart", state: "completed" }),
+        );
+      }
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        authStartCalls++;
+        if (authStartCalls === 3) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "auth start failed" }, 500, "Error"),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: `af-or-${authStartCalls}`,
+              provider: "openrouter",
+              status: "pending",
+              auth_url: "https://auth.example.com/or",
+              redirect_uri: "http://127.0.0.1:4123/callback",
+              browser_opened: false,
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/openrouter" && init?.method === "DELETE") {
+        authDisconnectCalls++;
+        if (authDisconnectCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeConflict, message: "oauth committing" }, 409, "Conflict"),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ code: "internal_error", message: "oauth delete failed" }, 500, "Error"),
+        );
+      }
+      if (url.startsWith("/api/auth/flows/af-or-")) {
+        authPollCalls++;
+        if (authPollCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({ flow_id: "af-or-1", provider: "openrouter", status: "completed" }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ code: "internal_error", message: "auth poll failed" }, 500, "Error"),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+    });
+
+    // (a) handleCancelConnect 500 stops polling and unlocks controls; 403 preserves token.
+    const costcoCard = findCard(container, "Costco");
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(costcoCard, "Cancel")).toBeDefined();
+    });
+    findButton(costcoCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoCancelCalls).toBe(1);
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain("cancel failed");
+      expect(findButton(costcoCard, "Retry status")).toBeDefined();
+      expect(findButton(costcoCard, "Dismiss")).toBeDefined();
+      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(false);
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(costcoPollCalls).toBe(0);
+
+    findButton(costcoCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoCancelCalls).toBe(2);
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+      expect(findButton(costcoCard, "Retry status")).toBeDefined();
+    });
+    findButton(costcoCard, "Dismiss")?.click();
+    flush();
+
+    // (b1) handleDisconnectTarget 500 on live flow stops polling and unlocks controls.
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoStartCalls).toBe(2);
+      expect(findButton(costcoCard, "Cancel")).toBeDefined();
+    });
+    findButton(costcoCard, "Disconnect")?.click();
+    flush();
+    findButton(costcoCard, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoDisconnectCalls).toBe(1);
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "costco delete failed",
+      );
+      expect(findButton(costcoCard, "Retry status")).toBeDefined();
+      expect(findButton(costcoCard, "Dismiss")).toBeDefined();
+      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(costcoPollCalls).toBe(0);
+
+    // (c1) Clicking Connect after poll-stopped non-terminal flow when start returns 429 keeps Retry status/Dismiss.
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoStartCalls).toBe(3);
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "active flow cap reached",
+      );
+      expect(findButton(costcoCard, "Retry status")).toBeDefined();
+      expect(findButton(costcoCard, "Dismiss")).toBeDefined();
+      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(false);
+    });
+
+    // (b2) handleDisconnectTarget 409 Conflict on live flow restarts poll immediately and completes.
+    const walmartCard = findCard(container, "Walmart");
+    findButton(walmartCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(walmartCard, "Cancel")).toBeDefined();
+    });
+    findButton(walmartCard, "Disconnect")?.click();
+    flush();
+    findButton(walmartCard, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(walmartPollCalls).toBe(1);
+      const updatedWalmart = findCard(container, "Walmart");
+      expect(updatedWalmart.textContent).toContain("Conflict: flow is committing");
+      expect(updatedWalmart.textContent).toContain("Completed");
+    });
+
+    // (b3) handleDisconnectAuth 409 Conflict on live OAuth flow restarts poll immediately and completes.
+    const openRouterCard = findCard(container, "OpenRouter");
+    findButton(openRouterCard, "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(openRouterCard, "Cancel")).toBeDefined();
+    });
+    const credRow = container.querySelector(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    if (!credRow) return;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    findButton(credRow, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(authDisconnectCalls).toBe(1);
+      expect(authPollCalls).toBe(1);
+      expect(container.textContent).toContain("Conflict: oauth committing");
+      expect(findCard(container, "OpenRouter").textContent).toContain("Completed");
+    });
+
+    // (b4) handleDisconnectAuth 500 on live OAuth flow stops polling and exposes Retry status/Dismiss.
+    const orCard2 = findCard(container, "OpenRouter");
+    findButton(orCard2, "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(authStartCalls).toBe(2);
+      expect(findButton(orCard2, "Cancel")).toBeDefined();
+    });
+    const credRow2 = container.querySelector(".connect-cred-row");
+    expect(credRow2).not.toBeNull();
+    if (!credRow2) return;
+    findButton(credRow2, "Disconnect")?.click();
+    flush();
+    findButton(credRow2, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(authDisconnectCalls).toBe(2);
+      expect(container.textContent).toContain("oauth delete failed");
+      expect(findButton(orCard2, "Retry status")).toBeDefined();
+      expect(findButton(orCard2, "Dismiss")).toBeDefined();
+      expect(findButton(orCard2, "Connect OpenRouter")?.disabled).toBe(false);
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(authPollCalls).toBe(1);
+
+    // (c2) Clicking Connect OpenRouter after poll-stopped flow when start fails keeps Retry status/Dismiss.
+    findButton(orCard2, "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(authStartCalls).toBe(3);
+      expect(orCard2.querySelector('[role="alert"]')?.textContent).toContain("auth start failed");
+      expect(findButton(orCard2, "Retry status")).toBeDefined();
+      expect(findButton(orCard2, "Dismiss")).toBeDefined();
+      expect(findButton(orCard2, "Connect OpenRouter")?.disabled).toBe(false);
+    });
+  });
+
+  it("preserves active AbortController when a superseded poll rejects with AbortError", async () => {
+    vi.useFakeTimers();
+    const connectSignals: AbortSignal[] = [];
+    const authSignals: AbortSignal[] = [];
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-abort", target: "monarch", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/flows/cf-abort") {
+        const signal = init?.signal as AbortSignal;
+        connectSignals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "af-abort",
+              provider: "chatgpt",
+              status: "pending",
+              auth_url: "https://auth.example.com/gpt",
+              redirect_uri: "http://127.0.0.1:4123/callback",
+              browser_opened: false,
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/flows/af-abort") {
+        const signal = init?.signal as AbortSignal;
+        authSignals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Monarch Money");
+    });
+
+    // Start both flows and trigger Poll #1.
+    const monarchCard = findCard(container, "Monarch Money");
+    const chatgptCard = findCard(container, "ChatGPT");
+    findButton(monarchCard, "Connect")?.click();
+    findButton(chatgptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(monarchCard, "Cancel")).toBeDefined();
+      expect(findButton(chatgptCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(connectSignals).toHaveLength(1);
+    expect(authSignals).toHaveLength(1);
+
+    // Cancel returns 409, aborting Poll #1 and immediately starting Poll #2.
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/api/connect/flows/cf-abort" && init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({ code: ErrCodeConflict, message: "still running" }, 409, "Conflict"),
+        );
+      }
+      if (url === "/api/connect/flows/cf-abort") {
+        const signal = init?.signal as AbortSignal;
+        connectSignals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      if (url === "/api/auth/flows/af-abort" && init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({ code: ErrCodeConflict, message: "still running" }, 409, "Conflict"),
+        );
+      }
+      if (url === "/api/auth/flows/af-abort") {
+        const signal = init?.signal as AbortSignal;
+        authSignals.push(signal);
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.reject(new Error(`unexpected fetch URL: ${url}`));
+    });
+
+    findButton(monarchCard, "Cancel")?.click();
+    findButton(chatgptCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(connectSignals).toHaveLength(2);
+      expect(authSignals).toHaveLength(2);
+    });
+    expect(connectSignals[0]?.aborted).toBe(true);
+    expect(authSignals[0]?.aborted).toBe(true);
+    expect(connectSignals[1]?.aborted).toBe(false);
+    expect(authSignals[1]?.aborted).toBe(false);
+
+    // Drain Poll #1's AbortError catch microtasks before unmounting and asserting Poll #2 is aborted.
+    await vi.advanceTimersByTimeAsync(0);
+    dispose?.();
+    dispose = undefined;
+    expect(connectSignals[1]?.aborted).toBe(true);
+    expect(authSignals[1]?.aborted).toBe(true);
+  });
+
+  it("scopes local selection warnings, clears them on disconnect or OAuth completion, and guards concurrent local model selections", async () => {
+    const cleanupWarning = "Could not delete stale fallback file";
+    const resolvedWarning = "Temporary build warning";
+    let resolveOllamaSelect!: (res: Response) => void;
+    let resolveLmSelect!: (res: Response) => void;
+    let lmSelected = false;
+    let ollamaDisconnected = false;
+    let statusWarnings: string[] = [resolvedWarning];
+
+    const twoReachableServers: LocalDiscoverResponse = {
+      servers: [
+        {
+          kind: "ollama",
+          name: "Ollama",
+          base_url: "http://127.0.0.1:11434",
+          reachable: true,
+          models: ["qwen2.5:7b"],
+          recommended_model: "qwen2.5:7b",
+        },
+        {
+          kind: "lmstudio",
+          name: "LM Studio",
+          base_url: "http://127.0.0.1:1234/v1",
+          reachable: true,
+          models: ["local-model"],
+          recommended_model: "local-model",
+        },
+      ],
+    };
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        if (ollamaDisconnected) {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              credentials: [],
+              effective_backend: { configured: false, precedence_source: "none" },
+            }),
+          );
+        }
+        if (lmSelected) {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              credentials: [
+                {
+                  provider: "lmstudio",
+                  kind: "local",
+                  has_secret: false,
+                  model: "local-model",
+                  base_url: "http://127.0.0.1:1234/v1",
+                },
+              ],
+              effective_backend: {
+                provider: "lmstudio",
+                model: "local-model",
+                endpoint: "http://127.0.0.1:1234/v1",
+                configured: true,
+                precedence_source: "auth_store",
+                warnings: statusWarnings,
+              },
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleAuthStatus));
+      }
+      if (url === "/api/auth/local/discover") {
+        return Promise.resolve(jsonResponse(twoReachableServers));
+      }
+      if (url === "/api/auth/local/select" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { provider: string };
+        if (body.provider === "ollama") {
+          return new Promise<Response>((resolve) => {
+            resolveOllamaSelect = resolve;
+          });
+        }
+        lmSelected = true;
+        return new Promise<Response>((resolve) => {
+          resolveLmSelect = resolve;
+        });
+      }
+      if (url === "/api/auth/lmstudio" && init?.method === "DELETE") {
+        ollamaDisconnected = true;
+        return Promise.resolve(
+          jsonResponse({ provider: "lmstudio", message: "Removed lmstudio credentials" }),
+        );
+      }
+      if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "af-clear-warn",
+              provider: "chatgpt",
+              status: "completed",
+              credential: { provider: "chatgpt", kind: "oauth_pkce", has_secret: true },
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "af-refresh-only",
+              provider: "openrouter",
+              status: "pending",
+              auth_url: "https://auth.example.com/or",
+              redirect_uri: "http://127.0.0.1:4123/callback",
+              browser_opened: false,
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/flows/af-refresh-only" && init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({ code: "not_found", message: "flow gone" }, 404, "Not Found"),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Discover local LLMs")).toBeDefined();
+    });
+    findButton(container, "Discover local LLMs")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findCard(container, "Ollama").textContent).toContain("Reachable");
+      expect(findCard(container, "LM Studio").textContent).toContain("Reachable");
+    });
+
+    // Click Use model on Ollama, then LM Studio while Ollama is still in flight.
+    const ollamaCard = findCard(container, "Ollama");
+    const lmCard = findCard(container, "LM Studio");
+    findButton(ollamaCard, "Use model")?.click();
+    flush();
+    expect(findButton(ollamaCard, "Saving…")?.disabled).toBe(true);
+
+    findButton(lmCard, "Use model")?.click();
+    flush();
+    // Both servers stay independently locked while in flight.
+    expect(findButton(ollamaCard, "Saving…")?.disabled).toBe(true);
+    expect(findButton(lmCard, "Saving…")?.disabled).toBe(true);
+
+    // LM Studio resolves first with resolvedWarning + cleanupWarning; follow-up GET /api/auth/status keeps resolvedWarning.
+    resolveLmSelect(
+      jsonResponse({
+        credential: {
+          provider: "lmstudio",
+          kind: "local",
+          has_secret: false,
+          model: "local-model",
+          base_url: "http://127.0.0.1:1234/v1",
+        },
+        effective_backend: {
+          provider: "lmstudio",
+          model: "local-model",
+          endpoint: "http://127.0.0.1:1234/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: [resolvedWarning, cleanupWarning],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(lmCard, "Use model")?.disabled).toBe(false);
+      expect(findButton(ollamaCard, "Saving…")?.disabled).toBe(true);
+      expect(container.textContent).toContain("local-model");
+      expect(container.textContent).toContain(cleanupWarning);
+      expect(container.textContent).toContain(resolvedWarning);
+    });
+
+    // Ollama resolves late — stale response must not overwrite LM Studio or its warnings, and Ollama unlocks.
+    resolveOllamaSelect(
+      jsonResponse({
+        credential: {
+          provider: "ollama",
+          kind: "local",
+          has_secret: false,
+          model: "qwen2.5:7b",
+          base_url: "http://127.0.0.1:11434",
+        },
+        effective_backend: {
+          provider: "ollama",
+          model: "qwen2.5:7b",
+          endpoint: "http://127.0.0.1:11434/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: ["Stale ollama warning"],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(ollamaCard, "Use model")?.disabled).toBe(false);
+      expect(container.textContent).not.toContain("Stale ollama warning");
+      expect(container.textContent).toContain("local-model");
+      expect(container.textContent).toContain(cleanupWarning);
+    });
+
+    // Once GET /api/auth/status stops emitting resolvedWarning (via an unrelated 404 cancel refresh),
+    // resolvedWarning drops while cleanupWarning remains until OAuth completion or disconnect.
+    statusWarnings = [];
+    const orCard = findCard(container, "OpenRouter");
+    findButton(orCard, "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(orCard, "Cancel")).toBeDefined();
+    });
+    findButton(orCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).not.toContain(resolvedWarning);
+      expect(container.textContent).toContain(cleanupWarning);
+    });
+    findButton(findCard(container, "ChatGPT"), "Connect ChatGPT")?.click();
+    // Completing OAuth clears cleanupWarning too.
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).not.toContain(resolvedWarning);
+      expect(container.textContent).not.toContain(cleanupWarning);
+    });
+
+    // Verify disconnecting the local provider clears its transient cleanup warning.
+    statusWarnings = [resolvedWarning];
+    findButton(lmCard, "Use model")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(lmCard, "Saving…")?.disabled).toBe(true);
+    });
+    resolveLmSelect(
+      jsonResponse({
+        credential: {
+          provider: "lmstudio",
+          kind: "local",
+          has_secret: false,
+          model: "local-model",
+          base_url: "http://127.0.0.1:1234/v1",
+        },
+        effective_backend: {
+          provider: "lmstudio",
+          model: "local-model",
+          endpoint: "http://127.0.0.1:1234/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: [resolvedWarning, cleanupWarning],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(cleanupWarning);
+    });
+    const credRow = container.querySelector(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    if (!credRow) return;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    findButton(credRow, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(ollamaDisconnected).toBe(true);
+      expect(container.textContent).not.toContain(cleanupWarning);
+      expect(container.textContent).not.toContain(resolvedWarning);
     });
   });
 });
