@@ -306,9 +306,20 @@ describe("TransactionsView", () => {
           return Promise.resolve(
             jsonResponse({
               transactions: [],
-              total_count: 0,
+              total_count: 20,
               limit: 25,
               offset: 0,
+              has_more: true,
+            } satisfies TransactionListResponse),
+          );
+        }
+        if (url === "/api/transactions?search=coffee&days_back=7&pending=true&limit=25&offset=25") {
+          return Promise.resolve(
+            jsonResponse({
+              transactions: [sampleTxn2],
+              total_count: 40,
+              limit: 25,
+              offset: 25,
               has_more: false,
             } satisfies TransactionListResponse),
           );
@@ -334,8 +345,8 @@ describe("TransactionsView", () => {
       expect(container.textContent).toContain("Showing 1–2 of 4");
     });
 
-    // Clicking Next again retries offset=2 (never skips to offset=4) and clears the error.
-    mustFindButton(container, "Next").click();
+    // Clicking the error banner Retry button re-sends the failed offset=2 request (not offset=0) and clears the error.
+    mustFindButton(container, "Retry").click();
     flush();
 
     await vi.waitFor(() => {
@@ -394,17 +405,33 @@ describe("TransactionsView", () => {
       expect(container.textContent).toContain("Target");
     });
 
-    // Succeeding filter commit updates to pending empty state.
+    // Clicking Retry on the 503 banner re-sends the failed filter query (not the old unfiltered query).
     failFilter = false;
-    mustQuery<HTMLFormElement>(container, "form").dispatchEvent(
-      new Event("submit", { bubbles: true, cancelable: true }),
-    );
+    mustFindButton(container, "Retry").click();
     flush();
 
     await vi.waitFor(() => {
       flush();
       expect(container.querySelector('[role="status"]')).toBeNull();
       expect(container.textContent).toContain("No pending transactions on this page.");
+      expect(container.textContent).toContain("0 pending on this page (20 total transactions)");
+    });
+    expect(
+      requestedUrls.filter(
+        (u) => u === "/api/transactions?search=coffee&days_back=7&pending=true&limit=25&offset=0",
+      ),
+    ).toHaveLength(2);
+
+    // Non-empty pending page shows page-scoped wording instead of misleading global range.
+    mustFindButton(container, "Next").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(
+        "1 pending on this page (offset 25, 40 total transactions)",
+      );
+      expect(container.textContent).not.toContain("Showing 26–");
     });
   });
 
