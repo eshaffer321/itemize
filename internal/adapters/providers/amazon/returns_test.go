@@ -402,9 +402,11 @@ func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
 	require.NoError(t, os.WriteFile(cookieFile, []byte(`{"cookies":[{"name":"session-id","value":"secret","domain":".amazon.com","path":"/"}]}`), 0o600))
 
 	for name, tc := range map[string]struct {
-		location string
-		wantErr  string
-		wantAuth bool
+		location    string
+		wantErr     string
+		absentErr   string
+		wantAuth    bool
+		wantBlocked bool
 	}{
 		"blocks redirect to non-Amazon host": {
 			location: "https://evil.example/steal",
@@ -415,9 +417,33 @@ func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
 			wantErr:  "https to non-https",
 		},
 		"blocks redirect to Amazon sign-in wrapping ErrSignInRequired": {
-			location: "https://www.amazon.com/ap/signin?openid.ns=test",
-			wantErr:  "sign-in",
-			wantAuth: true,
+			location:  "https://www.amazon.com/ap/signin?openid.ns=test",
+			wantErr:   "sign-in",
+			absentErr: "openid.ns=test",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon MFA wrapping ErrSignInRequired": {
+			location:  "https://www.amazon.com/ap/mfa?arb=secret-mfa",
+			wantErr:   "sign-in",
+			absentErr: "arb=secret-mfa",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon CVF wrapping ErrSignInRequired": {
+			location:  "https://www.amazon.com/ap/cvf?token=secret-cvf",
+			wantErr:   "sign-in",
+			absentErr: "token=secret-cvf",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon captcha wrapping ErrBlocked": {
+			location:    "https://www.amazon.com/errors/validatecaptcha?amzn=secret-captcha",
+			wantErr:     "captcha",
+			absentErr:   "amzn=secret-captcha",
+			wantBlocked: true,
+		},
+		"scrubs malformed redirect Location header": {
+			location:  "https://user:pass@www.amazon.com:badport/path?secret=123",
+			wantErr:   "location header",
+			absentErr: "secret=123",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -444,8 +470,14 @@ func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
 			require.Error(t, err)
 			assert.False(t, hitTarget, "redirect target must never receive session cookies")
 			assert.Contains(t, strings.ToLower(err.Error()), strings.ToLower(tc.wantErr))
+			if tc.absentErr != "" {
+				assert.NotContains(t, err.Error(), tc.absentErr)
+			}
 			if tc.wantAuth {
 				assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+			}
+			if tc.wantBlocked {
+				assert.ErrorIs(t, err, amazongo.ErrBlocked)
 			}
 		})
 	}

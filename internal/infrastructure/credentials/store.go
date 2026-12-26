@@ -979,24 +979,27 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 		clearSeq = maxUint64(krSeq, fileMeta.Seq) + 1
 		if aErr != nil && !errors.Is(aErr, ErrKeyringNotFound) {
 			activeClearErr = fmt.Errorf("read active selection during delete for %q: %w", key, aErr)
-		} else if aErr == nil {
-			fileBeatsKeyring := fileActiveErr == nil && fileMeta.Provider != "" && fileMeta.Provider != key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
-			fileDeletedWasActive := fileActiveErr == nil && fileMeta.Provider == key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
-			if curActive != "" && curActive != key && !fileBeatsKeyring && !fileDeletedWasActive {
-				keyringHasNewerOtherActive = true
-			}
-			if curActive == key || fileDeletedWasActive {
-				if fileBeatsKeyring {
-					// Preserve the newer file-store active provider: drop stale keyring key without stamping a clear.
-					if delActErr := s.keyring.Delete(ServiceName, keyringActiveUser); delActErr != nil && !errors.Is(delActErr, ErrKeyringNotFound) {
-						activeClearErr = delActErr
+		} else {
+			if aErr == nil {
+				fileBeatsKeyring := fileActiveErr == nil && fileMeta.Provider != "" && fileMeta.Provider != key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
+				fileDeletedWasActive := fileActiveErr == nil && fileMeta.Provider == key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
+				if curActive != "" && curActive != key && !fileBeatsKeyring && !fileDeletedWasActive {
+					keyringHasNewerOtherActive = true
+				}
+				if curActive == key || fileDeletedWasActive {
+					if fileBeatsKeyring {
+						// Preserve the newer file-store active provider: drop stale keyring key without stamping a clear.
+						if delActErr := s.keyring.Delete(ServiceName, keyringActiveUser); delActErr != nil && !errors.Is(delActErr, ErrKeyringNotFound) {
+							activeClearErr = delActErr
+						}
+					} else {
+						activeClearErr = s.saveKeyringActiveLocked("", s.now().UTC(), clearSeq, fileMeta.WriteID)
 					}
-				} else {
-					activeClearErr = s.saveKeyringActiveLocked("", s.now().UTC(), clearSeq, fileMeta.WriteID)
 				}
 			}
-		} else if idxLoaded {
-			if legacyOtherActive != "" && legacyOtherActive != key &&
+			// Match readKeyringActiveStateLocked: empty/zero-timestamp keyringActiveUser falls back to idx.ActiveProvider.
+			if idxLoaded && (errors.Is(aErr, ErrKeyringNotFound) || (aErr == nil && curActive == "" && krTS.IsZero())) &&
+				legacyOtherActive != "" && legacyOtherActive != key &&
 				fileActiveErr == nil && fileMeta.Provider == key && fileMeta.UpdatedAt.IsZero() {
 				keyringHasNewerOtherActive = true
 			}
