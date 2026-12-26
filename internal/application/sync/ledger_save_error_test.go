@@ -13,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,7 @@ func (s *replaceTxnsErrStore) ReplaceOrderTransactions(orderID string, txns []st
 }
 
 func TestLedgerSaveError_NormalOrderSaveRecordFailsAndRecovers(t *testing.T) {
+	testenv.Isolate(t)
 	f := newInterruptedSplit(t, "0.95", func(f *interruptedSplit) {
 		require.NoError(t, f.store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
 			OrderID:     interruptedOrderID,
@@ -55,6 +57,36 @@ func TestLedgerSaveError_NormalOrderSaveRecordFailsAndRecovers(t *testing.T) {
 	assert.Equal(t, 0, res.ErrorCount)
 	assert.NotContains(t, f.txSvc.calls, "update_splits:CREDIT")
 	assert.NotNil(t, f.record(t))
+}
+
+type replaceTxnsErrRepo struct {
+	storage.Repository
+	replaceErr error
+}
+
+func (s *replaceTxnsErrRepo) ReplaceOrderTransactions(orderID string, txns []storage.OrderTransaction) error {
+	if s.replaceErr != nil {
+		return s.replaceErr
+	}
+	return s.Repository.ReplaceOrderTransactions(orderID, txns)
+}
+
+func TestLedgerSaveError_RunRecoveryReplaceOrderTransactionsPreservesReport(t *testing.T) {
+	testenv.Isolate(t)
+	f := newInterruptedSplit(t, "0.95", nil)
+	f.orch.storage = &replaceTxnsErrRepo{Repository: f.store, replaceErr: errors.New("replace failed")}
+
+	res := f.run(t, Options{})
+	assert.Equal(t, 0, res.ProcessedCount)
+	assert.Equal(t, 1, res.ErrorCount)
+	require.Len(t, res.OrderReports, 1)
+	report := res.OrderReports[0]
+	assert.Equal(t, OutcomeError, report.Outcome)
+	assert.Equal(t, "CREDIT", report.TransactionID)
+	assert.Equal(t, 165.00, report.TransactionAmount)
+	assert.Equal(t, 1, report.MatchedTransactionCount)
+	assert.Len(t, report.Splits, 2)
+	assert.Contains(t, report.Reason, "replace failed")
 }
 
 func TestLedgerSaveError_SaveRecordFailurePreservesClaimAndReview(t *testing.T) {

@@ -306,6 +306,7 @@ func (o *Orchestrator) recoverStartedSplit(
 	opts Options,
 ) (bool, bool, bool, *OrderReport, error) {
 	recovered, notOurs, err := o.findStartedSplit(ctx, order, stored, usedTransactionIDs)
+	var recoveredRecord *storage.ProcessingRecord
 	if err == nil && recovered != nil {
 		usedTransactionIDs[recovered.transaction.ID] = true
 		if o.claims != nil {
@@ -313,6 +314,7 @@ func (o *Orchestrator) recoverStartedSplit(
 		}
 		delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
 		record := o.recoveredRecord(order, recovered)
+		recoveredRecord = record
 		if !opts.DryRun {
 			err = o.finishRecoveredSplit(ctx, order, recovered, record)
 		}
@@ -324,13 +326,19 @@ func (o *Orchestrator) recoverStartedSplit(
 		}
 	}
 	if err != nil {
-		r := OrderReport{
-			OrderID:    order.GetID(),
-			OrderDate:  order.GetDate(),
-			OrderTotal: order.GetTotal(),
-			Outcome:    OutcomeError,
-			Reason:     fmt.Sprintf("recover interrupted split: %v", err),
+		var r OrderReport
+		if recoveredRecord != nil && recovered != nil {
+			r = buildReconciledRecordReport(order, recoveredRecord, recovered.transaction, categoryNameLookup(monarchCategories))
+			r.ReviewThreshold = o.reviewThreshold()
+		} else {
+			r = OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+			}
 		}
+		r.Outcome = OutcomeError
+		r.Reason = fmt.Sprintf("recover interrupted split: %v", err)
 		return true, false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
 	}
 	if notOurs != nil {
