@@ -12,8 +12,8 @@ github.com/eshaffer321/amazon-go v0.6.1 h1:koQZI7LuF3sDjHSLeqGTdn2+KZcEkiA8d5a4k
 github.com/eshaffer321/amazon-go v0.6.1/go.mod h1:GFCOQZkXZm46j0qxb21YdNpZGYF/KefQUSBppzSMz6I=
 github.com/eshaffer321/costco-go v0.6.0 h1:Anp1nxqdWeTOg39bVVLbejoGB5WdX43+ChEWQjtEnzI=
 github.com/eshaffer321/costco-go v0.6.0/go.mod h1:VsTrDdU3pQd1FRJbry3ROO2sCNf87LQBLFR//uxr+4Q=
-github.com/eshaffer321/monarch-go/v2 v2.4.0 h1:2lXJzT/3HljeqXHv8Fja5AHUvKvjQK7i1B/I+VV5uw0=
-github.com/eshaffer321/monarch-go/v2 v2.4.0/go.mod h1:0rdAjSetvYQ8wGkUdg4BsqN8jTMhJ4TbHAr6qhAzSk4=
+github.com/eshaffer321/monarch-go/v2 v2.4.1 h1:9HqriYWculCRjBJRwuRej36G/midgS+X6szH9nPjHJM=
+github.com/eshaffer321/monarch-go/v2 v2.4.1/go.mod h1:0rdAjSetvYQ8wGkUdg4BsqN8jTMhJ4TbHAr6qhAzSk4=
 github.com/eshaffer321/walmart-client-go/v2 v2.3.0 h1:oLlEE4TJ0iwc5fzyiTmT8h7ctdeAkbXYGf90ivEB2+c=
 github.com/eshaffer321/walmart-client-go/v2 v2.3.0/go.mod h1:4PVK9TsqFscTZypC67dgCt/vnPxXdtaheJVM7HOnod0=
 github.com/fatih/color v1.16.0 h1:zmkK9Ngbjj+K0yRhTVONQh1p/HknKYSlNT+vZCzyokM=

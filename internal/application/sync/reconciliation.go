@@ -292,31 +292,21 @@ func (o *Orchestrator) cachedStateMatches(
 	transaction *monarch.Transaction,
 ) (bool, bool, error) {
 	if len(record.Splits) == 0 {
-		matches := true
+		if transaction.HasSplits {
+			return false, true, nil
+		}
 		if record.CategoryID == "" {
 			// Unmapped single-category provisional orders write item notes without a
 			// CategoryID; already-reconciled multi-row records carry SplitCount > 0.
 			if record.SplitCount == 0 && record.MonarchNotes != "" {
-				matches = transaction.Notes == record.MonarchNotes
+				return transaction.Notes == record.MonarchNotes, false, nil
 			}
-		} else if transaction.Category == nil || transaction.Category.ID != record.CategoryID {
-			matches = false
-		} else if record.MonarchNotes != "" && transaction.Notes != record.MonarchNotes {
-			matches = false
-		}
-		if matches && !transaction.HasSplits {
 			return true, false, nil
 		}
-		// monarch-go v2 does not populate Transaction.HasSplits from GraphQL
-		// responses, so confirm live splits via GetSplits before overwriting.
-		current, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
-		if err != nil {
-			return false, false, fmt.Errorf("get splits for posted transaction %s: %w", transaction.ID, err)
+		if transaction.Category == nil || transaction.Category.ID != record.CategoryID {
+			return false, false, nil
 		}
-		if len(current) > 0 {
-			return false, true, nil
-		}
-		return matches, false, nil
+		return record.MonarchNotes == "" || transaction.Notes == record.MonarchNotes, false, nil
 	}
 
 	current, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)

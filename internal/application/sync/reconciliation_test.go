@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"testing"
@@ -1530,23 +1531,21 @@ func TestProcessOrder_PreservesManualSplitsOnSingleCategoryProvisional(t *testin
 		CategoryName:      "Auto Maintenance",
 		MonarchNotes:      "Auto Maintenance:\n- Air filter $25.75",
 	})
-	posted := &monarch.Transaction{
-		ID:        "txn-single-split",
-		Amount:    -25.75,
-		Date:      monarch.Date{Time: orderDate},
-		Pending:   false,
-		HasSplits: false, // monarch-go v2 does not populate HasSplits from GraphQL
-		Category:  &monarch.TransactionCategory{ID: "split", Name: "Split"},
-	}
+	// Decode from Monarch's GraphQL JSON shape to verify monarch-go v2.4.1
+	// populates HasSplits from hasSplitTransactions end-to-end.
+	var posted monarch.Transaction
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"id": "txn-single-split",
+		"amount": -25.75,
+		"date": "2026-07-26",
+		"pending": false,
+		"hasSplitTransactions": true,
+		"category": {"id": "split", "name": "Split"}
+	}`), &posted))
+	require.True(t, posted.HasSplits)
 	client := &reconciliationTestClient{
 		detailsByID: map[string]*monarch.TransactionDetails{
-			"txn-single-split": {Transaction: posted},
-		},
-		splitsByID: map[string][]*monarch.TransactionSplit{
-			"txn-single-split": {
-				{ID: "child-1", CategoryID: "auto", Amount: -15.75},
-				{ID: "child-2", CategoryID: "home", Amount: -10.00},
-			},
+			"txn-single-split": {Transaction: &posted},
 		},
 	}
 	orch := &Orchestrator{
@@ -1558,7 +1557,7 @@ func TestProcessOrder_PreservesManualSplitsOnSingleCategoryProvisional(t *testin
 	processed, skipped, report, err := orch.processOrderWithReport(
 		context.Background(),
 		order,
-		[]*monarch.Transaction{posted},
+		[]*monarch.Transaction{&posted},
 		make(map[string]bool),
 		nil,
 		nil,
