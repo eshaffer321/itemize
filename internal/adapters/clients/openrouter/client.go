@@ -81,11 +81,6 @@ type Client struct {
 	lastKeyInfo *KeyInfo
 }
 
-// NewClient creates an OpenRouter client targeting DefaultBaseURL.
-func NewClient(apiKey string) *Client {
-	return NewClientWithOptions(apiKey, ClientOptions{})
-}
-
 // NewClientWithOptions creates an OpenRouter client with optional overrides.
 func NewClientWithOptions(apiKey string, opts ClientOptions) *Client {
 	trimmedKey := strings.TrimSpace(apiKey)

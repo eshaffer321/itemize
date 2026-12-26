@@ -159,9 +159,8 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 	// callback listener stays alive after 202 Accepted is flushed.
 	flowCtx, flowCancel := context.WithTimeout(baseCtx, h.deps.FlowTimeout)
 	flow, err := h.authService.StartLogin(flowCtx, provider, authsvc.LoginOptions{
-		Model:     strings.TrimSpace(req.Model),
-		NoBrowser: !openBrowser,
-		Timeout:   h.deps.FlowTimeout,
+		Model:   strings.TrimSpace(req.Model),
+		Timeout: h.deps.FlowTimeout,
 	})
 	if err != nil {
 		flowCancel()

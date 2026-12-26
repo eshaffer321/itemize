@@ -35,6 +35,15 @@ func newTestCredStore(t *testing.T) credentials.Store {
 	})
 }
 
+func doTestGET(t *testing.T, rawURL string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, rawURL, nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
 func TestSIWCAuthProvider_StartLogin_AndLogoutHostIDPersistence(t *testing.T) {
 	store := newTestCredStore(t)
 	hostIDPath := filepath.Join(t.TempDir(), "chatgpt-host.json")
@@ -46,9 +55,15 @@ func TestSIWCAuthProvider_StartLogin_AndLogoutHostIDPersistence(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/accounts/oauth/token":
 			body, err := io.ReadAll(r.Body)
-			require.NoError(t, err)
+			if !assert.NoError(t, err) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			form, err := url.ParseQuery(string(body))
-			require.NoError(t, err)
+			if !assert.NoError(t, err) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			mu.Lock()
 			tokenForm = form
 			tokenContentType = r.Header.Get("Content-Type")
@@ -105,8 +120,7 @@ func TestSIWCAuthProvider_StartLogin_AndLogoutHostIDPersistence(t *testing.T) {
 
 	// Simulate OpenAI redirecting back with code + state + dynamically issued client_id.
 	cbURL := fmt.Sprintf("%s?code=auth-code-123&state=%s&client_id=oaiapp_issued_999", flow.RedirectURI, url.QueryEscape(q.Get("state")))
-	cbResp, err := http.Get(cbURL) //nolint:noctx
-	require.NoError(t, err)
+	cbResp := doTestGET(t, cbURL)
 	_ = cbResp.Body.Close()
 	assert.Equal(t, http.StatusOK, cbResp.StatusCode)
 
@@ -162,8 +176,7 @@ func TestSIWCAuthProvider_DeclinedConsentAndMissingScope(t *testing.T) {
 		u, err := url.Parse(flow.AuthURL)
 		require.NoError(t, err)
 
-		cbResp, err := http.Get(fmt.Sprintf("%s?error=access_denied&error_description=User+declined&state=%s", flow.RedirectURI, url.QueryEscape(u.Query().Get("state")))) //nolint:noctx
-		require.NoError(t, err)
+		cbResp := doTestGET(t, fmt.Sprintf("%s?error=access_denied&error_description=User+declined&state=%s", flow.RedirectURI, url.QueryEscape(u.Query().Get("state"))))
 		_ = cbResp.Body.Close()
 
 		_, err = flow.Wait(context.Background())
@@ -196,8 +209,7 @@ func TestSIWCAuthProvider_DeclinedConsentAndMissingScope(t *testing.T) {
 		u, err := url.Parse(flow.AuthURL)
 		require.NoError(t, err)
 
-		cbResp, err := http.Get(fmt.Sprintf("%s?code=c1&client_id=oaiapp_1&state=%s", flow.RedirectURI, url.QueryEscape(u.Query().Get("state")))) //nolint:noctx
-		require.NoError(t, err)
+		cbResp := doTestGET(t, fmt.Sprintf("%s?code=c1&client_id=oaiapp_1&state=%s", flow.RedirectURI, url.QueryEscape(u.Query().Get("state"))))
 		_ = cbResp.Body.Close()
 
 		_, err = flow.Wait(context.Background())
@@ -688,8 +700,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		flow1, err := pErr.StartLogin(context.Background(), auth.LoginOptions{})
 		require.NoError(t, err)
 		u1, _ := url.Parse(flow1.AuthURL)
-		resp1, err := http.Get(fmt.Sprintf("%s?error=server_error&error_description=boom&state=%s", flow1.RedirectURI, url.QueryEscape(u1.Query().Get("state")))) //nolint:noctx
-		require.NoError(t, err)
+		resp1 := doTestGET(t, fmt.Sprintf("%s?error=server_error&error_description=boom&state=%s", flow1.RedirectURI, url.QueryEscape(u1.Query().Get("state"))))
 		_ = resp1.Body.Close()
 		_, err = flow1.Wait(context.Background())
 		require.Error(t, err)
@@ -699,8 +710,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		flow2, err := pErr.StartLogin(context.Background(), auth.LoginOptions{})
 		require.NoError(t, err)
 		u2, _ := url.Parse(flow2.AuthURL)
-		resp2, err := http.Get(fmt.Sprintf("%s?code=c1&state=%s", flow2.RedirectURI, url.QueryEscape(u2.Query().Get("state")))) //nolint:noctx
-		require.NoError(t, err)
+		resp2 := doTestGET(t, fmt.Sprintf("%s?code=c1&state=%s", flow2.RedirectURI, url.QueryEscape(u2.Query().Get("state"))))
 		_ = resp2.Body.Close()
 		_, err = flow2.Wait(context.Background())
 		require.Error(t, err)
@@ -720,8 +730,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		flow3, err := pEmptyTok.StartLogin(context.Background(), auth.LoginOptions{})
 		require.NoError(t, err)
 		u3, _ := url.Parse(flow3.AuthURL)
-		resp3, err := http.Get(fmt.Sprintf("%s?code=c1&client_id=oaiapp_1&state=%s", flow3.RedirectURI, url.QueryEscape(u3.Query().Get("state")))) //nolint:noctx
-		require.NoError(t, err)
+		resp3 := doTestGET(t, fmt.Sprintf("%s?code=c1&client_id=oaiapp_1&state=%s", flow3.RedirectURI, url.QueryEscape(u3.Query().Get("state"))))
 		_ = resp3.Body.Close()
 		_, err = flow3.Wait(context.Background())
 		require.Error(t, err)
@@ -1301,8 +1310,12 @@ func (f *faultySetStore) GetActive(ctx context.Context) (string, error) {
 	return f.inner.GetActive(ctx)
 }
 
-func (f *faultySetStore) SetActive(ctx context.Context, provider string) error {
-	return f.inner.SetActive(ctx, provider)
+func (f *faultySetStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	return f.inner.SetActiveRecord(ctx, rec)
+}
+
+func (f *faultySetStore) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
+	return f.inner.StatusSnapshot(ctx)
 }
 
 func (f *faultySetStore) BackendName() string {

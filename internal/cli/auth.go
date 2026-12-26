@@ -446,9 +446,7 @@ func runOAuthLoginFlow(
 		promptOut = io.Discard
 	}
 	flow, err := svc.StartLogin(ctx, provider, authsvc.LoginOptions{
-		Model:       strings.TrimSpace(model),
-		NoBrowser:   noBrowser,
-		OpenBrowser: openBrowser,
+		Model: strings.TrimSpace(model),
 	})
 	if err != nil {
 		return credentials.Record{}, err

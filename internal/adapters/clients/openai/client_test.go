@@ -21,7 +21,7 @@ import (
 
 // newTestClient returns a Client pointed at the given test server.
 func newTestClient(srv *httptest.Server) *Client {
-	c := NewClient("test-key")
+	c := NewClientWithBaseURL("test-key", DefaultBaseURL)
 	c.baseURL = srv.URL
 	return c
 }
@@ -511,7 +511,7 @@ func TestCreateChatCompletion_ReasoningModelWireNormalization(t *testing.T) {
 
 func TestClient_EndpointAndCheckOffline(t *testing.T) {
 	t.Run("default endpoint with key", func(t *testing.T) {
-		c := NewClient("sk-test")
+		c := NewClientWithBaseURL("sk-test", DefaultBaseURL)
 		assert.True(t, c.IsDefaultEndpoint())
 		assert.Equal(t, "", c.Endpoint())
 
@@ -641,7 +641,7 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 }
 
 func TestClient_ExtraHeaders(t *testing.T) {
-	t.Run("SetHeader and WithHeaders attach custom headers on chat and health checks without clobbering auth", func(t *testing.T) {
+	t.Run("WithHeaders attaches custom headers on chat and health checks without clobbering auth", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			seenHeaders []http.Header
@@ -662,12 +662,12 @@ func TestClient_ExtraHeaders(t *testing.T) {
 		c := NewClientWithBaseURL("sk-real", srv.URL+"/v1").WithHeaders(http.Header{
 			"HTTP-Referer":       []string{" https://github.com/eshaffer321/itemize "},
 			"X-OpenRouter-Title": []string{"itemize"},
+			"X-Title":            []string{"itemize"},
+			"Empty-Val":          []string{"   "},
 			"Authorization":      []string{"Bearer hijacked"},
 			"Content-Type":       []string{"text/plain"},
 			"":                   []string{"ignored"},
 		})
-		c.SetHeader("X-Title", "itemize")
-		c.SetHeader("Empty-Val", "   ")
 
 		require.NoError(t, c.HealthCheck(context.Background()))
 		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
@@ -689,9 +689,8 @@ func TestClient_ExtraHeaders(t *testing.T) {
 		assert.Equal(t, "application/json", seenHeaders[1].Get("Content-Type"))
 	})
 
-	t.Run("nil client SetHeader and WithHeaders are safe", func(t *testing.T) {
+	t.Run("nil client WithHeaders is safe", func(t *testing.T) {
 		var c *Client
-		c.SetHeader("X-Title", "itemize")
 		assert.Nil(t, c.WithHeaders(http.Header{"X-Title": []string{"itemize"}}))
 	})
 }
@@ -783,7 +782,7 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 			Timeout:   15 * time.Second,
 			Transport: customTransport,
 		}
-		c := NewClient("sk-test")
+		c := NewClientWithBaseURL("sk-test", DefaultBaseURL)
 		c.SetHTTPClient(callerClient)
 		c.SetTimeout(120 * time.Second)
 
@@ -807,7 +806,7 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 				return nil
 			},
 		}
-		c := NewClient("sk-secret")
+		c := NewClientWithBaseURL("sk-secret", DefaultBaseURL)
 		c.SetHTTPClient(callerClient)
 		c.SetTimeout(120 * time.Second)
 

@@ -346,12 +346,11 @@ func TestResolveMonarchCookieWithStore_PrecedenceFailClosedAndShadowWarning(t *t
 			Kind:          credentials.KindSessionCookie,
 			SessionCookie: "session_id=store-client; csrftoken=tok",
 		}))
-		require.NoError(t, store.Set(ctx, credentials.Record{
+		require.NoError(t, store.SetActiveRecord(ctx, credentials.Record{
 			Provider: credentials.ProviderOpenAI,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-injected-test",
 		}))
-		require.NoError(t, store.SetActive(ctx, credentials.ProviderOpenAI))
 
 		c, err := NewClientsWithOptions(&config.Config{}, ClientOptions{
 			Logger: discardLogger(),

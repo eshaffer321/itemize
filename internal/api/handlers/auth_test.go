@@ -60,10 +60,7 @@ type cleanupErrCredStore struct {
 }
 
 func (s *cleanupErrCredStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
-	type atomicSetter interface {
-		SetActiveRecord(context.Context, credentials.Record) error
-	}
-	if err := s.Store.(atomicSetter).SetActiveRecord(ctx, rec); err != nil {
+	if err := s.Store.SetActiveRecord(ctx, rec); err != nil {
 		return err
 	}
 	return s.err
@@ -88,6 +85,13 @@ func (s *failingCredStore) List(ctx context.Context) ([]credentials.RedactedStat
 		return nil, s.listErr
 	}
 	return s.Store.List(ctx)
+}
+
+func (s *failingCredStore) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
+	if s.listErr != nil {
+		return credentials.StoreInfo{}, nil, "", s.listErr
+	}
+	return s.Store.StatusSnapshot(ctx)
 }
 
 func (s *failingCredStore) Delete(ctx context.Context, provider string) error {
@@ -490,10 +494,7 @@ type blockingCommitStore struct {
 func (s *blockingCommitStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
 	close(s.entered)
 	<-s.release
-	type atomicSetter interface {
-		SetActiveRecord(context.Context, credentials.Record) error
-	}
-	return s.Store.(atomicSetter).SetActiveRecord(ctx, rec)
+	return s.Store.SetActiveRecord(ctx, rec)
 }
 
 func TestAuthHandler_CommittingMapsToPendingWithoutAuthURLAndReturns409OnCancel(t *testing.T) {

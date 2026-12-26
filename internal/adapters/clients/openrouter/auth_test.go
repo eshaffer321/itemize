@@ -96,52 +96,53 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 			expectedState string
 		)
 		httpClient := &http.Client{Timeout: 5 * time.Second}
-		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
-			NoBrowser: true,
-			Timeout:   5 * time.Second,
-			OnPrompt: func(authURL string) {
-				promptedURL = authURL
-				parsed, parseErr := url.Parse(authURL)
-				require.NoError(t, parseErr)
-				q := parsed.Query()
-				cbURL := q.Get("callback_url")
-				require.NotEmpty(t, cbURL)
-				assert.Empty(t, q.Get("state"), "state must travel inside callback_url rather than outer /auth query")
-				assert.Equal(t, "S256", q.Get("code_challenge_method"))
-				assert.NotEmpty(t, q.Get("code_challenge"))
-
-				cbParsed, cbParseErr := url.Parse(cbURL)
-				require.NoError(t, cbParseErr)
-				assert.Equal(t, "127.0.0.1", cbParsed.Hostname())
-				assert.True(t, strings.HasPrefix(cbParsed.Path, openRouterCallbackPrefix))
-				expectedState = cbParsed.Query().Get("state")
-				require.NotEmpty(t, expectedState)
-
-				// Simulate OpenRouter's production redirect: preserves callback_url (including state) and appends only code.
-				go func() {
-					// First probe a guessable /callback?error=access_denied path and verify it gets 404 without killing the pending flow.
-					guessURL := (&url.URL{
-						Scheme:   "http",
-						Host:     cbParsed.Host,
-						Path:     "/callback",
-						RawQuery: "error=access_denied",
-					}).String()
-					if guessResp, guessErr := httpClient.Get(guessURL); guessErr == nil {
-						assert.Equal(t, http.StatusNotFound, guessResp.StatusCode)
-						_ = guessResp.Body.Close()
-					}
-
-					cbQuery := cbParsed.Query()
-					cbQuery.Set("code", "or-auth-code-secret")
-					cbParsed.RawQuery = cbQuery.Encode()
-					resp, getErr := httpClient.Get(cbParsed.String())
-					if getErr == nil {
-						_ = resp.Body.Close()
-					}
-				}()
-			},
+		flow, err := svc.StartLogin(context.Background(), "openrouter", authsvc.LoginOptions{
+			Timeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
+		defer flow.Cancel()
+		promptedURL = flow.AuthURL
+		parsed, parseErr := url.Parse(flow.AuthURL)
+		require.NoError(t, parseErr)
+		q := parsed.Query()
+		cbURL := q.Get("callback_url")
+		require.NotEmpty(t, cbURL)
+		assert.Empty(t, q.Get("state"), "state must travel inside callback_url rather than outer /auth query")
+		assert.Equal(t, "S256", q.Get("code_challenge_method"))
+		assert.NotEmpty(t, q.Get("code_challenge"))
+
+		cbParsed, cbParseErr := url.Parse(cbURL)
+		require.NoError(t, cbParseErr)
+		assert.Equal(t, "127.0.0.1", cbParsed.Hostname())
+		assert.True(t, strings.HasPrefix(cbParsed.Path, openRouterCallbackPrefix))
+		expectedState = cbParsed.Query().Get("state")
+		require.NotEmpty(t, expectedState)
+
+		// Simulate OpenRouter's production redirect: preserves callback_url (including state) and appends only code.
+		go func() {
+			// First probe a guessable /callback?error=access_denied path and verify it gets 404 without killing the pending flow.
+			guessURL := (&url.URL{
+				Scheme:   "http",
+				Host:     cbParsed.Host,
+				Path:     "/callback",
+				RawQuery: "error=access_denied",
+			}).String()
+			if guessResp, guessErr := httpClient.Get(guessURL); guessErr == nil {
+				assert.Equal(t, http.StatusNotFound, guessResp.StatusCode)
+				_ = guessResp.Body.Close()
+			}
+
+			cbQuery := cbParsed.Query()
+			cbQuery.Set("code", "or-auth-code-secret")
+			cbParsed.RawQuery = cbQuery.Encode()
+			resp, getErr := httpClient.Get(cbParsed.String())
+			if getErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		gotRec, err := flow.Wait(context.Background())
+		require.NoError(t, err)
+		status := gotRec.Redacted(time.Now().UTC())
 		assert.NotEmpty(t, promptedURL)
 		assert.Equal(t, "openrouter", status.Provider)
 		assert.Equal(t, credentials.KindOAuthPKCE, status.Kind)
@@ -206,25 +207,26 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 		}))
 
 		httpClient := &http.Client{Timeout: 5 * time.Second}
-		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
-			NoBrowser: true,
-			Model:     "anthropic/claude-haiku-4.5",
-			Timeout:   5 * time.Second,
-			OnPrompt: func(authURL string) {
-				parsed, _ := url.Parse(authURL)
-				cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
-				q := cbParsed.Query()
-				q.Set("code", "code-123")
-				cbParsed.RawQuery = q.Encode()
-				go func() {
-					resp, getErr := httpClient.Get(cbParsed.String())
-					if getErr == nil {
-						_ = resp.Body.Close()
-					}
-				}()
-			},
+		flow, err := svc.StartLogin(context.Background(), "openrouter", authsvc.LoginOptions{
+			Model:   "anthropic/claude-haiku-4.5",
+			Timeout: 5 * time.Second,
 		})
 		require.NoError(t, err)
+		defer flow.Cancel()
+		parsed, _ := url.Parse(flow.AuthURL)
+		cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
+		q := cbParsed.Query()
+		q.Set("code", "code-123")
+		cbParsed.RawQuery = q.Encode()
+		go func() {
+			resp, getErr := httpClient.Get(cbParsed.String())
+			if getErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		gotRec, err := flow.Wait(context.Background())
+		require.NoError(t, err)
+		status := gotRec.Redacted(time.Now().UTC())
 		assert.Equal(t, "anthropic/claude-haiku-4.5", status.Model)
 	})
 }
@@ -429,24 +431,25 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		}))
 
 		httpClient := &http.Client{Timeout: 5 * time.Second}
-		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
-			NoBrowser: true,
-			Timeout:   10 * time.Second,
-			OnPrompt: func(authURL string) {
-				parsed, _ := url.Parse(authURL)
-				cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
-				q := cbParsed.Query()
-				q.Set("code", "code-retry")
-				cbParsed.RawQuery = q.Encode()
-				go func() {
-					resp, getErr := httpClient.Get(cbParsed.String())
-					if getErr == nil {
-						_ = resp.Body.Close()
-					}
-				}()
-			},
+		flow, err := svc.StartLogin(context.Background(), "openrouter", authsvc.LoginOptions{
+			Timeout: 10 * time.Second,
 		})
 		require.NoError(t, err)
+		defer flow.Cancel()
+		parsed, _ := url.Parse(flow.AuthURL)
+		cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
+		q := cbParsed.Query()
+		q.Set("code", "code-retry")
+		cbParsed.RawQuery = q.Encode()
+		go func() {
+			resp, getErr := httpClient.Get(cbParsed.String())
+			if getErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		gotRec, err := flow.Wait(context.Background())
+		require.NoError(t, err)
+		status := gotRec.Redacted(time.Now().UTC())
 		assert.Equal(t, "openrouter", status.Provider)
 		assert.NotContains(t, logBuf.String(), "sk-or-v1-retried-key")
 		assert.Contains(t, logBuf.String(), "status=503")

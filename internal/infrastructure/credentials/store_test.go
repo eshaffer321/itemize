@@ -49,8 +49,7 @@ func TestStore_KeyringSuccess_NoFallbackFileCreated(t *testing.T) {
 		Scopes:       []string{"read", "write"},
 		ExpiresAt:    time.Now().Add(time.Hour),
 	}
-	require.NoError(t, store.Set(ctx, rec))
-	require.NoError(t, store.SetActive(ctx, ProviderOpenAI))
+	require.NoError(t, store.SetActiveRecord(ctx, rec))
 
 	// Fallback file must not be created when keyring succeeds.
 	_, statErr := os.Stat(fallbackPath)
@@ -250,7 +249,11 @@ func TestDefaultStore_EnvOverridesAndProcessOnceWarning(t *testing.T) {
 	assert.Contains(t, warnOut, credPath)
 	assert.Equal(t, 1, strings.Count(warnOut, "Warning: system keyring unavailable"), "two DefaultStore instances sharing path must warn only once per process")
 
-	require.NoError(t, store1.SetActive(ctx, ProviderOpenAI))
+	require.NoError(t, store1.SetActiveRecord(ctx, Record{
+		Provider: ProviderOpenAI,
+		Kind:     KindAPIKey,
+		APIKey:   "sk-env-file",
+	}))
 
 	got, err := store1.Get(ctx, ProviderOpenAI)
 	require.NoError(t, err)
@@ -297,7 +300,7 @@ func TestDefaultStore_EnvOverridesAndProcessOnceWarning(t *testing.T) {
 	assert.ErrorIs(t, krErr, ErrKeyringNotFound)
 }
 
-func TestStore_FallbackDeleteAndSetActive(t *testing.T) {
+func TestStore_FallbackDeleteAndSetActiveRecord(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file fallback is unsupported on Windows")
 	}
@@ -316,12 +319,11 @@ func TestStore_FallbackDeleteAndSetActive(t *testing.T) {
 	})
 
 	ctx := t.Context()
-	require.NoError(t, store.Set(ctx, Record{
+	require.NoError(t, store.SetActiveRecord(ctx, Record{
 		Provider: ProviderOpenAI,
 		Kind:     KindAPIKey,
 		APIKey:   "sk-1",
 	}))
-	require.NoError(t, store.SetActive(ctx, ProviderOpenAI))
 	active, err := store.GetActive(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, active)
@@ -398,7 +400,7 @@ func TestStore_ConcurrentStoresShareIndexAndActiveSafely(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		errs <- s1.SetActive(ctx, ProviderOpenAI)
+		errs <- s1.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "k-open"})
 	}()
 	wg.Wait()
 	close(errs)
@@ -436,12 +438,11 @@ func TestStore_RecoverFallbackAfterKeyringRecoveryAndTransientReadError(t *testi
 		GOOS:       "linux",
 	})
 	ctx := t.Context()
-	require.NoError(t, s1.Set(ctx, Record{
+	require.NoError(t, s1.SetActiveRecord(ctx, Record{
 		Provider: ProviderOpenAI,
 		Kind:     KindAPIKey,
 		APIKey:   "sk-from-earlier-fallback",
 	}))
-	require.NoError(t, s1.SetActive(ctx, ProviderOpenAI))
 
 	// Store 2 sees a recovered healthy keyring (empty), yet recovers the fallback record.
 	kr.SetGetErr(nil)
@@ -539,9 +540,10 @@ func TestStore_PerProviderFallbackNewerFileWinsAndDeletePreservesKeyringError(t 
 	assert.Equal(t, ProviderOpenAI, list[1].Provider)
 	assert.True(t, list[1].UpdatedAt.Equal(tNew), "List merge must reflect newer fallback UpdatedAt")
 
-	// SetActive("") clears active across keyring, legacy index, and existing fallback file.
-	require.NoError(t, s2.SetActive(ctx, ProviderOpenAI))
-	require.NoError(t, s2.SetActive(ctx, ""))
+	// Deleting the active provider clears active selection.
+	// Use Gemini so OpenAI remains present in keyring for the delete-error check below.
+	require.NoError(t, s2.SetActiveRecord(ctx, Record{Provider: ProviderGemini, Kind: KindAPIKey, APIKey: "sk-clear-me"}))
+	require.NoError(t, s2.Delete(ctx, ProviderGemini))
 	active, err := s2.GetActive(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, active)
@@ -569,10 +571,10 @@ func TestStore_FallbackSetActiveBeatsOlderKeyringAndRecordRedactsLogs(t *testing
 	})
 	ctx := t.Context()
 
-	require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+	require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open"}))
 	now = now.Add(time.Minute)
 	kr.SetSetErr(errors.New("keyring write refused"))
-	require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+	require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 
 	kr.SetSetErr(nil)
 	s2 := NewStore(StoreOptions{Keyring: kr, FilePath: fallbackPath, GOOS: "linux"})
@@ -600,14 +602,13 @@ func TestStore_FallbackSetActiveBeatsOlderKeyringAndRecordRedactsLogs(t *testing
 	assert.NotContains(t, logBuf.String(), "secret-path-token")
 	assert.Equal(t, "https://proxy.example:8443", rec.Redacted(now).BaseURL)
 
-	// SetActiveRecord atomically updates record + active provider, and rolls back on SetActive failure.
-	fb := s.(*fallbackStore)
-	require.NoError(t, fb.SetActiveRecord(ctx, Record{
+	// SetActiveRecord atomically updates record + active provider.
+	require.NoError(t, s.SetActiveRecord(ctx, Record{
 		Provider: ProviderOpenAI,
 		Kind:     KindAPIKey,
 		APIKey:   "sk-atomic",
 	}))
-	activeAtomic, err := fb.GetActive(ctx)
+	activeAtomic, err := s.GetActive(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, activeAtomic)
 
@@ -626,7 +627,7 @@ func TestStore_SetActiveRecordRollbackOnActivationFailure(t *testing.T) {
 	s := NewStore(StoreOptions{
 		Keyring:  kr,
 		FilePath: fallbackPath,
-		GOOS:     "windows", // Disable file fallback so SetActive failure triggers rollback cleanly.
+		GOOS:     "windows", // Disable file fallback so activation failure triggers rollback cleanly.
 	})
 	ctx := t.Context()
 
@@ -635,7 +636,7 @@ func TestStore_SetActiveRecordRollbackOnActivationFailure(t *testing.T) {
 		Kind:     KindAPIKey,
 		APIKey:   "sk-original",
 	}))
-	require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+	require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 
 	fb := s.(*fallbackStore)
 	// Make only the active-provider keyring write fail while record write succeeds.
@@ -792,12 +793,11 @@ func TestStore_DeleteProbeConfirmedAbsenceClearsActiveMetadata(t *testing.T) {
 	})
 	ctx := t.Context()
 
-	require.NoError(t, s.Set(ctx, Record{
+	require.NoError(t, s.SetActiveRecord(ctx, Record{
 		Provider: ProviderOpenAI,
 		Kind:     KindAPIKey,
 		APIKey:   "sk-1",
 	}))
-	require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
 
 	// Simulate an orphaned active pointer where the provider key is already missing from keyring,
 	// and keyring.Delete returns a non-NotFound backend error before the Get probe confirms absence.
@@ -915,7 +915,7 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 
 		// During a keyring write outage at t2, Anthropic becomes active in fallback file.
 		kr.SetSetErr(errors.New("keyring outage"))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 		kr.SetSetErr(nil)
 
 		// At t3, reusing an OpenAI record stamped at t1 (< t2) must activate OpenAI without altering UpdatedAt = t1.
@@ -949,13 +949,11 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 			Now:        func() time.Time { return now },
 		})
 
-		require.NoError(t, s.Set(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open"}))
-		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open"}))
 
 		now = t2
 		kr.SetSetErr(errors.New("keyring outage"))
-		require.NoError(t, s.Set(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 		kr.SetSetErr(nil)
 
 		now = t3
@@ -981,19 +979,18 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		})
 
 		kr.SetSetErr(errors.New("keyring outage"))
-		require.NoError(t, s.Set(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 		kr.SetSetErr(nil)
 
 		now = t2
-		require.NoError(t, s.(*fallbackStore).SetActiveRecord(ctx, Record{
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
 			Provider: ProviderOpenAI,
 			Kind:     KindAPIKey,
 			APIKey:   "sk-open",
 		}))
 
 		// Anthropic must still be recorded in fallback file immediately before Delete(Anthropic).
-		fileActiveBefore, _, _, fErr := s.(*fallbackStore).file.getActiveMeta()
+		fileActiveBefore, _, fErr := s.(*fallbackStore).file.getActiveMeta()
 		require.NoError(t, fErr)
 		assert.Equal(t, ProviderAnthropic, fileActiveBefore)
 
@@ -1168,27 +1165,25 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 			Now:        func() time.Time { return fixedNow },
 		})
 
-		// 1) SetActive(OpenAI) on keyring at t.
-		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+		// 1) SetActiveRecord(OpenAI) on keyring at t.
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open"}))
 
-		// 2) SetActive(Anthropic) falls back to file at the exact same timestamp -> Anthropic wins.
+		// 2) SetActiveRecord(Anthropic) falls back to file at the exact same timestamp -> Anthropic wins.
 		kr.SetSetErr(errors.New("keyring active write denied"))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant"}))
 		kr.SetSetErr(nil)
 		active, err := s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, ProviderAnthropic, active)
 
-		// 3) Explicit SetActive("") fallback clear at the exact same timestamp -> cleared.
-		kr.SetSetErr(errors.New("keyring active write denied"))
-		require.NoError(t, s.SetActive(ctx, ""))
-		kr.SetSetErr(nil)
+		// 3) Delete(Anthropic) clears active at the exact same timestamp -> cleared.
+		require.NoError(t, s.Delete(ctx, ProviderAnthropic))
 		active, err = s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Empty(t, active)
 
 		// 4) Keyring recovers and sets OpenAI at the exact same timestamp -> OpenAI supersedes file.
-		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open-2"}))
 		active, err = s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, ProviderOpenAI, active)
@@ -1244,14 +1239,13 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 			Now:        func() time.Time { return now },
 		})
 
-		require.NoError(t, s.Set(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-t100"}))
-		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-t100"}))
 
 		// Clock moves backward by 10 minutes before fallback replacement & active change.
 		now = now.Add(-10 * time.Minute)
 		kr.SetSetErr(errors.New("keyring write outage"))
 		require.NoError(t, s.Set(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-t90-newer"}))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant-t90"}))
 		kr.SetSetErr(nil)
 
 		got, err := s.Get(ctx, ProviderOpenAI)
@@ -1259,15 +1253,16 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		assert.Equal(t, "sk-t90-newer", got.APIKey)
 		list, err := s.List(ctx)
 		require.NoError(t, err)
-		require.Len(t, list, 1)
-		assert.Equal(t, ProviderOpenAI, list[0].Provider)
+		require.Len(t, list, 2)
+		assert.Equal(t, ProviderAnthropic, list[0].Provider)
+		assert.Equal(t, ProviderOpenAI, list[1].Provider)
 		active, err := s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, ProviderAnthropic, active)
 
-		// Clock moves backward another 10 minutes before clearing active provider on healthy keyring.
+		// Clock moves backward another 10 minutes before deleting active provider to clear selection.
 		now = now.Add(-10 * time.Minute)
-		require.NoError(t, s.SetActive(ctx, ""))
+		require.NoError(t, s.Delete(ctx, ProviderAnthropic))
 		active, err = s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Empty(t, active)
@@ -1309,13 +1304,12 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		// Both keyring Get and Set fail at identical timestamp T.
 		kr.SetGetErr(errors.New("keyring read offline"))
 		kr.SetSetErr(errors.New("keyring write offline"))
-		require.NoError(t, s.Set(ctx, Record{
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
 			Provider: ProviderOpenAI,
 			Kind:     KindAPIKey,
 			APIKey:   "sk-fallback-winner",
 			Model:    "model-fallback",
 		}))
-		require.NoError(t, s.SetActive(ctx, ProviderAnthropic))
 
 		// Keyring recovers; Get, List, GetActive, StatusSnapshot must all return newer fallback writes.
 		kr.SetGetErr(nil)
@@ -1332,13 +1326,13 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 
 		active, err := s.GetActive(ctx)
 		require.NoError(t, err)
-		assert.Equal(t, ProviderAnthropic, active)
+		assert.Equal(t, ProviderOpenAI, active)
 
-		_, snapCreds, snapActive, err := s.(*fallbackStore).StatusSnapshot(ctx)
+		_, snapCreds, snapActive, err := s.StatusSnapshot(ctx)
 		require.NoError(t, err)
 		require.Len(t, snapCreds, 1)
 		assert.Equal(t, "model-fallback", snapCreds[0].Model)
-		assert.Equal(t, ProviderAnthropic, snapActive)
+		assert.Equal(t, ProviderOpenAI, snapActive)
 
 		// Next write while keyring is online observes fallback ID and wins over it.
 		require.NoError(t, s.Set(ctx, Record{
@@ -1629,35 +1623,8 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		assert.Contains(t, err.Error(), "parse credentials file")
 	})
 
-	t.Run("clearActiveIfExists skips clearing a newer concurrent file active selection and tombstone reconciliation preserves newer other active", func(t *testing.T) {
-		credPath := filepath.Join(t.TempDir(), "stale-clear.json")
-		fs := NewFileStore(credPath)
+	t.Run("tombstone reconciliation preserves newer other active", func(t *testing.T) {
 		t1 := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
-		require.NoError(t, fs.setActiveWithMeta(ctx, fileActiveMeta{
-			Provider:  ProviderOpenAI,
-			UpdatedAt: t1,
-			Seq:       2,
-			WriteID:   "obs-id-2",
-		}))
-		// Another process advances the file active selection to Anthropic (Seq=3, WriteID=new-id-3).
-		require.NoError(t, fs.setActiveWithMeta(ctx, fileActiveMeta{
-			Provider:  ProviderAnthropic,
-			UpdatedAt: t1.Add(time.Minute),
-			Seq:       3,
-			WriteID:   "new-id-3",
-		}))
-
-		// Stale cleanup carrying old observed (Seq=2, WriteID=obs-id-2) must leave Anthropic intact.
-		require.NoError(t, fs.clearActiveIfExists(t1.Add(2*time.Minute), 4, 2, "obs-id-2"))
-		active, err := fs.GetActive(ctx)
-		require.NoError(t, err)
-		assert.Equal(t, ProviderAnthropic, active)
-
-		// Matching observed metadata (Seq=3, WriteID=new-id-3) performs cleanup.
-		require.NoError(t, fs.clearActiveIfExists(t1.Add(2*time.Minute), 4, 3, "new-id-3"))
-		active, err = fs.GetActive(ctx)
-		require.NoError(t, err)
-		assert.Empty(t, active)
 
 		// Tombstone reconciliation preserves newer file active selection from another provider.
 		now := t1
@@ -1774,7 +1741,7 @@ func (f *failUserSetKeyring) Set(service, user, password string) error {
 }
 
 func TestStore_LockWaitCancellation(t *testing.T) {
-	t.Run("FileStore Set, SetActive, and SetActiveRecord cancel after flock acquisition without overwriting state", func(t *testing.T) {
+	t.Run("FileStore Set and SetActiveRecord cancel after flock acquisition without overwriting state", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX file fallback is unsupported on Windows")
 		}
@@ -1790,12 +1757,6 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 						Kind:     KindAPIKey,
 						APIKey:   "sk-canceled",
 					})
-				},
-			},
-			{
-				name: "SetActive",
-				op: func(ctx context.Context, fs *FileStore) error {
-					return fs.SetActive(ctx, ProviderAnthropic)
 				},
 			},
 			{
@@ -1862,7 +1823,7 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 		}
 	})
 
-	t.Run("FileStore Set and SetActive reject pre-canceled context before mutating", func(t *testing.T) {
+	t.Run("FileStore Set and SetActiveRecord reject pre-canceled context before mutating", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX file fallback is unsupported on Windows")
 		}
@@ -1878,7 +1839,7 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 		cancel()
 
 		require.ErrorIs(t, fs.Set(cctx, Record{Provider: ProviderGemini, Kind: KindAPIKey, APIKey: "AIza-no"}), context.Canceled)
-		require.ErrorIs(t, fs.SetActive(cctx, ProviderGemini), context.Canceled)
+		require.ErrorIs(t, fs.SetActiveRecord(cctx, Record{Provider: ProviderGemini, Kind: KindAPIKey, APIKey: "AIza-no"}), context.Canceled)
 
 		active, err := fs.GetActive(t.Context())
 		require.NoError(t, err)
@@ -1985,7 +1946,7 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 		assert.False(t, redacted.Expired)
 	})
 
-	t.Run("Set/GetWithInfo/Delete never mutate ActiveProvider and SetActive/SetActiveRecord reject non-AI", func(t *testing.T) {
+	t.Run("Set/GetWithInfo/Delete never mutate ActiveProvider and SetActiveRecord rejects non-AI", func(t *testing.T) {
 		kr := NewMemoryKeyring()
 		filePath := filepath.Join(t.TempDir(), "credentials.json")
 		s := NewStore(StoreOptions{
@@ -1995,12 +1956,11 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 			WarnWriter: io.Discard,
 		})
 
-		require.NoError(t, s.Set(ctx, Record{
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
 			Provider: ProviderOpenAI,
 			Kind:     KindAPIKey,
 			APIKey:   "sk-ai-key",
 		}))
-		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
 
 		monarchRec := Record{
 			Provider:      ProviderMonarch,
@@ -2023,33 +1983,27 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 		assert.Equal(t, BackendKeyring, info.Backend)
 		assert.Empty(t, info.Path)
 
-		// SetActive and SetActiveRecord must reject Monarch and KindSessionCookie.
-		assert.ErrorIs(t, s.SetActive(ctx, ProviderMonarch), ErrNonAIProvider)
-		assert.ErrorIs(t, s.SetActive(ctx, "MONARCH"), ErrNonAIProvider)
-		fb := s.(*fallbackStore)
-		assert.ErrorIs(t, fb.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
-		assert.ErrorIs(t, fb.SetActiveRecord(ctx, Record{
+		// SetActiveRecord must reject Monarch and KindSessionCookie.
+		assert.ErrorIs(t, s.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
+		assert.ErrorIs(t, s.SetActiveRecord(ctx, Record{
+			Provider: "MONARCH",
+			Kind:     KindAPIKey,
+			APIKey:   "sk-not-ai",
+		}), ErrNonAIProvider)
+		assert.ErrorIs(t, s.SetActiveRecord(ctx, Record{
 			Provider:      "custom-cookie",
 			Kind:          KindSessionCookie,
 			SessionCookie: rawCookie,
 		}), ErrNonAIProvider)
 
-		// Storing a KindSessionCookie record under another key must still block SetActive.
-		customCookieRec := Record{
+		// FileStore direct guards must also reject Monarch / KindSessionCookie.
+		fs := newFileStoreWithOS(filepath.Join(t.TempDir(), "direct.json"), "darwin")
+		assert.ErrorIs(t, fs.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
+		assert.ErrorIs(t, fs.SetActiveRecord(ctx, Record{
 			Provider:      "custom-cookie",
 			Kind:          KindSessionCookie,
 			SessionCookie: rawCookie,
-		}
-		require.NoError(t, s.Set(ctx, customCookieRec))
-		assert.ErrorIs(t, s.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
-		require.NoError(t, s.Delete(ctx, "custom-cookie"))
-
-		// FileStore direct guards must also reject Monarch / KindSessionCookie.
-		fs := newFileStoreWithOS(filepath.Join(t.TempDir(), "direct.json"), "darwin")
-		assert.ErrorIs(t, fs.SetActive(ctx, ProviderMonarch), ErrNonAIProvider)
-		assert.ErrorIs(t, fs.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
-		require.NoError(t, fs.Set(ctx, customCookieRec))
-		assert.ErrorIs(t, fs.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
+		}), ErrNonAIProvider)
 		require.NoError(t, fs.Set(ctx, monarchRec))
 		fGot, fInfo, err := fs.GetWithInfo(ctx, ProviderMonarch)
 		require.NoError(t, err)
@@ -2089,7 +2043,7 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 
 		// AI store Info / StatusSnapshot must stay BackendKeyring.
 		assert.Equal(t, BackendKeyring, s.Info(ctx).Backend)
-		snapInfo, _, _, err := fb.StatusSnapshot(ctx)
+		snapInfo, _, _, err := s.StatusSnapshot(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, BackendKeyring, snapInfo.Backend)
 

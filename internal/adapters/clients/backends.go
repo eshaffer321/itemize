@@ -372,8 +372,18 @@ func (s *storeSnapshot) GetActive(ctx context.Context) (string, error) {
 	return active, nil
 }
 
-func (s *storeSnapshot) SetActive(ctx context.Context, provider string) error {
-	return s.inner.SetActive(ctx, provider)
+func (s *storeSnapshot) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	if s == nil || s.inner == nil {
+		return errors.New("credential store unavailable")
+	}
+	return s.inner.SetActiveRecord(ctx, rec)
+}
+
+func (s *storeSnapshot) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
+	if s == nil || s.inner == nil {
+		return credentials.StoreInfo{}, nil, "", nil
+	}
+	return s.inner.StatusSnapshot(ctx)
 }
 
 func (s *storeSnapshot) BackendName() string {

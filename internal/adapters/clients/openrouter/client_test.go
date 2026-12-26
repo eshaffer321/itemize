@@ -23,7 +23,7 @@ import (
 
 func TestClient_DefaultsOfflineAndEndpoint(t *testing.T) {
 	t.Run("default client targets https://openrouter.ai/api/v1", func(t *testing.T) {
-		c := NewClient("sk-or-v1-secret")
+		c := NewClientWithOptions("sk-or-v1-secret", ClientOptions{})
 		assert.Equal(t, DefaultBaseURL, c.BaseURL())
 		assert.True(t, c.IsDefaultEndpoint())
 		assert.Equal(t, "", c.Endpoint())
@@ -34,7 +34,7 @@ func TestClient_DefaultsOfflineAndEndpoint(t *testing.T) {
 	})
 
 	t.Run("empty key fails offline without leaking secret", func(t *testing.T) {
-		c := NewClient("   ")
+		c := NewClientWithOptions("   ", ClientOptions{})
 		_, err := c.CheckOffline()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "itemize auth login openrouter")
@@ -402,7 +402,7 @@ func TestClient_ChatErrorTranslation(t *testing.T) {
 
 func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 	t.Run("client enforces redirect safety and preserves caller CheckRedirect", func(t *testing.T) {
-		c := NewClient("sk-or-v1-test")
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{})
 		hc := c.httpClient
 		require.NotNil(t, hc.CheckRedirect)
 
@@ -508,7 +508,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 	})
 
 	t.Run("OnlineDetail covers free-without-counter and credits-without-limit", func(t *testing.T) {
-		c := NewClient("sk-or-v1-test")
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{})
 		assert.Equal(t, "", c.OnlineDetail())
 		assert.Nil(t, c.OnlineWarnings())
 
@@ -587,7 +587,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 
 func TestClient_DefaultTimeoutsAndCustomHTTPClient(t *testing.T) {
 	t.Run("default client uses 30s key-check timeout and 120s chat timeout", func(t *testing.T) {
-		c := NewClient("sk-or-v1-test")
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{})
 		require.NotNil(t, c.httpClient)
 		require.NotNil(t, c.chatHTTPClient)
 		assert.Equal(t, 30*time.Second, c.httpClient.Timeout)
