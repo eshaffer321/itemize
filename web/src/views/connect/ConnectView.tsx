@@ -376,15 +376,20 @@ export function ConnectView() {
   const [localServers, setLocalServers] = createSignal<LocalServerResponse[] | null>(null);
   const [discovering, setDiscovering] = createSignal(false);
   const [localFeedback, setLocalFeedback] = createSignal<ActionFeedback | null>(null);
-  const [localSelectionWarnings, setLocalSelectionWarnings] = createSignal<string[]>([]);
+  const [localSelectionWarnings, setLocalSelectionWarnings] = createSignal<{
+    provider: string;
+    effectiveProvider: string;
+    warnings: string[];
+  } | null>(null);
   const [selectedLocalModels, setSelectedLocalModels] = createSignal<Record<string, string>>({});
-  const [selectingLocalKey, setSelectingLocalKey] = createSignal<string | null>(null);
+  const [selectingLocal, setSelectingLocal] = createSignal<Record<string, boolean>>({});
 
   let disposed = false;
   let targetsSeq = 0;
   let authStatusSeq = 0;
   let providersSeq = 0;
   let discoverSeq = 0;
+  let selectLocalSeq = 0;
 
   const connectPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const connectPollControllers = new Map<string, AbortController>();
@@ -525,13 +530,18 @@ export function ConnectView() {
   }
 
   const effectiveWarnings = createMemo<string[]>(() => {
-    const base = authStatus()?.effective_backend.warnings ?? [];
+    const st = authStatus();
+    const base = st?.effective_backend.warnings ?? [];
     const transient = localSelectionWarnings();
-    if (transient.length === 0) {
+    if (
+      !transient ||
+      transient.warnings.length === 0 ||
+      (st?.effective_backend.provider ?? "").toLowerCase() !== transient.effectiveProvider
+    ) {
       return base;
     }
     const seen = new Set(base);
-    return [...base, ...transient.filter((w) => !seen.has(w))];
+    return [...base, ...transient.warnings.filter((w) => !seen.has(w))];
   });
 
   function resolveAccountChoice(target: ConnectTargetResponse): string {
@@ -569,6 +579,20 @@ export function ConnectView() {
 
   function setDisconnectBusyFlag(key: string, busy: boolean) {
     setDisconnectBusy((prev) => {
+      if (busy) {
+        return prev[key] ? prev : { ...prev, [key]: true };
+      }
+      if (!(key in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }
+
+  function setSelectingLocalFlag(key: string, busy: boolean) {
+    setSelectingLocal((prev) => {
       if (busy) {
         return prev[key] ? prev : { ...prev, [key]: true };
       }
@@ -754,6 +778,24 @@ export function ConnectView() {
         return;
       }
       setAuthRefreshFeedback(null);
+      setLocalSelectionWarnings((prev) => {
+        if (!prev) {
+          return null;
+        }
+        const activeProvider = (data.effective_backend.provider ?? "").toLowerCase();
+        if (activeProvider !== prev.effectiveProvider) {
+          return null;
+        }
+        // Drop warnings already emitted by /api/auth/status so only genuinely transient warnings remain.
+        const statusWarnings = new Set(data.effective_backend.warnings ?? []);
+        const transientOnly = prev.warnings.filter((w) => !statusWarnings.has(w));
+        if (transientOnly.length === 0) {
+          return null;
+        }
+        return transientOnly.length === prev.warnings.length
+          ? prev
+          : { ...prev, warnings: transientOnly };
+      });
       setAuthStatusOverride({ kind: "ok", data });
     } catch (err) {
       if (disposed || seq !== authStatusSeq) {
@@ -807,7 +849,9 @@ export function ConnectView() {
       ) {
         return;
       }
-      connectPollControllers.delete(target);
+      if (connectPollControllers.get(target) === controller) {
+        connectPollControllers.delete(target);
+      }
       setConnectPollStoppedFlag(target, false);
       setConnectFlows((prev) => ({ ...prev, [target]: snap }));
       if (isConnectTerminal(snap.state)) {
@@ -819,7 +863,9 @@ export function ConnectView() {
       }
       scheduleConnectPoll(target, flowId, seq, actionSeq);
     } catch (err) {
-      connectPollControllers.delete(target);
+      if (connectPollControllers.get(target) === controller) {
+        connectPollControllers.delete(target);
+      }
       if (
         isAbortError(err) ||
         disposed ||
@@ -894,18 +940,23 @@ export function ConnectView() {
       ) {
         return;
       }
-      authPollControllers.delete(provider);
+      if (authPollControllers.get(provider) === controller) {
+        authPollControllers.delete(provider);
+      }
       setAuthPollStoppedFlag(provider, false);
       setAuthFlows((prev) => ({ ...prev, [provider]: snap }));
       if (isAuthTerminal(snap.status)) {
         if (snap.status === "completed") {
+          setLocalSelectionWarnings(null);
           void refreshAuthStatus();
         }
         return;
       }
       scheduleAuthPoll(provider, flowId, seq, actionSeq);
     } catch (err) {
-      authPollControllers.delete(provider);
+      if (authPollControllers.get(provider) === controller) {
+        authPollControllers.delete(provider);
+      }
       if (
         isAbortError(err) ||
         disposed ||
@@ -1013,7 +1064,6 @@ export function ConnectView() {
 
     const actionSeq = nextConnectActionSeq(target.name);
     stopConnectPoll(target.name);
-    setConnectPollStoppedFlag(target.name, false);
     setConfirmDisconnectKey((cur) => (cur === `target:${target.name}` ? null : cur));
     setConnectTargetFeedback(target.name, undefined);
     setConnectBusyFlag(target.name, true);
@@ -1031,6 +1081,7 @@ export function ConnectView() {
       if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
+      setConnectPollStoppedFlag(target.name, false);
       setConnectFlows((prev) => ({ ...prev, [target.name]: snap }));
       if (isConnectTerminal(snap.state)) {
         if (snap.state === "completed") {
@@ -1124,6 +1175,12 @@ export function ConnectView() {
         const seq = (connectPollSeq.get(targetName) ?? 0) + 1;
         connectPollSeq.set(targetName, seq);
         await pollConnectOnce(targetName, flowId, seq, actionSeq);
+        return;
+      }
+      const current = connectFlows()[targetName];
+      if (current && !isConnectTerminal(current.state)) {
+        stopConnectPoll(targetName);
+        setConnectPollStoppedFlag(targetName, true);
       }
     } finally {
       if (!disposed && actionSeq === connectActionSeq.get(targetName)) {
@@ -1182,10 +1239,26 @@ export function ConnectView() {
         return;
       }
       if (isUnauthorizedError(err)) {
+        stopConnectPoll(target.name);
         setAuthError(err);
         return;
       }
       const desc = describeActionError(err);
+      const latestFlow = connectFlows()[target.name];
+      const stillLive =
+        hasLiveFlow && latestFlow !== undefined && !isConnectTerminal(latestFlow.state);
+      if (isConflictError(err) && stillLive && latestFlow) {
+        setConnectTargetFeedback(target.name, { kind: "error", message: desc.message });
+        stopConnectPoll(target.name);
+        const seq = (connectPollSeq.get(target.name) ?? 0) + 1;
+        connectPollSeq.set(target.name, seq);
+        void pollConnectOnce(target.name, latestFlow.flow_id, seq, actionSeq);
+        return;
+      }
+      if (stillLive) {
+        stopConnectPoll(target.name);
+        setConnectPollStoppedFlag(target.name, true);
+      }
       if (desc.kind === "forbidden") {
         setLoopbackForbidden(true);
       } else {
@@ -1204,7 +1277,6 @@ export function ConnectView() {
     }
     const actionSeq = nextAuthActionSeq(provider);
     stopAuthPoll(provider);
-    setAuthPollStoppedFlag(provider, false);
     setAuthProviderFeedback(provider, undefined);
     setCredFeedback(null);
     setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
@@ -1214,6 +1286,7 @@ export function ConnectView() {
       if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
+      setAuthPollStoppedFlag(provider, false);
       setAuthFlows((prev) => ({
         ...prev,
         [provider]: {
@@ -1228,6 +1301,7 @@ export function ConnectView() {
       }));
       if (isAuthTerminal(res.status)) {
         if (res.status === "completed") {
+          setLocalSelectionWarnings(null);
           void refreshAuthStatus();
         }
         return;
@@ -1310,6 +1384,12 @@ export function ConnectView() {
         const seq = (authPollSeq.get(provider) ?? 0) + 1;
         authPollSeq.set(provider, seq);
         await pollAuthOnce(provider, flowId, seq, actionSeq);
+        return;
+      }
+      const current = authFlows()[provider];
+      if (current && !isAuthTerminal(current.status)) {
+        stopAuthPoll(provider);
+        setAuthPollStoppedFlag(provider, true);
       }
     } finally {
       if (!disposed && actionSeq === authActionSeq.get(provider)) {
@@ -1323,6 +1403,11 @@ export function ConnectView() {
     if (disconnectBusy()[key] || authBusy()[provider]) {
       return;
     }
+    const activeFlow = authFlows()[provider];
+    const hasLiveFlow =
+      activeFlow !== undefined &&
+      !isAuthTerminal(activeFlow.status) &&
+      !authPollStopped()[provider];
     const actionSeq = nextAuthActionSeq(provider);
     setCredFeedback(null);
     setAuthProviderFeedback(provider, undefined);
@@ -1335,16 +1420,36 @@ export function ConnectView() {
       stopAuthPoll(provider);
       setConfirmDisconnectKey((cur) => (cur === key ? null : cur));
       removeAuthFlow(provider);
+      const lower = provider.toLowerCase();
+      setLocalSelectionWarnings((prev) =>
+        prev && (prev.provider === lower || prev.effectiveProvider === lower) ? null : prev,
+      );
       await refreshAuthStatus();
     } catch (err) {
       if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       if (isUnauthorizedError(err)) {
+        stopAuthPoll(provider);
         setAuthError(err);
         return;
       }
       const desc = describeActionError(err);
+      const latestFlow = authFlows()[provider];
+      const stillLive =
+        hasLiveFlow && latestFlow !== undefined && !isAuthTerminal(latestFlow.status);
+      if (isConflictError(err) && stillLive && latestFlow) {
+        setCredFeedback({ kind: "error", message: desc.message });
+        stopAuthPoll(provider);
+        const seq = (authPollSeq.get(provider) ?? 0) + 1;
+        authPollSeq.set(provider, seq);
+        void pollAuthOnce(provider, latestFlow.flow_id, seq, actionSeq);
+        return;
+      }
+      if (stillLive) {
+        stopAuthPoll(provider);
+        setAuthPollStoppedFlag(provider, true);
+      }
       if (desc.kind === "forbidden") {
         setLoopbackForbidden(true);
       } else {
@@ -1409,7 +1514,7 @@ export function ConnectView() {
 
   async function handleSelectLocal(server: LocalServerResponse) {
     const key = `${server.kind}:${server.base_url}`;
-    if (selectingLocalKey() === key) {
+    if (selectingLocal()[key]) {
       return;
     }
     const model = (selectedLocalModels()[key] ?? defaultModelForServer(server)).trim();
@@ -1417,19 +1522,29 @@ export function ConnectView() {
       setLocalFeedback({ kind: "error", message: "Select a model before saving." });
       return;
     }
+    const seq = ++selectLocalSeq;
     setLocalFeedback(null);
-    setSelectingLocalKey(key);
+    setSelectingLocalFlag(key, true);
     try {
       const res = await selectLocalLLM({
         provider: server.kind,
         base_url: server.base_url,
         model,
       });
-      if (disposed) {
+      if (disposed || seq !== selectLocalSeq) {
         return;
       }
       // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
-      setLocalSelectionWarnings(res.effective_backend.warnings ?? []);
+      const warnings = res.effective_backend.warnings ?? [];
+      setLocalSelectionWarnings(
+        warnings.length > 0
+          ? {
+              provider: res.credential.provider.toLowerCase(),
+              effectiveProvider: (res.effective_backend.provider ?? "").toLowerCase(),
+              warnings,
+            }
+          : null,
+      );
       setAuthStatusOverride((prev) => {
         const base = prev ?? initialAuthStatus();
         if (base.kind !== "ok") {
@@ -1449,7 +1564,7 @@ export function ConnectView() {
       });
       void refreshAuthStatus();
     } catch (err) {
-      if (disposed) {
+      if (disposed || seq !== selectLocalSeq) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -1464,7 +1579,7 @@ export function ConnectView() {
       }
     } finally {
       if (!disposed) {
-        setSelectingLocalKey((cur) => (cur === key ? null : cur));
+        setSelectingLocalFlag(key, false);
       }
     }
   }
@@ -2299,10 +2414,10 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-primary"
-                                  disabled={selectingLocalKey() === key()}
+                                  disabled={Boolean(selectingLocal()[key()])}
                                   onClick={() => void handleSelectLocal(server)}
                                 >
-                                  {selectingLocalKey() === key() ? "Saving…" : "Use model"}
+                                  {selectingLocal()[key()] ? "Saving…" : "Use model"}
                                 </button>
                               </div>
                             </Show>
