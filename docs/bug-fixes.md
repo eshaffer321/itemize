@@ -20,7 +20,7 @@ Each bug fix entry should include:
 
 **Fix** Promoted `epsilon = 0.0000001` to a shared package-level constant in `internal/domain/matcher/types.go` (removing six local duplicates across `matcher.go`, `multi.go`, and `subset.go`), applied `+epsilon` to the candidate filter and subset-sum check and `-epsilon` to the tie-breaker comparisons in `internal/domain/matcher/subset.go`, and added `amountEpsilon = 0.0000001` to `detectSplit` in `internal/domain/learn/learn.go`.
 
-**Reference** Branch `fix/ieee754-one-cent-tolerance`.
+**Reference** Commit `e499b65` (`fix/ieee754-one-cent-tolerance`).
 
 ---
 
