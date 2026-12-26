@@ -1251,3 +1251,240 @@ func TestExtractSingleCategoryHeader(t *testing.T) {
 	assert.Equal(t, "", ExtractSingleCategoryHeader("plain note without header"))
 	assert.Equal(t, "", ExtractSingleCategoryHeader(""))
 }
+
+func TestSplitter_ProportionalTipFeesAndTransactionScaling(t *testing.T) {
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Household"},
+		{ID: "cat_elec", Name: "Electronics"},
+	}
+
+	assertSplits := func(t *testing.T, splits []*monarch.TransactionSplit, txAmount float64, want []float64) {
+		t.Helper()
+		require.Len(t, splits, len(want))
+		sum := 0.0
+		for i, exp := range want {
+			assert.Equal(t, exp, splits[i].Amount, "split %d amount", i)
+			if txAmount < 0 {
+				assert.LessOrEqual(t, splits[i].Amount, 0.0, "purchase split %d must not flip positive", i)
+			} else if txAmount > 0 {
+				assert.GreaterOrEqual(t, splits[i].Amount, 0.0, "refund split %d must not flip negative", i)
+			}
+			sum += splits[i].Amount
+		}
+		assert.Equal(t, txAmount, math.Round(sum*100)/100, "splits must sum exactly to transaction amount")
+	}
+
+	t.Run("partial gift card larger than largest category scales proportionally without sign flip", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-GC-FLIP",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    110.00,
+			subtotal: 100.00,
+			tax:      10.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Milk", price: 40.00, quantity: 1},
+				&mockOrderItem{name: "Detergent", price: 60.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Detergent", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		// $77 gift card > $66 largest category; only $33 charged to bank.
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-GC", Amount: -33.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, -33.00, []float64{-13.20, -19.80})
+	})
+
+	t.Run("partial gift card across three categories rounds cleanly and preserves sign", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-GC-THREE",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    60.00,
+			subtotal: 60.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Apples", price: 10.00, quantity: 1},
+				&mockOrderItem{name: "Soap", price: 20.00, quantity: 1},
+				&mockOrderItem{name: "Cable", price: 30.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Apples", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Soap", CategoryID: "cat_home", CategoryName: "Household"},
+					{ItemName: "Cable", CategoryID: "cat_elec", CategoryName: "Electronics"},
+				},
+			},
+		}
+		// $40 gift card > $30 largest category; only $20 charged to bank.
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-GC-3", Amount: -20.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, -20.00, []float64{-3.33, -6.67, -10.00})
+	})
+
+	t.Run("tip and fees are distributed proportionally alongside tax", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-TIP-FEES",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    120.00,
+			subtotal: 100.00,
+			tax:      8.00,
+			tip:      10.00,
+			fees:     2.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Produce", price: 25.00, quantity: 1},
+				&mockOrderItem{name: "Paper Towels", price: 75.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Produce", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Paper Towels", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-TIP", Amount: -120.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, -120.00, []float64{-30.00, -90.00})
+	})
+
+	t.Run("tip and fees combined with partial gift card scale proportionally", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-TIP-GC",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    120.00,
+			subtotal: 100.00,
+			tax:      8.00,
+			tip:      10.00,
+			fees:     2.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Produce", price: 25.00, quantity: 1},
+				&mockOrderItem{name: "Paper Towels", price: 75.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Produce", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Paper Towels", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-TIP-GC", Amount: -60.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, -60.00, []float64{-15.00, -45.00})
+	})
+
+	t.Run("zero subtotal falls back to item sum for proportional fees", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-ZERO-SUBTOTAL",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    110.00,
+			subtotal: 0,
+			fees:     10.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Bread", price: 20.00, quantity: 1},
+				&mockOrderItem{name: "Vacuum", price: 80.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Bread", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Vacuum", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-ZERO-SUB", Amount: -110.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, -110.00, []float64{-22.00, -88.00})
+	})
+
+	t.Run("refund with negative items and partial adjustment stays positive and proportional", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-REF-NEG",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    -55.00,
+			subtotal: -50.00,
+			tax:      -5.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Item A", price: -30.00, quantity: 1},
+				&mockOrderItem{name: "Item B", price: -20.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Item A", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Item B", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-REF-NEG", Amount: 33.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, 33.00, []float64{19.80, 13.20})
+	})
+
+	t.Run("refund with positive items and adjustment larger than largest category stays positive", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-REF-POS",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    60.00,
+			subtotal: 50.00,
+			tax:      5.00,
+			tip:      2.00,
+			fees:     3.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Item A", price: 30.00, quantity: 1},
+				&mockOrderItem{name: "Item B", price: 20.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Item A", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Item B", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+		}
+		// $48 adjustment > $36 largest category; only $12 refunded to card.
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-REF-POS", Amount: 12.00}, cats, nil)
+		require.NoError(t, err)
+		assertSplits(t, res.Splits, 12.00, []float64{7.20, 4.80})
+	})
+
+	t.Run("single category order with tip and fees does not emit synthetic splits", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-SINGLE-TIP",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    60.00,
+			subtotal: 50.00,
+			tax:      4.00,
+			tip:      4.00,
+			fees:     2.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Milk", price: 20.00, quantity: 1},
+				&mockOrderItem{name: "Bread", price: 30.00, quantity: 1},
+			},
+		}
+		cat := &mockCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Bread", CategoryID: "cat_groc", CategoryName: "Groceries"},
+				},
+			},
+		}
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-SINGLE-TIP", Amount: -60.00}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Equal(t, "cat_groc", res.CategoryID)
+	})
+}
