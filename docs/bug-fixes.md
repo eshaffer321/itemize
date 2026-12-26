@@ -12,6 +12,21 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Fuzzing uncovered negative pro-rata allocations, nil/zero-date panic in multi-match, and non-idempotent unbracketed IPv6 CORS origins
+
+**Description** Coverage-guided fuzzing across domain math, matching, and API boundaries uncovered three defects on `main`:
+1. `internal/domain/allocator/prorata.go` (`Allocate`): subtracting a negative rounding remainder (`diff < 0`, `|diff| < 0.10`) solely from `allocations[maxIdx]` produced negative allocated costs when the rounded sum exceeded `orderTotal` by more than the largest single allocation (e.g., 19 × `$0.01` with `orderTotal = $0.10` yielded `alloc[0] = -0.08`).
+2. `internal/domain/matcher/multi.go` (`findBestMatchForAmount`): iterating `transactions` skipped neither `nil` entries (causing a nil-pointer panic) nor zero-date entries, unlike `FindMatch`, `FindUniqueMatch`, and `findSubset`. (Superseded on `main` by `#390`'s bipartite `FindMultipleMatchesWithDates`, which includes the same `nil` and zero-date guards.)
+3. `internal/api/middleware/cors.go` (`normalizeOrigin`): unbracketed hosts containing `:` (e.g., `aaaa://0::01`) bypassed the bracketed IPv6 `netip.ParseAddr` validation because `strings.HasPrefix(u.Host, "[")` was false, causing `CanonicalOrigin` to emit invalid `aaaa://[0:]:1` that failed re-normalization.
+
+**Regression tests** Seed cases in `FuzzAllocate` (`internal/domain/allocator/prorata_fuzz_test.go`), `FuzzMatcherInvariants` (`internal/domain/matcher/matcher_fuzz_test.go`), and `FuzzNormalizeAllowedOrigins` (`internal/api/middleware/cors_fuzz_test.go`).
+
+**Fix** Updated `Allocate` to distribute negative rounding remainders across the largest positive allocations without driving any item negative; kept `#390`'s bipartite `FindMultipleMatchesWithDates` nil/zero-date guards in `multi.go`; and rejected unbracketed hostnames containing `:` in `normalizeOrigin`.
+
+**Reference** Branch `test/fuzz-invariants-and-parsers`.
+
+---
+
 ### 2026-12-26: Sync crash recovery, redirected undo snapshots, consolidation pre-write/auth handling, and post-primary metadata errors
 
 **Description** Four sync safety bugs left interrupted orders liable to match neighbors, lose undo baselines, record false unfinished merges, or swallow Monarch errors: (B1) `findStartedSplit` excluded Amazon/Walmart orders whenever `merge == nil`, even with a single active `matched` snapshot; (B2) redirected `!stateMatches` reconciliation called `applyCachedState` before retargeting the pending snapshot (overwriting the pre-itemize baseline with `tx_posted` fields, and `RetargetTransactionSnapshot` only OR-merged `owner_modified`), and `applyCachedState` failed to adjust the largest split for `±$0.01` settled deltas; (B3) `Consolidator` ignored pre-update `consolidated_primary` snapshot failures (and `mergeCharges` wrapped any consolidator error as `*UnfinishedMergeError`), and `MonarchAdapter.SetTransactionTags` plus `Consolidator` `Update`/`SetTransactionTags`/`Delete` calls returned raw Monarch auth errors without wrapping `clients.ErrMonarchAuth`; (B4) `ApplySingleTransaction` and `ApplySplitTransaction` logged and swallowed post-primary metadata errors (parent/child `NeedsReview`, owner, tags, and `GetSplits`) instead of returning them.
