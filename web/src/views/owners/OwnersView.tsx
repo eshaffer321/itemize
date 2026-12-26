@@ -47,7 +47,7 @@ function matchedOptionValue(row: OwnerMappingResponse, household: HouseholdRespo
   if (row.status === "unset") {
     return "";
   }
-  if (row.is_shared) {
+  if (row.is_shared || row.configured_owner?.toLowerCase() === sharedValue.toLowerCase()) {
     return sharedValue;
   }
   if (row.resolved_user_id) {
@@ -74,6 +74,9 @@ function statusBadge(row: OwnerMappingResponse): { label: string; cls: string } 
   if (row.status === "invalid") {
     return { label: "Invalid", cls: "badge-fail" };
   }
+  if (row.status === "fallback") {
+    return { label: "Fallback", cls: "badge-muted" };
+  }
   return { label: "Unset", cls: "badge-muted" };
 }
 
@@ -98,6 +101,7 @@ export function OwnersView() {
 
   let disposed = false;
   let listSeq = 0;
+  let needsFallbackReload = false;
   const mutationSeq = new Map<string, number>();
 
   // Propagate local API 401 unauthorized to the enclosing <Errored> token prompt.
@@ -142,6 +146,7 @@ export function OwnersView() {
       if (disposed || seq !== listSeq) {
         return;
       }
+      needsFallbackReload = false;
       setData(res);
       setDrafts(buildDraftMap(res));
     } catch (err) {
@@ -216,6 +221,9 @@ export function OwnersView() {
         updateDraft(res.target, nextDraft);
       }
       setSuccessMessage(`Saved owner for ${row.display_name}: ${res.resolved_label}.`);
+      if (needsFallbackReload) {
+        void loadOwners({ keepSuccess: true });
+      }
     } catch (err) {
       if (disposed || mutationSeq.get(row.target) !== mSeq) {
         return;
@@ -253,8 +261,37 @@ export function OwnersView() {
       listSeq++;
       setLoading(false);
       if (res.effective_owner) {
+        const effectiveOwner = res.effective_owner;
+        let nextDraft: string | undefined;
+        setData((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          const mappings = prev.mappings.map((item) =>
+            item.target === res.target
+              ? {
+                  ...item,
+                  configured_owner: effectiveOwner,
+                  resolved_label: undefined,
+                  resolved_user_id: undefined,
+                  is_shared: false,
+                  status: "fallback",
+                  error: undefined,
+                }
+              : item,
+          );
+          const updatedRow = mappings.find((m) => m.target === res.target);
+          if (updatedRow) {
+            nextDraft = matchedOptionValue(updatedRow, prev.household);
+          }
+          return { ...prev, mappings };
+        });
+        if (nextDraft !== undefined) {
+          updateDraft(res.target, nextDraft);
+        }
+        needsFallbackReload = true;
         setSuccessMessage(
-          `Cleared owners.yaml override for ${row.display_name}; base fallback "${res.effective_owner}" is active.`,
+          `Cleared owners.yaml override for ${row.display_name}; base fallback "${effectiveOwner}" is active.`,
         );
         await loadOwners({ keepSuccess: true });
       } else {
@@ -279,6 +316,9 @@ export function OwnersView() {
         });
         updateDraft(res.target, "");
         setSuccessMessage(`Cleared owner for ${row.display_name}.`);
+        if (needsFallbackReload) {
+          void loadOwners({ keepSuccess: true });
+        }
       }
     } catch (err) {
       if (disposed || mutationSeq.get(row.target) !== mSeq) {
@@ -300,7 +340,7 @@ export function OwnersView() {
     }
   }
 
-  function renderBanner(banner: () => OwnersBanner, showRetry: boolean) {
+  function renderBanner(banner: () => OwnersBanner, errorPrefix: string, showRetry: boolean) {
     return (
       <div
         role={banner().kind === "unavailable" ? "status" : "alert"}
@@ -311,7 +351,7 @@ export function OwnersView() {
             ? `Owners unavailable: ${banner().message}`
             : banner().kind === "monarch_auth_failed"
               ? `Monarch authentication failed: ${banner().message} Reconnect Monarch to continue; your local API token was kept.`
-              : `Could not load household owners: ${banner().message}`}
+              : `${errorPrefix}: ${banner().message}`}
         </p>
         {showRetry ? (
           <button type="button" class="btn-secondary" onClick={() => void loadOwners()}>
@@ -352,9 +392,13 @@ export function OwnersView() {
         )}
       </Show>
 
-      <Show when={loadBanner()}>{(banner) => renderBanner(banner, true)}</Show>
+      <Show when={loadBanner()}>
+        {(banner) => renderBanner(banner, "Could not load household owners", true)}
+      </Show>
 
-      <Show when={actionBanner()}>{(banner) => renderBanner(banner, false)}</Show>
+      <Show when={actionBanner()}>
+        {(banner) => renderBanner(banner, "Could not update household owner", false)}
+      </Show>
 
       <Show when={successMessage()}>
         {(msg) => (

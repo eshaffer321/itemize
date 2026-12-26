@@ -377,6 +377,46 @@ func TestTransactionsHandler_Get(t *testing.T) {
 		require.NotNil(t, resp.Splits[0].Category)
 		assert.Equal(t, "Groceries", resp.Splits[0].Category.Name)
 	})
+	t.Run("decodes percent-encoded ID when RawPath is set and rejects invalid encoding", func(t *testing.T) {
+		var gotID string
+		mClient := &monarch.Client{
+			Transactions: &stubTransactionService{
+				getFn: func(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+					gotID = id
+					return &monarch.TransactionDetails{
+						Transaction: &monarch.Transaction{
+							ID:     id,
+							Date:   monarch.Date{Time: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)},
+							Amount: -12.34,
+						},
+					}, nil
+				},
+			},
+		}
+		h := NewTransactionsHandler(staticMonarch(mClient))
+
+		reqEncoded := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn/1:a", nil), "txn%2F1%3Aa")
+		reqEncoded.URL.RawPath = "/api/transactions/txn%2F1%3Aa"
+		recEncoded := httptest.NewRecorder()
+		h.Get(recEncoded, reqEncoded)
+		require.Equal(t, http.StatusOK, recEncoded.Code)
+		assert.Equal(t, "txn/1:a", gotID)
+
+		// Without RawPath, chi already decoded the path, so literal '%' is preserved.
+		gotID = ""
+		reqLiteral := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn%25id", nil), "txn%25id")
+		reqLiteral.URL.RawPath = ""
+		recLiteral := httptest.NewRecorder()
+		h.Get(recLiteral, reqLiteral)
+		require.Equal(t, http.StatusOK, recLiteral.Code)
+		assert.Equal(t, "txn%25id", gotID)
+
+		reqBad := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/bad%25ZZ", nil), "bad%ZZ")
+		reqBad.URL.RawPath = "/api/transactions/bad%ZZ"
+		recBad := httptest.NewRecorder()
+		h.Get(recBad, reqBad)
+		require.Equal(t, http.StatusBadRequest, recBad.Code)
+	})
 }
 
 func TestTransactionsHandler_UTCTimestampSerialization(t *testing.T) {

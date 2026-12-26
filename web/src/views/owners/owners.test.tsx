@@ -683,4 +683,198 @@ describe("OwnersView", () => {
       expect(container.textContent).toContain("No retail targets configured yet.");
     });
   });
+
+  it("patches fallback owner on clear, reschedules reload if superseded by another mutation, and handles failed post-clear reload", async () => {
+    let resolveSupersededReload!: (res: Response) => void;
+    const supersededReloadPending = new Promise<Response>((resolve) => {
+      resolveSupersededReload = resolve;
+    });
+    let listCalls = 0;
+
+    const afterBothMutations: OwnersListResponse = {
+      ...sampleOwners,
+      mappings: sampleOwners.mappings.map((m) => {
+        if (m.target === "amazon:partner") {
+          return {
+            ...m,
+            configured_owner: "Alex",
+            resolved_label: "Alex (alex@example.com)",
+            resolved_user_id: "user-1",
+            is_shared: false,
+            status: "ok",
+            error: undefined,
+          };
+        }
+        if (m.target === "walmart") {
+          return {
+            ...m,
+            configured_owner: "Jordan",
+            resolved_label: "Jordan (jordan@example.com)",
+            resolved_user_id: "user-2",
+            is_shared: false,
+            status: "ok",
+            error: undefined,
+          };
+        }
+        return m;
+      }),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/owners" && !init?.method) {
+          listCalls++;
+          if (listCalls === 1) return Promise.resolve(jsonResponse(sampleOwners));
+          if (listCalls === 2) return supersededReloadPending;
+          if (listCalls === 3) return Promise.resolve(jsonResponse(afterBothMutations));
+          return Promise.resolve(
+            jsonResponse(
+              { code: "bad_gateway", message: "Monarch down after clear" },
+              502,
+              "Bad Gateway",
+            ),
+          );
+        }
+        if (url === "/api/owners/amazon%3Apartner" && init?.method === "DELETE") {
+          return Promise.resolve(
+            jsonResponse({
+              target: "amazon:partner",
+              provider: "amazon",
+              account: "partner",
+              cleared: true,
+              effective_owner: "Alex",
+            } satisfies OwnerClearResponse),
+          );
+        }
+        if (url === "/api/owners/walmart" && init?.method === "PUT") {
+          return Promise.resolve(
+            jsonResponse({
+              target: "walmart",
+              provider: "walmart",
+              configured_owner: "Jordan",
+              resolved_label: "Jordan (jordan@example.com)",
+              resolved_user_id: "user-2",
+              is_shared: false,
+            } satisfies OwnerSetResponse),
+          );
+        }
+        if (url === "/api/owners/costco" && init?.method === "DELETE") {
+          return Promise.resolve(
+            jsonResponse({
+              target: "costco",
+              provider: "costco",
+              cleared: true,
+              effective_owner: "Alex",
+            } satisfies OwnerClearResponse),
+          );
+        }
+        throw new Error(`unexpected fetch call: ${init?.method ?? "GET"} ${url}`);
+      }),
+    );
+
+    const container = mountOwners();
+    await vi.waitFor(() => {
+      flush();
+      expect(findRow(container, "amazon:partner")).toBeDefined();
+    });
+
+    // Clear amazon:partner -> immediately swaps out deleted override while reload (call 2) hangs.
+    mustFindButton(mustFindRow(container, "amazon:partner"), "Clear").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(listCalls).toBe(2);
+      const amazonRow = mustFindRow(container, "amazon:partner");
+      expect(amazonRow.querySelector(".badge-muted")?.textContent).toBe("Fallback");
+      expect(amazonRow.querySelectorAll("td")[2]?.textContent).toContain("Alex");
+      expect(amazonRow.textContent).not.toContain("UnknownPerson");
+      expect(mustSelect(amazonRow).value).toBe("Alex");
+    });
+
+    // Saving walmart while call 2 is in flight bumps listSeq and triggers call 3 for the owed reload.
+    const walmartRow = mustFindRow(container, "walmart");
+    const select = mustSelect(walmartRow);
+    select.value = "Jordan";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    mustFindButton(walmartRow, "Save").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(listCalls).toBe(3);
+      expect(mustFindRow(container, "amazon:partner").querySelector(".badge-ok")?.textContent).toBe(
+        "Mapped",
+      );
+      expect(
+        mustFindRow(container, "amazon:partner").querySelectorAll("td")[2]?.textContent,
+      ).toContain("Alex (alex@example.com)");
+      expect(mustFindRow(container, "walmart").querySelectorAll("td")[2]?.textContent).toContain(
+        "Jordan (jordan@example.com)",
+      );
+    });
+
+    const staleReload = trackedJsonResponse(sampleOwners);
+    resolveSupersededReload(staleReload.response);
+    await staleReload.bodyParsed;
+    flush();
+
+    expect(mustFindRow(container, "amazon:partner").textContent).not.toContain("UnknownPerson");
+
+    // Failed post-clear reload still displays fallback owner instead of deleted Shared override.
+    mustFindButton(mustFindRow(container, "costco"), "Clear").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(listCalls).toBe(4);
+      const costcoRow = mustFindRow(container, "costco");
+      expect(costcoRow.querySelector(".badge-muted")?.textContent).toBe("Fallback");
+      expect(costcoRow.querySelectorAll("td")[2]?.textContent).toContain("Alex");
+      expect(costcoRow.querySelectorAll("td")[2]?.textContent).not.toContain("Shared");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch down after clear",
+      );
+    });
+  });
+
+  it("uses update wording for PUT action errors rather than load wording", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/owners" && !init?.method) {
+          return Promise.resolve(jsonResponse(sampleOwners));
+        }
+        if (url === "/api/owners/walmart" && init?.method === "PUT") {
+          return Promise.resolve(
+            jsonResponse({ code: "bad_request", message: "invalid owner" }, 400, "Bad Request"),
+          );
+        }
+        throw new Error(`unexpected fetch call: ${init?.method ?? "GET"} ${url}`);
+      }),
+    );
+
+    const container = mountOwners();
+    await vi.waitFor(() => {
+      flush();
+      expect(findRow(container, "walmart")).toBeDefined();
+    });
+
+    const walmartRow = mustFindRow(container, "walmart");
+    const select = mustSelect(walmartRow);
+    select.value = "Jordan";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    mustFindButton(walmartRow, "Save").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+        "Could not update household owner: invalid owner",
+      );
+    });
+  });
 });

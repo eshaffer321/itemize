@@ -35,6 +35,14 @@ const DEFAULT_DAYS_BACK = 30;
 const DEFAULT_LIMIT = 50;
 const LIMIT_OPTIONS = [25, 50, 100] as const;
 
+const INITIAL_QUERY: CommittedQuery = {
+  search: "",
+  days_back: DEFAULT_DAYS_BACK,
+  pending: false,
+  limit: DEFAULT_LIMIT,
+  offset: 0,
+};
+
 function classifyError(err: unknown): ExplorerBanner {
   if (err instanceof ApiError) {
     if (err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
@@ -61,7 +69,13 @@ function formatAccount(txn: TransactionResponse): string {
     : txn.account.display_name;
 }
 
-function rangeSummary(list: TransactionListResponse): string {
+function rangeSummary(list: TransactionListResponse, pendingOnly: boolean): string {
+  if (pendingOnly) {
+    if (list.transactions.length === 0) {
+      return `0 pending on this page (${list.total_count} total transactions)`;
+    }
+    return `${list.transactions.length} pending on this page (offset ${list.offset}, ${list.total_count} total transactions)`;
+  }
   if (list.transactions.length === 0) {
     return `0 of ${list.total_count} total`;
   }
@@ -81,13 +95,8 @@ export function TransactionsView() {
   const [draftLimit, setDraftLimit] = createSignal(DEFAULT_LIMIT);
   const [filterValidationError, setFilterValidationError] = createSignal<string | null>(null);
 
-  const [committedQuery, setCommittedQuery] = createSignal<CommittedQuery>({
-    search: "",
-    days_back: DEFAULT_DAYS_BACK,
-    pending: false,
-    limit: DEFAULT_LIMIT,
-    offset: 0,
-  });
+  const [committedQuery, setCommittedQuery] = createSignal<CommittedQuery>(INITIAL_QUERY);
+  let lastRequestedQuery: CommittedQuery = INITIAL_QUERY;
   const [txnList, setTxnList] = createSignal<TransactionListResponse | null>(null);
   const [txnLoading, setTxnLoading] = createSignal(true);
   const [txnBanner, setTxnBanner] = createSignal<ExplorerBanner | null>(null);
@@ -132,6 +141,7 @@ export function TransactionsView() {
   }
 
   async function fetchTransactions(candidate: CommittedQuery) {
+    lastRequestedQuery = candidate;
     const seq = ++txnSeq;
     setTxnLoading(true);
     setTxnBanner(null);
@@ -456,7 +466,7 @@ export function TransactionsView() {
 
           <Show when={txnBanner()}>
             {(banner) =>
-              renderBanner(banner, "Transactions", () => void fetchTransactions(committedQuery()))
+              renderBanner(banner, "Transactions", () => void fetchTransactions(lastRequestedQuery))
             }
           </Show>
 
@@ -546,7 +556,7 @@ export function TransactionsView() {
                 </Show>
 
                 <div class="pagination">
-                  <span class="tabular">{rangeSummary(list())}</span>
+                  <span class="tabular">{rangeSummary(list(), committedQuery().pending)}</span>
                   <div class="txn-pagination-actions">
                     <button
                       type="button"
