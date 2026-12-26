@@ -686,7 +686,13 @@ export function SyncView() {
   let runsProviderSnapshot = "";
   let runsDryRunSnapshot: RunDryFilter = "all";
   let runsOffsetSnapshot = 0;
-  let lastRunsRequest: { provider: string; dryRun: RunDryFilter; offset: number } | undefined;
+  let runsFilterProviderDraft = "";
+  let runsFilterDryRunDraft: RunDryFilter = "all";
+  let lastRunsRequest: { provider: string; dryRun: RunDryFilter; offset: number } = {
+    provider: "",
+    dryRun: "all",
+    offset: 0,
+  };
 
   function commitActiveJobs(next: SyncJobResponse[]) {
     activeJobsSnapshot = next;
@@ -793,8 +799,12 @@ export function SyncView() {
     if (acct) {
       return matches.find((t) => (t.account ?? "") === acct);
     }
-    return matches[0];
+    return matches.length === 1 ? matches[0] : undefined;
   });
+
+  const hasAmbiguousDefaultAccount = createMemo(
+    () => account().trim() === "" && selectedProviderTargets().length > 1,
+  );
 
   const selectedJob = createMemo(() => {
     const id = selectedJobId();
@@ -906,7 +916,7 @@ export function SyncView() {
     setPollError(transientError);
 
     if (anyFinished) {
-      void loadRuns();
+      void loadRuns(undefined, false);
     }
 
     if (shouldContinue && !disposed && gen === pollGeneration && activeJobsSnapshot.length > 0) {
@@ -1014,6 +1024,8 @@ export function SyncView() {
       nextActive.delete(id);
     }
 
+    const anyBecameTerminal = activeJobsSnapshot.some((job) => nextRecent.has(job.job_id));
+
     setJobsUnavailable(unavailableMsg);
     setJobsError(loadErrorMsg);
 
@@ -1026,18 +1038,28 @@ export function SyncView() {
       commitSelectedJobId(recentList[0].job_id);
     }
 
+    if (anyBecameTerminal) {
+      void loadRuns(undefined, false);
+    }
+
     if (activeList.length > 0) {
       startPollingNow();
     } else {
       stopPolling();
+      if (!anyFailed) {
+        setPollError(null);
+      }
     }
   }
 
-  async function loadRuns(overrides?: {
-    provider?: string;
-    dryRun?: RunDryFilter;
-    offset?: number;
-  }) {
+  async function loadRuns(
+    overrides?: {
+      provider?: string;
+      dryRun?: RunDryFilter;
+      offset?: number;
+    },
+    trackRequest = true,
+  ) {
     runsAbort?.abort();
     const controller = new AbortController();
     runsAbort = controller;
@@ -1049,7 +1071,9 @@ export function SyncView() {
     const provider = overrides?.provider ?? runsProviderSnapshot;
     const dryFilter = overrides?.dryRun ?? runsDryRunSnapshot;
     const offset = overrides?.offset ?? runsOffsetSnapshot;
-    lastRunsRequest = { provider, dryRun: dryFilter, offset };
+    if (trackRequest) {
+      lastRunsRequest = { provider, dryRun: dryFilter, offset };
+    }
     try {
       const data = await listRuns(
         {
@@ -1063,6 +1087,8 @@ export function SyncView() {
       if (disposed || seq !== runsSeq || controller.signal.aborted) {
         return;
       }
+      runsProviderSnapshot = provider;
+      runsDryRunSnapshot = dryFilter;
       runsOffsetSnapshot = data.offset;
       setRunsData(data);
     } catch (err) {
@@ -1636,6 +1662,14 @@ export function SyncView() {
                 </div>
               )}
             </Show>
+            <Show when={hasAmbiguousDefaultAccount()}>
+              <div class="sync-provider-meta">
+                <span>
+                  Select an account to view account-specific status; leaving Account blank uses the
+                  server default.
+                </span>
+              </div>
+            </Show>
           </Show>
 
           <div class="sync-field-grid">
@@ -1644,9 +1678,8 @@ export function SyncView() {
               <input
                 id="sync-lookback-days"
                 class="input tabular"
-                type="number"
-                min="1"
-                max="365"
+                type="text"
+                inputmode="numeric"
                 placeholder={mode() === "single" ? "14 (default)" : "Provider default"}
                 value={lookbackDays()}
                 onInput={(e) => {
@@ -1662,9 +1695,8 @@ export function SyncView() {
               <input
                 id="sync-max-orders"
                 class="input tabular"
-                type="number"
-                min="0"
-                max="1000"
+                type="text"
+                inputmode="numeric"
                 placeholder={mode() === "single" ? "0 (all)" : "Provider default"}
                 value={maxOrders()}
                 onInput={(e) => {
@@ -1693,11 +1725,8 @@ export function SyncView() {
                 type="checkbox"
                 checked={force()}
                 onChange={(e) => {
-                  const checked = e.currentTarget.checked;
-                  setForce(checked);
-                  if (checked) {
-                    setLiveConfirmed(false);
-                  }
+                  setForce(e.currentTarget.checked);
+                  setLiveConfirmed(false);
                 }}
               />
               <span>Force reprocess</span>
@@ -1708,7 +1737,10 @@ export function SyncView() {
                 id="sync-no-cache"
                 type="checkbox"
                 checked={noCache()}
-                onChange={(e) => setNoCache(e.currentTarget.checked)}
+                onChange={(e) => {
+                  setNoCache(e.currentTarget.checked);
+                  setLiveConfirmed(false);
+                }}
               />
               <span>No cache</span>
             </label>
@@ -1719,7 +1751,10 @@ export function SyncView() {
                   id="sync-fail-fast"
                   type="checkbox"
                   checked={failFast()}
-                  onChange={(e) => setFailFast(e.currentTarget.checked)}
+                  onChange={(e) => {
+                    setFailFast(e.currentTarget.checked);
+                    setLiveConfirmed(false);
+                  }}
                 />
                 <span>Fail fast</span>
               </label>
@@ -1995,9 +2030,13 @@ export function SyncView() {
               value={runsFilterProvider()}
               onChange={(e) => {
                 const nextProvider = e.currentTarget.value;
-                runsProviderSnapshot = nextProvider;
+                runsFilterProviderDraft = nextProvider;
                 setRunsFilterProvider(nextProvider);
-                void loadRuns({ provider: nextProvider, offset: 0 });
+                void loadRuns({
+                  provider: nextProvider,
+                  dryRun: runsFilterDryRunDraft,
+                  offset: 0,
+                });
               }}
             >
               <option value="">All providers</option>
@@ -2013,9 +2052,13 @@ export function SyncView() {
               value={runsFilterDryRun()}
               onChange={(e) => {
                 const nextDryRun = e.currentTarget.value as RunDryFilter;
-                runsDryRunSnapshot = nextDryRun;
+                runsFilterDryRunDraft = nextDryRun;
                 setRunsFilterDryRun(nextDryRun);
-                void loadRuns({ dryRun: nextDryRun, offset: 0 });
+                void loadRuns({
+                  provider: runsFilterProviderDraft,
+                  dryRun: nextDryRun,
+                  offset: 0,
+                });
               }}
             >
               <option value="all">All runs</option>

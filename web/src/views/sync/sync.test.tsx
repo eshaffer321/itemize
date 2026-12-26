@@ -476,17 +476,19 @@ describe("SyncView", () => {
       "Confirm live Monarch writes",
     );
 
-    // Reverting to dry-run hides confirmation banner and re-enables dry-run submit.
+    // Reverting to dry-run hides confirmation banner, clears alert, and re-enables dry-run submit.
     findButton("Keep dry-run").click();
     flush();
     expect(dryRunBox.checked).toBe(true);
     expect(document.body.querySelector('[aria-label="Live sync confirmation"]')).toBeNull();
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
 
-    // Unchecking again and confirming allows the live launch and resets confirmation afterwards.
+    // Unchecking again and confirming clears alert and allows the live launch, resetting confirmation afterwards.
     setCheckbox(dryRunBox, false);
     flush();
     findButton("Confirm live sync").click();
     flush();
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
     expect(findButton("Start live sync").disabled).toBe(false);
 
     findButton("Start live sync").click();
@@ -618,10 +620,12 @@ describe("SyncView", () => {
     findButton("Clear Order ID").click();
     flush();
     expect(orderInput.value).toBe("");
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
     findButton("Run dry-run sync").click();
     await vi.waitFor(() => {
       expect(startSyncMock).toHaveBeenCalledTimes(1);
     });
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("prefills valid query params and safely ignores invalid ones", async () => {
@@ -834,6 +838,7 @@ describe("SyncView", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("No active sync jobs.");
       expect(document.body.textContent).toContain("cancelled");
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
     });
   });
 
@@ -984,7 +989,33 @@ describe("SyncView", () => {
       createBaseFetch({
         runs: async (url) => {
           requestedUrls.push(url.pathname + url.search);
+          const provider = url.searchParams.get("provider");
+          const dryRun = url.searchParams.get("dry_run");
           const offset = Number(url.searchParams.get("offset") ?? "0");
+          if (provider === "costco" && dryRun === "true") {
+            return jsonResponse(
+              makeRunList(
+                [
+                  {
+                    id: 201,
+                    provider: "costco",
+                    started_at: "2026-12-26T08:00:00Z",
+                    completed_at: "2026-12-26T08:00:05Z",
+                    lookback_days: 30,
+                    dry_run: true,
+                    orders_found: 4,
+                    orders_processed: 4,
+                    orders_skipped: 0,
+                    orders_errored: 0,
+                    status: "completed",
+                  },
+                ],
+                1,
+                0,
+                20,
+              ),
+            );
+          }
           if (offset === 0) {
             return jsonResponse(
               makeRunList(
@@ -1065,6 +1096,9 @@ describe("SyncView", () => {
             u.includes("provider=costco") && u.includes("dry_run=true") && u.includes("offset=0"),
         ),
       ).toBe(true);
+      expect(document.body.textContent).toContain("Showing 1–1 of 1");
+      expect(document.body.textContent).toContain("#201");
+      expect(document.body.textContent).not.toContain("#80");
     });
   });
 
@@ -1392,6 +1426,7 @@ describe("SyncView", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("0 runs");
       expect(document.body.textContent).toContain("No sync runs match the current filters.");
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
     });
 
     scenario = "past_end";
@@ -1949,6 +1984,7 @@ describe("SyncView", () => {
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("Showing 21–21 of 21");
       expect(document.body.textContent).toContain("#80");
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
     });
     expect(requestedOffsets).toEqual([0, 20, 20]);
     expect(findButton("Previous").disabled).toBe(false);
@@ -1977,9 +2013,348 @@ describe("SyncView", () => {
     findButton("Refresh runs").click();
     await vi.waitFor(() => {
       expect(document.body.textContent).toContain("Showing 1–20 of 21");
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
     });
     expect(requestedOffsets.slice(-2)).toEqual([0, 0]);
     expect(requestedProviders.slice(-2)).toEqual(["walmart", "walmart"]);
+  });
+
+  it("resets liveConfirmed when toggling force, no_cache, or fail_fast", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    mountAt("/sync?provider=costco");
+    await waitForLauncher();
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+
+    // Toggling no_cache clears confirmation.
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(false);
+    setCheckbox(document.body.querySelector("#sync-no-cache") as HTMLInputElement, true);
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+
+    // Toggling force on and off both clear confirmation.
+    findButton("Confirm live sync").click();
+    flush();
+    setCheckbox(document.body.querySelector("#sync-force") as HTMLInputElement, true);
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+    findButton("Confirm live sync").click();
+    flush();
+    setCheckbox(document.body.querySelector("#sync-force") as HTMLInputElement, false);
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+
+    // Toggling fail_fast clears multi-target confirmation.
+    findButton("Multi-target").click();
+    flush();
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(false);
+    setCheckbox(document.body.querySelector("#sync-fail-fast") as HTMLInputElement, true);
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(true);
+  });
+
+  it("keeps pollOnce refreshing the committed page after a failed filter change from page 2", async () => {
+    vi.useFakeTimers();
+    const runningJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-filter-race",
+      status: "running",
+      completed_at: undefined,
+      result: undefined,
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 1,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:01Z",
+      },
+    };
+    const doneJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-filter-race",
+      status: "completed",
+    };
+
+    let pollCount = 0;
+    const runQueries: Array<{ provider: string | null; offset: number }> = [];
+    let failWalmart = true;
+
+    const page1Runs = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 - i,
+      provider: "costco",
+      started_at: "2026-12-25T10:00:00Z",
+      completed_at: "2026-12-25T10:00:05Z",
+      lookback_days: 30,
+      dry_run: true,
+      orders_found: 1,
+      orders_processed: 1,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    }));
+    const page2Runs = [
+      {
+        id: 80,
+        provider: "costco",
+        started_at: "2026-12-20T10:00:00Z",
+        completed_at: "2026-12-20T10:00:05Z",
+        lookback_days: 30,
+        dry_run: false,
+        orders_found: 1,
+        orders_processed: 1,
+        orders_skipped: 0,
+        orders_errored: 0,
+        status: "completed",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [runningJob], count: 1 }),
+        getJob: async () => {
+          pollCount++;
+          return jsonResponse(pollCount === 1 ? runningJob : doneJob);
+        },
+        runs: async (url) => {
+          const provider = url.searchParams.get("provider");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          runQueries.push({ provider, offset });
+          if (failWalmart && provider === "walmart") {
+            return jsonResponse({ code: "internal_error", message: "walmart failed" }, 500);
+          }
+          if (provider === "walmart") {
+            return jsonResponse(makeRunList([], 0, 0, 20));
+          }
+          return jsonResponse(
+            offset === 0 ? makeRunList(page1Runs, 21, 0, 20) : makeRunList(page2Runs, 21, 20, 20),
+          );
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+      expect(pollCount).toBe(1);
+    });
+
+    // Advance to page 2, then fail a provider filter change to walmart (offset=0).
+    findButton("Next").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 21–21 of 21");
+    });
+
+    setInputValue(
+      document.body.querySelector("#runs-filter-provider") as HTMLSelectElement,
+      "walmart",
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: walmart failed");
+    });
+
+    // Job completes via pollOnce: must refresh committed (provider=null, offset=20), NOT walmart+offset=20.
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(pollCount).toBe(2);
+      expect(runQueries.length).toBe(4);
+      expect(document.body.textContent).toContain("Showing 21–21 of 21");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(runQueries[3]).toEqual({ provider: null, offset: 20 });
+
+    // Refresh runs must still retry the failed manual filter request (walmart, offset=0).
+    failWalmart = false;
+    findButton("Refresh runs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("0 runs");
+    });
+    expect(runQueries[4]).toEqual({ provider: "walmart", offset: 0 });
+  });
+
+  it("clears pollError and refreshes runs when refreshJobs sees an active job become terminal", async () => {
+    vi.useFakeTimers();
+    const runningJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-refresh-term",
+      status: "running",
+      completed_at: undefined,
+      result: undefined,
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 1,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:01Z",
+      },
+    };
+    const doneJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-refresh-term",
+      status: "completed",
+    };
+
+    let activeCall = 0;
+    let runsCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => {
+          activeCall++;
+          return activeCall === 1
+            ? jsonResponse({ jobs: [runningJob], count: 1 })
+            : jsonResponse({ jobs: [], count: 0 });
+        },
+        allJobs: async () =>
+          activeCall === 1
+            ? jsonResponse({ jobs: [runningJob], count: 1 })
+            : jsonResponse({ jobs: [doneJob], count: 1 }),
+        getJob: async () =>
+          jsonResponse({ code: "internal_error", message: "transient blip" }, 500),
+        startSync: async () =>
+          jsonResponse({ code: "sync_conflict", message: "already running" }, 409),
+        runs: async () => {
+          runsCall++;
+          if (runsCall === 1) {
+            return jsonResponse(makeRunList([], 0, 0, 20));
+          }
+          return jsonResponse(
+            makeRunList(
+              [
+                {
+                  id: 300,
+                  provider: "costco",
+                  started_at: "2026-12-26T12:00:00Z",
+                  completed_at: "2026-12-26T12:00:10Z",
+                  lookback_days: 30,
+                  dry_run: true,
+                  orders_found: 1,
+                  orders_processed: 1,
+                  orders_skipped: 0,
+                  orders_errored: 0,
+                  status: "completed",
+                },
+              ],
+              1,
+              0,
+              20,
+            ),
+          );
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Polling error: transient blip");
+      expect(document.body.textContent).toContain("0 runs");
+    });
+
+    // Trigger refreshJobs() via 409 sync_conflict; job is now terminal.
+    findButton("Run dry-run sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.textContent).not.toContain("Polling error: transient blip");
+      expect(document.body.textContent).toContain("#300");
+      expect(runsCall).toBe(2);
+    });
+  });
+
+  it("rejects malformed numeric lookback and max_orders inputs instead of defaulting", async () => {
+    const startSyncMock = vi.fn(async () =>
+      jsonResponse({ job_id: "should-not-run", provider: "walmart", status: "pending" }, 202),
+    );
+    vi.stubGlobal("fetch", createBaseFetch({ startSync: startSyncMock }));
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    const lookbackInput = document.body.querySelector("#sync-lookback-days") as HTMLInputElement;
+    const maxOrdersInput = document.body.querySelector("#sync-max-orders") as HTMLInputElement;
+
+    for (const bad of ["1e", "--5", "1.2.3"]) {
+      setInputValue(lookbackInput, bad);
+      flush();
+      findButton("Run dry-run sync").click();
+      flush();
+      expect(startSyncMock).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Lookback days must be a whole number between 1 and 365.",
+      );
+    }
+
+    setInputValue(lookbackInput, "14");
+    setInputValue(maxOrdersInput, "1e");
+    flush();
+    findButton("Run dry-run sync").click();
+    flush();
+    expect(startSyncMock).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      "Max orders must be a whole number between 0 and 1000.",
+    );
+  });
+
+  it("hides account-specific metadata when blank account matches multiple targets", async () => {
+    const multiAmazon: ProvidersResponse = {
+      count: 2,
+      providers: [
+        {
+          provider: "amazon",
+          account: "husband",
+          target: "amazon:husband",
+          display_name: "Amazon (husband)",
+          supports_accounts: true,
+          enabled: true,
+          configured: true,
+          status: "configured",
+          lookback_days: 14,
+          max_orders: 0,
+          owner: "Bob",
+        },
+        {
+          provider: "amazon",
+          account: "wife",
+          target: "amazon:wife",
+          display_name: "Amazon (wife)",
+          supports_accounts: true,
+          enabled: true,
+          configured: false,
+          status: "not_configured",
+          lookback_days: 30,
+          max_orders: 0,
+          owner: "Alice",
+          detail: "missing cookies",
+          fix_hint: "Run itemize connect amazon --account wife",
+        },
+      ],
+    };
+
+    vi.stubGlobal("fetch", createBaseFetch({ providers: async () => jsonResponse(multiAmazon) }));
+
+    mountAt("/sync?provider=amazon");
+    await waitForLauncher();
+
+    expect(document.body.textContent).toContain(
+      "Select an account to view account-specific status",
+    );
+    expect(document.body.textContent).not.toContain("owner: Bob");
+    expect(document.body.textContent).not.toContain("owner: Alice");
+
+    setInputValue(document.body.querySelector("#sync-account") as HTMLInputElement, "wife");
+    flush();
+    expect(document.body.textContent).toContain("owner: Alice");
+    expect(document.body.textContent).toContain("missing cookies");
+    expect(document.body.textContent).toContain("Run itemize connect amazon --account wife");
   });
 
   it("distinguishes provider config lookback days from the 14d single-target default", async () => {
