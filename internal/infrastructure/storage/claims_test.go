@@ -72,12 +72,22 @@ func TestTransactionClaims(t *testing.T) {
 				row(realRun, "failed-mixed", "fm-ref", OrderTransactionRoleRefund),
 				row(realRun, "failed-mixed", "fm-match", "matched"),
 			}))
+			save("pending-same-id", "pending", "ps-ref")
+			require.NoError(t, repo.ReplaceOrderTransactions("pending-same-id", []OrderTransaction{
+				row(realRun, "pending-same-id", "ps-ref", OrderTransactionRoleRefund),
+			}))
+			save("failed-same-id", "failed", "fs-ref")
+			require.NoError(t, repo.ReplaceOrderTransactions("failed-same-id", []OrderTransaction{
+				row(realRun, "failed-same-id", "fs-ref", OrderTransactionRoleRefund),
+			}))
 			save("preview", "dry-run", "d1")
 			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
 			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
 			assert.Equal(t, []string{"pm-ref/refund"}, claimedBy(t, repo, "pending-mixed"))
 			assert.Empty(t, claimedBy(t, repo, "failed"))
 			assert.Equal(t, []string{"fm-ref/refund"}, claimedBy(t, repo, "failed-mixed"))
+			assert.Equal(t, []string{"ps-ref/refund"}, claimedBy(t, repo, "pending-same-id"))
+			assert.Equal(t, []string{"fs-ref/refund"}, claimedBy(t, repo, "failed-same-id"))
 			assert.Empty(t, claimedBy(t, repo, "preview"))
 
 			// A pending transaction posts under a new ID.

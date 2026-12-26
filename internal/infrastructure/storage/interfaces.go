@@ -250,6 +250,10 @@ type SnapshotRepository interface {
 	// so that the order can be listed as unmatched again.
 	MarkOrderReverted(orderID, note string) error
 
+	// MarkOrderRevertedPreservingSnapshots marks an order as reverted like
+	// MarkOrderReverted while leaving active snapshots for keepTxnIDs un-reverted.
+	MarkOrderRevertedPreservingSnapshots(orderID, note string, keepTxnIDs []string) error
+
 	// GetLatestProcessedRecord returns the most recent non-dry-run record with status
 	// 'success' or 'provisional', optionally filtered case-insensitively by provider.
 	GetLatestProcessedRecord(provider string) (*ProcessingRecord, error)

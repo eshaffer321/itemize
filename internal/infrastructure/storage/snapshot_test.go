@@ -448,3 +448,42 @@ func TestSnapshotRepository_SQLiteNullLegacyColumnsAndMalformedJSON(t *testing.T
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unmarshal original_tag_ids_json")
 }
+
+func TestSnapshotRepository_MarkOrderRevertedPreservingSnapshots(t *testing.T) {
+	sqlite, err := NewStorage(createTempDB(t))
+	require.NoError(t, err)
+	defer func() { _ = sqlite.Close() }()
+
+	for name, repo := range map[string]Repository{"sqlite": sqlite, "mock": NewMockRepository()} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, repo.SaveRecord(&ProcessingRecord{
+				OrderID:  "ORD-KEEP",
+				Provider: "walmart",
+				Status:   "failed",
+			}))
+			require.NoError(t, repo.SaveTransactionSnapshot(&TransactionSnapshot{
+				OrderID:       "ORD-KEEP",
+				TransactionID: "TXN-REF",
+				Role:          SnapshotRoleRefund,
+			}))
+			require.NoError(t, repo.SaveTransactionSnapshot(&TransactionSnapshot{
+				OrderID:       "ORD-KEEP",
+				TransactionID: "TXN-PURCH",
+				Role:          SnapshotRoleMatched,
+			}))
+
+			require.NoError(t, repo.MarkOrderRevertedPreservingSnapshots("ORD-KEEP", "keep purchase", []string{"", " TXN-PURCH ", "TXN-PURCH"}))
+
+			rec, err := repo.GetRecord("ORD-KEEP")
+			require.NoError(t, err)
+			require.NotNil(t, rec)
+			assert.Equal(t, "reverted", rec.Status)
+			assert.Equal(t, "keep purchase", rec.ErrorMessage)
+
+			snaps, err := repo.GetTransactionSnapshots("ORD-KEEP")
+			require.NoError(t, err)
+			require.Len(t, snaps, 1)
+			assert.Equal(t, "TXN-PURCH", snaps[0].TransactionID)
+		})
+	}
+}

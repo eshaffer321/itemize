@@ -1223,6 +1223,12 @@ func (m *MockRepository) MarkSnapshotsReverted(orderID string) error {
 
 // MarkOrderReverted marks an order as reverted in memory.
 func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
+	return m.MarkOrderRevertedPreservingSnapshots(orderID, note, nil)
+}
+
+// MarkOrderRevertedPreservingSnapshots marks an order as reverted in memory
+// while leaving active snapshots for keepTxnIDs un-reverted.
+func (m *MockRepository) MarkOrderRevertedPreservingSnapshots(orderID, note string, keepTxnIDs []string) error {
 	rec, ok := m.records[orderID]
 	if !ok {
 		return fmt.Errorf("order %q not found", orderID)
@@ -1234,9 +1240,15 @@ func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
 	copied := *rec
 	m.attempts[orderID] = append(m.attempts[orderID], ProcessingAttempt{ProcessingRecord: copied})
 
+	keep := make(map[string]bool, len(keepTxnIDs))
+	for _, raw := range keepTxnIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			keep[id] = true
+		}
+	}
 	list := m.snapshots[orderID]
 	for i := range list {
-		if list[i].RevertedAt == nil {
+		if list[i].RevertedAt == nil && !keep[list[i].TransactionID] {
 			t := now
 			list[i].RevertedAt = &t
 		}

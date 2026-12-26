@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -967,17 +968,25 @@ func TestService_RefundOnlyPendingAndFailedUndo(t *testing.T) {
 			require.Len(t, plan.Actions, 1)
 			assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
 			assert.Equal(t, ActionRestore, plan.Actions[0].Kind)
+			require.Len(t, plan.Warnings, 1)
+			assert.Contains(t, plan.Warnings[0], "TXN-PURCH-STALE")
+			assert.Contains(t, plan.Warnings[0], "preserved")
 
 			applyRes, err := svc.Apply(ctx, plan)
 			require.NoError(t, err)
 			assert.Equal(t, 1, applyRes.TransactionsRestored)
 			assert.True(t, applyRes.LocalStateReset)
 			assert.Equal(t, []string{"update:TXN-REF"}, fm.calls)
+			assert.Equal(t, plan.Warnings, applyRes.Warnings)
 
 			rec, err := store.GetRecord("WM-" + status)
 			require.NoError(t, err)
 			require.NotNil(t, rec)
 			assert.Equal(t, "reverted", rec.Status)
+			activeSnaps, err := store.GetTransactionSnapshots("WM-" + status)
+			require.NoError(t, err)
+			require.Len(t, activeSnaps, 1)
+			assert.Equal(t, "TXN-PURCH-STALE", activeSnaps[0].TransactionID)
 			claims, err := store.TransactionClaims()
 			require.NoError(t, err)
 			assert.Empty(t, claims)
@@ -1020,5 +1029,125 @@ func TestService_RefundOnlyPendingAndFailedUndo(t *testing.T) {
 		assert.False(t, snaps.Revertible)
 		_, err = svc.Plan(context.Background(), Options{OrderID: "WM-MERGE-FAIL"})
 		require.ErrorIs(t, err, ErrNotRevertible)
+	})
+
+	t.Run("failed mixed order warns about un-reverted purchase snapshot with write intent and preserves it across resync", func(t *testing.T) {
+		ctx := context.Background()
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+		require.NoError(t, err)
+		defer func() { _ = store.Close() }()
+
+		run1, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		run2, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		run3, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+
+		const orderID = "WM-MIXED-INTENT"
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			RunID:       run2,
+			OrderID:     orderID,
+			Provider:    "walmart",
+			Status:      "failed",
+			OrderDate:   now,
+			ProcessedAt: now,
+		}))
+		require.NoError(t, store.ReplaceOrderTransactions(orderID, []storage.OrderTransaction{
+			{RunID: run1, OrderID: orderID, TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run1,
+			OrderID:              orderID,
+			TransactionID:        "TXN-REF",
+			Role:                 storage.SnapshotRoleRefund,
+			OriginalAmount:       15.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-uncat",
+			OriginalCategoryName: "Uncategorized",
+			OriginalNotes:        "orig-refund",
+			CapturedAt:           now,
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run2,
+			OrderID:              orderID,
+			TransactionID:        "TXN-PURCH",
+			Role:                 storage.SnapshotRoleMatched,
+			OriginalAmount:       -50.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-uncat",
+			OriginalCategoryName: "Uncategorized",
+			OriginalNotes:        "orig-purchase",
+			CapturedAt:           now,
+		}))
+		require.NoError(t, store.LogAPICall(&storage.APICall{
+			RunID:         run2,
+			OrderID:       orderID,
+			TransactionID: "TXN-PURCH",
+			Method:        "Transactions.Update",
+			Phase:         "intent",
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				"TXN-REF": {
+					Transaction: &monarch.Transaction{
+						ID:       "TXN-REF",
+						Amount:   15.00,
+						Date:     monarch.Date{Time: now},
+						Merchant: &monarch.Merchant{Name: "Walmart"},
+						Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+						Notes:    "Kettle",
+					},
+				},
+			},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+
+		plan, err := svc.Plan(ctx, Options{OrderID: orderID})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 1)
+		assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
+		require.NotEmpty(t, plan.Warnings)
+		assert.Contains(t, plan.Warnings[0], "TXN-PURCH")
+		assert.Contains(t, plan.Warnings[0], "write intent")
+		assert.Contains(t, plan.Warnings[0], "preserved")
+
+		applyRes, err := svc.Apply(ctx, plan)
+		require.NoError(t, err)
+		assert.Equal(t, 1, applyRes.TransactionsRestored)
+		assert.Equal(t, []string{"update:TXN-REF"}, fm.calls)
+		assert.Equal(t, plan.Warnings, applyRes.Warnings)
+
+		activeSnaps, err := store.GetTransactionSnapshots(orderID)
+		require.NoError(t, err)
+		require.Len(t, activeSnaps, 1, "un-reverted purchase snapshot must remain active")
+		assert.Equal(t, "TXN-PURCH", activeSnaps[0].TransactionID)
+		assert.Equal(t, "cat-uncat", activeSnaps[0].OriginalCategoryID)
+		assert.Equal(t, "orig-purchase", activeSnaps[0].OriginalNotes)
+
+		// Next sync sees TXN-PURCH already mutated in Monarch; the preserved
+		// snapshot + logged write intent must keep Run 2's original values.
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run3,
+			OrderID:              orderID,
+			TransactionID:        "TXN-PURCH",
+			Role:                 storage.SnapshotRoleMatched,
+			OriginalAmount:       -50.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-home",
+			OriginalCategoryName: "Home",
+			OriginalNotes:        "Blender",
+			CapturedAt:           now.Add(time.Hour),
+		}))
+		afterResync, err := store.GetTransactionSnapshots(orderID)
+		require.NoError(t, err)
+		require.Len(t, afterResync, 1)
+		assert.Equal(t, "cat-uncat", afterResync[0].OriginalCategoryID)
+		assert.Equal(t, "orig-purchase", afterResync[0].OriginalNotes)
 	})
 }
