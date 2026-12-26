@@ -284,7 +284,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 		"amount", math.Abs(matchResult.Transaction.Amount),
 		"date_diff_days", matchResult.DateDiff)
 
-	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun)
+	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun, true)
 }
 
 // processWithLedgerAmount handles orders where bank charge differs from order total (gift cards)
@@ -329,7 +329,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 		"date_diff_days", matchResult.DateDiff)
 
 	// Use original order (not wrapper) for categorization
-	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun)
+	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun, true)
 }
 
 // applySingleTransaction categorizes (and reviews) against one Monarch
@@ -342,11 +342,12 @@ func (h *WalmartHandler) applySingleTransaction(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
+	requireSnapshot bool,
 ) (*ProcessResult, error) {
 	if skip := skipIfAlreadySplit(h.logger, order.GetID(), used, tx); skip != nil {
 		return skip, nil
 	}
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun, requireSnapshot)
 	if err == nil && IsUserSkip(res) {
 		releaseTransactions(used, tx)
 	}
@@ -362,6 +363,7 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
+	requireSnapshot bool,
 ) (*ProcessResult, error) {
 	result := &ProcessResult{}
 
@@ -380,15 +382,18 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	result.Categorizations = splitRes.Categorizations
 	result.MatchedTransactionCount = 1
 
+	meta := h.syncMeta
+	meta.RequireSnapshot = requireSnapshot
+
 	// Apply to Monarch
 	if splitRes.Splits == nil {
-		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, h.syncMeta, h.logger, dryRun, result)
+		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, meta, h.logger, dryRun, result)
 	}
 
 	// Multiple categories - apply splits
 	if !dryRun {
-		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, meta)
+		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, meta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update splits error: %w", err)
 		}
 		h.logger.Debug("Applied splits",
