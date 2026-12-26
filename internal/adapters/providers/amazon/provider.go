@@ -408,6 +408,11 @@ func (p *Provider) saveCookies(client amazonClient) {
 			p.logger.Debug("skipping Amazon cookie save because cookie snapshot was removed", slog.String("path", cookiePath))
 			return
 		}
+		if p.loadedCookieFile != "" && !p.hasLoadedDigest {
+			p.logger.Warn("skipping Amazon cookie save because cookie snapshot digest is unavailable",
+				slog.String("path", cookiePath))
+			return
+		}
 		if p.hasLoadedDigest {
 			curDigest, digestErr := cookieFileDigest(cookiePath)
 			if digestErr != nil {
@@ -431,6 +436,9 @@ func (p *Provider) saveCookies(client amazonClient) {
 		if updatedDigest, digestErr := cookieFileDigest(cookiePath); digestErr == nil {
 			p.loadedCookieDigest = updatedDigest
 		} else {
+			p.logger.Warn("failed to refresh Amazon cookie file digest after save; subsequent cookie saves will be skipped",
+				slog.String("path", cookiePath),
+				slog.String("error", digestErr.Error()))
 			p.hasLoadedDigest = false
 		}
 	}

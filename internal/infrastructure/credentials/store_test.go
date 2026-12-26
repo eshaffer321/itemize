@@ -2115,4 +2115,28 @@ func TestStore_DeletePreservesLegacyKeyringActivePointer(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, afterActive, "deleting the newer timestamped fallback active provider should clear active selection")
 	})
+
+	t.Run("saveKeyringIndexLocked failure still avoids stamping clear over legacy keyring index active", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+		require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic","openai"],"active_provider":"anthropic"}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+		require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+		idxSaveErr := errors.New("index save failed")
+		s := NewStore(StoreOptions{
+			Keyring:    &failIndexAndRestoreKeyring{Keyring: kr, idxErr: idxSaveErr},
+			FilePath:   fallbackPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+
+		err := s.Delete(ctx, ProviderOpenAI)
+		require.ErrorIs(t, err, idxSaveErr)
+
+		afterActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, afterActive, "failed index save during delete must not stamp a clear masking legacy keyring active provider")
+	})
 }
