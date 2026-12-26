@@ -91,7 +91,11 @@ func (h *LedgersHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 // GetByOrderID handles GET /api/orders/{orderID}/ledger - returns the latest ledger for an order.
 func (h *LedgersHandler) GetByOrderID(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "orderID")
+	orderID, ok := decodePathParam(r, "orderID")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return
@@ -114,7 +118,11 @@ func (h *LedgersHandler) GetByOrderID(w http.ResponseWriter, r *http.Request) {
 
 // GetHistoryByOrderID handles GET /api/orders/{orderID}/ledgers - returns all ledgers for an order.
 func (h *LedgersHandler) GetHistoryByOrderID(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "orderID")
+	orderID, ok := decodePathParam(r, "orderID")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return

@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Order detail and ledger endpoints left percent-encoded order IDs undecoded
+
+**Description** In `internal/api/handlers/orders.go` (`OrdersHandler.Get`) and `internal/api/handlers/ledgers.go` (`LedgersHandler.GetByOrderID`, `LedgersHandler.GetHistoryByOrderID`), route parameters were read directly with `chi.URLParam(...)` instead of `decodePathParam(...)` (`internal/api/handlers/base.go`). When requests contained percent-encoded reserved characters such as Home Depot refund IDs (`GET /api/orders/homedepot-refund%3AWN123456` and `/ledgers`), `net/http` populated `r.URL.RawPath` and chi left the parameter percent-encoded, causing order detail to return `404` and ledger history to return `{"ledgers":[]}` even while `GET /api/undo/snapshots/{orderId}` succeeded.
+
+**Regression tests** Added chi-router regression subtests in `internal/api/handlers/orders_test.go` and `internal/api/handlers/ledgers_test.go` covering `homedepot-refund%3AWN123456`, literal `%` encoded as `ORD%25100`, and malformed `bad%ZZ` (`400`).
+
+**Fix** Switched `OrdersHandler.Get`, `LedgersHandler.GetByOrderID`, and `LedgersHandler.GetHistoryByOrderID` to `decodePathParam` (returning `400` `"invalid order ID encoding"` on malformed encoding, matching `UndoHandler.Snapshots`).
+
+**Reference** Branch `feat/web-ui-orders-undo` (review fix).
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.

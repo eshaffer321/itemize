@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -68,7 +66,11 @@ func (h *OrdersHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/orders/{id} - returns a single order by ID.
 func (h *OrdersHandler) Get(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "id")
+	orderID, ok := decodePathParam(r, "id")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return
