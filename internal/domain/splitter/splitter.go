@@ -373,21 +373,40 @@ func buildMultiCategorySplits(
 		groups[cat.CategoryID].subtotal += item.Price
 	}
 
-	// Calculate tax proportion
-	subtotal := order.GetSubtotal()
-	tax := order.GetTax()
-	taxRate := 0.0
-	if subtotal != 0 {
-		taxRate = tax / subtotal
+	const roundingTolerance = 0.01 + 1e-9
+
+	itemsTotal := 0.0
+	for _, group := range groupOrder {
+		itemsTotal += group.subtotal
+	}
+
+	// Distribute tax, tip, and fees proportionally alongside item subtotals.
+	base := order.GetSubtotal()
+	if base == 0 {
+		base = itemsTotal
+	}
+	extras := order.GetTax() + order.GetTip() + order.GetFees()
+	extrasRate := 0.0
+	if base != 0 {
+		extrasRate = extras / base
+	}
+
+	// Scale proportionally when transaction.Amount differs from items + tax + tip + fees
+	// beyond cent rounding (e.g., partial gift cards), keeping largestIdx strictly for rounding.
+	expectedTotal := itemsTotal + itemsTotal*extrasRate
+	scale := 1.0
+	if absExpected := math.Abs(expectedTotal); absExpected > 0 {
+		targetTotal := math.Abs(transaction.Amount)
+		if math.Abs(targetTotal-absExpected) > roundingTolerance {
+			scale = targetTotal / absExpected
+		}
 	}
 
 	// Create splits for each category
 	orderRef := resolveOrderFooter(order, opts)
 	var splits []*monarch.TransactionSplit
 	for _, group := range groupOrder {
-		// Add proportional tax
-		categoryTax := group.subtotal * taxRate
-		categoryTotal := group.subtotal + categoryTax
+		categoryTotal := (group.subtotal + group.subtotal*extrasRate) * scale
 
 		// Match sign to transaction amount (negative for purchases, positive for returns)
 		// The transaction.Amount already has the correct sign from Monarch

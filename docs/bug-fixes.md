@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Walmart multi-delivery merges overwrote card charges with `order.GetTotal()`, and multi-category splits dropped tip/fees and dumped deltas onto the largest split
+
+**Description** Two financial-math bugs affected multi-category and multi-delivery syncs: (1) `WalmartHandler.processMultiDeliveryOrder` passed the unwrapped `order` to `mergeCharges`, so consolidating a partial gift-card multi-delivery order overwrote the Monarch transaction total (and recorded `UnfinishedMerge.Total`) with `order.GetTotal()` instead of the sum of matched bank charges; and (2) `splitter.buildMultiCategorySplits` ignored `order.GetTip()` and `order.GetFees()` and applied the full difference between `transaction.Amount` and `items + tax` onto `splits[largestIdx]`, which could invert a purchase split to positive (or a refund split to negative) whenever a gift card or adjustment exceeded the largest category.
+
+**Regression tests** `TestWalmartHandler_ProcessOrder_MultiDelivery_PartialGiftCard_ConsolidatesChargeSum` in `internal/application/sync/handlers/walmart_test.go` (partial gift card, 1-cent ledger drift, and `UnfinishedMerge.Total`) and `TestSplitter_ProportionalTipFeesAndTransactionScaling` in `internal/domain/splitter/splitter_test.go` (partial gift cards larger than the largest category across two and three categories, proportional tip and fees with and without gift cards, zero subtotal fallback, partial refunds with negative and positive items, and single-category non-split invariant).
+
+**Fix** Wrapped `order` in `&ledgerAmountOrder{Order: order, ledgerAmount: sumMatchedTransactions(matchedTxns)}` in `processMultiDeliveryOrder` (matching `amazon.go`, `finishRecordedMerge`, and `MergeNote` charge sums) and updated `docs/walmart-multi-delivery.md`. In `buildMultiCategorySplits`, included `order.GetTax() + order.GetTip() + order.GetFees()` proportionally across categories (falling back to the item sum when `order.GetSubtotal()` is zero), scaled category totals proportionally to `|transaction.Amount|` whenever `|transaction.Amount|` differs from `|expectedTotal|` by more than `0.01 + 1e-9`, and reserved the `largestIdx` adjustment strictly for cent rounding.
+
+**Reference** Branch `fix/financial-math-and-split-allocation`.
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.

@@ -886,6 +886,107 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_FallsBackToAggregateSubset(t 
 	assert.Equal(t, 75.61, consolidator.receivedOrderTotal)
 }
 
+func TestWalmartHandler_ProcessOrder_MultiDelivery_PartialGiftCard_ConsolidatesChargeSum(t *testing.T) {
+	orderDate := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+
+	t.Run("partial gift card merges to matched card charge sum instead of order total", func(t *testing.T) {
+		sp := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+		monarchClient := &walmartTestMonarch{}
+		consolidator := &walmartTestConsolidator{
+			result: &ConsolidationResult{
+				ConsolidatedTransaction: &monarch.Transaction{ID: "txn-1", Amount: -70.00},
+			},
+		}
+		handler := createTestWalmartHandler(t, sp, consolidator, monarchClient)
+
+		order := &walmartTestOrder{
+			id:       "ORDER-MD-GC",
+			date:     orderDate,
+			total:    100.00,
+			subtotal: 90.00,
+			tax:      10.00,
+			items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 90.00, quantity: 1}},
+			charges:  []float64{40.00, 30.00}, // $30.00 paid by gift card
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-1", Amount: -40.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "txn-2", Amount: -30.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1))},
+		}
+		usedTxnIDs := make(map[string]bool)
+
+		result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, true)
+
+		require.NoError(t, err)
+		assert.True(t, result.Processed)
+		assert.True(t, usedTxnIDs["txn-1"])
+		assert.True(t, usedTxnIDs["txn-2"])
+		require.Len(t, consolidator.receivedTransactions, 2)
+		assert.Equal(t, 70.00, consolidator.receivedOrderTotal, "consolidator must receive card charge sum, not order.GetTotal()")
+		require.Len(t, sp.calls, 1)
+		assert.Equal(t, -70.00, sp.calls[0].transactionAmount)
+	})
+
+	t.Run("one-cent ledger drift merges to actual matched Monarch charge sum", func(t *testing.T) {
+		sp := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+		consolidator := &walmartTestConsolidator{
+			result: &ConsolidationResult{
+				ConsolidatedTransaction: &monarch.Transaction{ID: "txn-1", Amount: -70.01},
+			},
+		}
+		handler := createTestWalmartHandler(t, sp, consolidator, &walmartTestMonarch{})
+
+		order := &walmartTestOrder{
+			id:       "ORDER-MD-DRIFT",
+			date:     orderDate,
+			total:    100.00,
+			subtotal: 90.00,
+			tax:      10.00,
+			items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 90.00, quantity: 1}},
+			charges:  []float64{40.00, 30.00},
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-1", Amount: -40.01, Date: walmartToMonarchDate(orderDate)},
+			{ID: "txn-2", Amount: -30.00, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		result, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, true)
+
+		require.NoError(t, err)
+		assert.True(t, result.Processed)
+		assert.Equal(t, 70.01, consolidator.receivedOrderTotal)
+	})
+
+	t.Run("unfinished merge records card charge sum in UnfinishedMerge.Total", func(t *testing.T) {
+		consolidator := &walmartTestConsolidator{
+			err: errors.New("monarch timeout"),
+		}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{}, consolidator, &walmartTestMonarch{})
+
+		order := &walmartTestOrder{
+			id:       "ORDER-MD-GC-FAIL",
+			date:     orderDate,
+			total:    100.00,
+			subtotal: 90.00,
+			tax:      10.00,
+			items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 90.00, quantity: 1}},
+			charges:  []float64{40.00, 30.00},
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-1", Amount: -40.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "txn-2", Amount: -30.00, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+
+		require.Error(t, err)
+		assert.Nil(t, res)
+		var unfinished *UnfinishedMergeError
+		require.ErrorAs(t, err, &unfinished)
+		assert.Equal(t, 70.00, unfinished.Total)
+		assert.Equal(t, 70.00, consolidator.receivedOrderTotal)
+	})
+}
+
 func TestWalmartHandler_ProcessOrder_MultiDelivery_MissingTransaction(t *testing.T) {
 	handler := createTestWalmartHandler(t, nil, nil, nil)
 
