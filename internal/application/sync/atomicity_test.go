@@ -63,13 +63,14 @@ func TestRecordSuccessWithResult_RollsBackRecordWhenOrderTransactionsFail(t *tes
 		CategoryName: "Home",
 	}
 
-	err = orch.recordSuccessWithResult(order, tx, nil, false, result)
+	err = orch.persistCommittedResult(order, result, Options{}, orderDate)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "injected order_transactions failure")
 	assert.True(t, orch.claims.unsaved[orderID])
 
-	// processing_records, processing_attempts, order_transactions, and
-	// TransactionClaims must all remain clean so the next sync retries cleanly.
+	// processing_records, processing_attempts, order_transactions,
+	// TransactionClaims, and unmatched_orders must all remain clean so the next
+	// sync retries cleanly.
 	rec, err := store.GetRecord(orderID)
 	require.NoError(t, err)
 	assert.Nil(t, rec, "processing_records must be rolled back when order_transactions fails")
@@ -82,11 +83,16 @@ func TestRecordSuccessWithResult_RollsBackRecordWhenOrderTransactionsFail(t *tes
 	require.NoError(t, err)
 	assert.Empty(t, claims, "TransactionClaims must stay empty after rollback")
 
+	entry, err := store.GetUnmatchedOrder(orderID)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, storage.UnmatchedStateOpen, entry.State, "unmatched order must remain open after rollback")
+
 	// Once the DB fault clears, retrying succeeds atomically.
 	_, err = store.DB().Exec(`DROP TRIGGER fail_order_txns_insert`)
 	require.NoError(t, err)
 
-	require.NoError(t, orch.recordSuccessWithResult(order, tx, nil, false, result))
+	require.NoError(t, orch.persistCommittedResult(order, result, Options{}, orderDate))
 	assert.False(t, orch.claims.unsaved[orderID])
 
 	rec, err = store.GetRecord(orderID)
@@ -99,6 +105,11 @@ func TestRecordSuccessWithResult_RollsBackRecordWhenOrderTransactionsFail(t *tes
 	require.NoError(t, err)
 	require.Len(t, txns, 1)
 	assert.Equal(t, txnID, txns[0].TransactionID)
+
+	entry, err = store.GetUnmatchedOrder(orderID)
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, storage.UnmatchedStateResolved, entry.State, "unmatched order must resolve after retry succeeds")
 }
 
 func TestFinishRecoveredSplit_RollsBackRecordWhenOrderTransactionsFail(t *testing.T) {
