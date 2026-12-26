@@ -927,6 +927,7 @@ func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
 			t.Run(tt.name, func(t *testing.T) {
 				updateCalls := 0
 				splitCalls := 0
+				tagCalls := 0
 				adapter := NewMonarchAdapter(&monarch.Client{
 					Transactions: &stubTxService{
 						updateFn: func(context.Context, string, *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
@@ -938,8 +939,14 @@ func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
 							return tt.rawErr
 						},
 					},
+					Tags: &stubTagService{
+						setFn: func(context.Context, string, ...string) error {
+							tagCalls++
+							return tt.rawErr
+						},
+					},
 				}, MonarchAdapterOptions{
-					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 3},
+					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 3, SetTransactionTags: 3},
 				})
 
 				updateErr := adapter.UpdateTransaction(ctx, "txn-1", &monarch.UpdateTransactionParams{})
@@ -965,6 +972,18 @@ func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
 				if errors.Is(tt.rawErr, ErrMonarchAuth) {
 					assert.Equal(t, ErrMonarchAuth, splitErr)
 				}
+
+				tagErr := adapter.SetTransactionTags(ctx, "txn-1", "tag-1")
+				require.Error(t, tagErr)
+				assert.ErrorIs(t, tagErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(tagErr))
+				assert.Equal(t, 1, tagCalls, "auth failures must not be retried")
+				if tt.wantRaw != nil {
+					assert.ErrorIs(t, tagErr, tt.wantRaw)
+				}
+				if errors.Is(tt.rawErr, ErrMonarchAuth) {
+					assert.Equal(t, ErrMonarchAuth, tagErr)
+				}
 			})
 		}
 	})
@@ -985,7 +1004,7 @@ func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
 				require.NoError(t, err)
 
 				adapter := NewMonarchAdapter(mClient, MonarchAdapterOptions{
-					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 2},
+					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 2, SetTransactionTags: 2},
 				})
 
 				notes := "Refund"
@@ -998,6 +1017,11 @@ func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
 				require.Error(t, splitErr)
 				assert.ErrorIs(t, splitErr, ErrMonarchAuth)
 				assert.True(t, IsMonarchAuthError(splitErr))
+
+				tagErr := adapter.SetTransactionTags(ctx, "txn-ref", "tag-1")
+				require.Error(t, tagErr)
+				assert.ErrorIs(t, tagErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(tagErr))
 			})
 		}
 	})
