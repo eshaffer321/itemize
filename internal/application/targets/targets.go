@@ -69,15 +69,6 @@ var AllCoreChecks = []string{
 	CoreCategorizer,
 }
 
-// SkipReason explains why a provider or account was skipped.
-type SkipReason string
-
-const (
-	SkipDisabled      SkipReason = "disabled in config"
-	SkipNotConfigured SkipReason = "not configured"
-	SkipExcluded      SkipReason = "excluded"
-)
-
 // Spec is a parsed filter entry from -providers or -exclude (e.g., "amazon" or "amazon:wife").
 type Spec struct {
 	Name       string
@@ -225,15 +216,6 @@ func (t Target) SyncAccount() string {
 		return t.Account
 	}
 	return t.DisplayAccount()
-}
-
-// SkippedTarget represents a provider or account omitted from execution.
-type SkippedTarget struct {
-	Provider    string     `json:"provider"`
-	Account     string     `json:"account,omitempty"`
-	DisplayName string     `json:"display_name"`
-	Reason      SkipReason `json:"reason"`
-	Detail      string     `json:"detail,omitempty"`
 }
 
 // ParseSpecs parses a comma-separated list of target specs (such as "costco,amazon:wife").

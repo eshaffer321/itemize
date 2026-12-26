@@ -1,4 +1,13 @@
-import { createSignal, Errored, Loading, onSettled, Show } from "solid-js";
+import {
+  createComponent,
+  createMemo,
+  createSignal,
+  Errored,
+  For,
+  Loading,
+  onSettled,
+  Show,
+} from "solid-js";
 import {
   type ApiError,
   clearStoredToken,
@@ -7,7 +16,30 @@ import {
   setStoredToken,
   subscribeTokenChange,
 } from "./api";
-import { HealthView } from "./HealthView";
+import { Link, matchRoute, pathname } from "./router";
+import { type RouteEntry, routes } from "./routes";
+
+interface RouteMatch {
+  route: RouteEntry;
+  params: Record<string, string>;
+}
+
+function findRoute(path: string): RouteMatch | null {
+  for (const route of routes) {
+    const params = matchRoute(route.path, path);
+    if (params !== null) {
+      return { route, params };
+    }
+  }
+  return null;
+}
+
+function isNavActive(routePath: string, currentPath: string): boolean {
+  if (routePath === "/") {
+    return currentPath === "/";
+  }
+  return currentPath === routePath || currentPath.startsWith(`${routePath}/`);
+}
 
 function unauthorizedError(err: unknown): ApiError | undefined {
   return isUnauthorizedError(err) ? err : undefined;
@@ -70,9 +102,26 @@ function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
   );
 }
 
+function NotFoundView(props: { path: string }) {
+  return (
+    <section class="not-found" aria-labelledby="not-found-heading">
+      <h2 id="not-found-heading">Page not found</h2>
+      <p class="empty-state">
+        No view is registered for <code>{props.path}</code>.
+      </p>
+      <Link href="/" class="btn-secondary">
+        Back to Health
+      </Link>
+    </section>
+  );
+}
+
 export function App() {
   const [hasToken, setHasToken] = createSignal(getStoredToken() !== null);
   const [sessionEpoch, setSessionEpoch] = createSignal(1);
+  const navRoutes = routes.filter((r) => r.nav);
+  const matched = createMemo(() => findRoute(pathname()));
+  const boundaryKey = () => `${sessionEpoch()}:${pathname()}`;
 
   onSettled(() => {
     setHasToken(getStoredToken() !== null);
@@ -92,8 +141,24 @@ export function App() {
     <main>
       <header class="app-header">
         <div class="brand">
-          <h1>itemize</h1>
-          <span class="brand-subtitle">Health</span>
+          <h1 class="brand-title">
+            <Link href="/" class="brand-link">
+              itemize
+            </Link>
+          </h1>
+          <nav class="app-nav" aria-label="Primary">
+            <For each={navRoutes}>
+              {(route) => (
+                <Link
+                  href={route.path}
+                  class="nav-link"
+                  aria-current={isNavActive(route.path, pathname()) ? "page" : undefined}
+                >
+                  {route.label}
+                </Link>
+              )}
+            </For>
+          </nav>
         </div>
         <Show when={hasToken()}>
           <button type="button" class="btn-secondary" onClick={handleClearToken}>
@@ -101,11 +166,11 @@ export function App() {
           </button>
         </Show>
       </header>
-      <Show when={sessionEpoch()} keyed>
+      <Show when={boundaryKey()} keyed>
         <Errored
           // WHY: Solid 2.0's Errored reset() only recomputes failing sources and
-          // does not remount children, so Retry and Unlock bump sessionEpoch to
-          // dispose stale in-flight requests and reset HealthView state cleanly.
+          // does not remount children, so Retry, Unlock, and navigation bump
+          // boundaryKey to dispose stale in-flight requests and reset view state.
           fallback={(err) => (
             <Show
               when={unauthorizedError(err())}
@@ -125,7 +190,9 @@ export function App() {
           )}
         >
           <Loading fallback={<p class="loading-state">Loading…</p>}>
-            <HealthView />
+            <Show when={matched()} keyed fallback={<NotFoundView path={pathname()} />}>
+              {(m) => createComponent(m.route.component, { params: m.params })}
+            </Show>
           </Loading>
         </Errored>
       </Show>

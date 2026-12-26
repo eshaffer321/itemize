@@ -20,17 +20,6 @@ import (
 	"github.com/google/uuid"
 )
 
-// AuthKind identifies the authentication mechanism for a stored credential record.
-type AuthKind string
-
-const (
-	KindOAuthPKCE     AuthKind = "oauth_pkce"
-	KindAPIKey        AuthKind = "api_key"
-	KindLocal         AuthKind = "local"
-	KindCLI           AuthKind = "cli"
-	KindSessionCookie AuthKind = "session_cookie"
-)
-
 // Reserved provider keys across Wave 1-3 AI backends and non-AI connections.
 const (
 	ProviderChatGPT    = "chatgpt"
@@ -192,19 +181,6 @@ func sanitizeBaseURL(raw string) string {
 		Host:   u.Host,
 	}
 	return cleaned.String()
-}
-
-// RedactedStatus describes a stored credential without exposing any secret values.
-type RedactedStatus struct {
-	Provider  string    `json:"provider"`
-	Kind      AuthKind  `json:"kind"`
-	HasSecret bool      `json:"has_secret"`
-	Model     string    `json:"model,omitempty"`
-	BaseURL   string    `json:"base_url,omitempty"`
-	ExpiresAt time.Time `json:"expires_at,omitzero"`
-	Expired   bool      `json:"expired,omitempty"`
-	UpdatedAt time.Time `json:"updated_at,omitzero"`
-	Scopes    []string  `json:"scopes,omitempty"`
 }
 
 // IsNonAI reports whether this redacted credential status belongs to a non-AI

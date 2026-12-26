@@ -3,6 +3,7 @@ import { flush } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { clearStoredToken } from "./api";
+import { navigate } from "./router";
 import {
   type DoctorResponse,
   ErrCodeMonarchAuthFailed,
@@ -154,6 +155,8 @@ afterEach(() => {
   vi.restoreAllMocks();
   clearStoredToken();
   window.sessionStorage.clear();
+  navigate("/", { replace: true });
+  flush();
 });
 
 describe("App Health view", () => {
@@ -884,6 +887,91 @@ describe("App Health view", () => {
       expect(container.querySelector("h2")?.textContent).toBe("API token required");
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(findButton(container, "Clear token")).toBeUndefined();
+    });
+  });
+
+  it("highlights the active nav link and recovers cleanly from unknown routes", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+      if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+      throw new Error(`unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    navigate("/does-not-exist");
+    flush();
+    const container = mountApp();
+
+    const healthNav = container.querySelector('nav[aria-label="Primary"] a[href="/"]');
+    expect(healthNav?.textContent).toBe("Health");
+    expect(healthNav?.getAttribute("aria-current")).toBeNull();
+    expect(container.querySelector("h2")?.textContent).toBe("Page not found");
+    expect(container.textContent).toContain("/does-not-exist");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    const backLink = Array.from(container.querySelectorAll("a")).find(
+      (a) => a.textContent === "Back to Health",
+    );
+    expect(backLink).toBeDefined();
+    backLink?.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }),
+    );
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(healthNav?.getAttribute("aria-current")).toBe("page");
+      expect(container.textContent).toContain("Subsystems");
+      expect(container.querySelector("h2")?.textContent).not.toBe("Page not found");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears route error state when navigating away and back", async () => {
+    let failStatus = true;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/status") {
+          if (failStatus) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "internal_error", message: "boom" },
+                500,
+                "Internal Server Error",
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleStatus));
+        }
+        return Promise.resolve(jsonResponse(sampleDoctor));
+      }),
+    );
+
+    const container = mountApp();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("boom");
+    });
+
+    navigate("/missing");
+    flush();
+
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector("h2")?.textContent).toBe("Page not found");
+
+    failStatus = false;
+    const navHome = container.querySelector('nav[aria-label="Primary"] a[href="/"]');
+    navHome?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Subsystems");
+      expect(container.textContent).toContain("Diagnostics");
     });
   });
 });

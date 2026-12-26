@@ -143,14 +143,44 @@ async function parseApiError(res: Response, sentToken: boolean): Promise<ApiErro
   return new ApiError(res.status, code, message, { tokenRejected });
 }
 
+export type RequestMethod = "GET" | "POST" | "PUT" | "DELETE";
+
+export interface RequestOptions {
+  method?: RequestMethod;
+  body?: unknown;
+  signal?: AbortSignal;
+  allowEmpty?: boolean;
+}
+
+export type MutationOptions = Omit<RequestOptions, "method" | "body">;
+
+export type DeleteOptions = Omit<RequestOptions, "method">;
+
 // The only module that calls fetch. Views import typed functions from here.
-export async function getJSON<T>(path: string): Promise<T> {
+export async function requestJSON<T>(path: string, opts?: RequestOptions): Promise<T> {
+  const method = opts?.method ?? "GET";
   const sentToken = getStoredToken();
   const headers: Record<string, string> = { Accept: "application/json" };
   if (sentToken !== null) {
     headers.Authorization = `Bearer ${sentToken}`;
   }
-  const res = await fetch(path, { headers });
+  const init: RequestInit = { headers };
+  if (method !== "GET") {
+    init.method = method;
+  }
+  // internal/api/handlers/base.go DecodeJSONBody rejects missing Content-Type
+  // with 415 even when allowEmpty is true, so always send JSON on POST/PUT.
+  if (method === "POST" || method === "PUT") {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts?.body !== undefined ? opts.body : {});
+  } else if (opts?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(opts.body);
+  }
+  if (opts?.signal !== undefined) {
+    init.signal = opts.signal;
+  }
+  const res = await fetch(path, init);
   if (!res.ok) {
     const err = await parseApiError(res, sentToken !== null);
     if (err.tokenRejected && getStoredToken() === sentToken) {
@@ -158,7 +188,30 @@ export async function getJSON<T>(path: string): Promise<T> {
     }
     throw err;
   }
+  if (res.status === 204 || res.status === 205) {
+    return undefined as T;
+  }
+  if (opts?.allowEmpty) {
+    const text = await res.text();
+    return (text.trim() === "" ? undefined : JSON.parse(text)) as T;
+  }
   return (await res.json()) as T;
+}
+
+export function getJSON<T>(path: string): Promise<T> {
+  return requestJSON<T>(path);
+}
+
+export function postJSON<T>(path: string, body?: unknown, opts?: MutationOptions): Promise<T> {
+  return requestJSON<T>(path, { ...opts, method: "POST", body });
+}
+
+export function putJSON<T>(path: string, body?: unknown, opts?: MutationOptions): Promise<T> {
+  return requestJSON<T>(path, { ...opts, method: "PUT", body });
+}
+
+export function deleteJSON<T>(path: string, opts?: DeleteOptions): Promise<T> {
+  return requestJSON<T>(path, { ...opts, method: "DELETE" });
 }
 
 export function getStatus(): Promise<StatusResponse> {
