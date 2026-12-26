@@ -24,7 +24,7 @@ Audit `web/` changes as a skeptical Staff Engineer. Skip formatting, import orde
 - **Solid 2.0 correctness (not React, not Solid 1.x)**:
   - Flag destructuring reactive component props (breaks reactivity) or reading signals/memos without calling them (`x()`).
   - Flag removed Solid 1.x imports/APIs (`solid-js/web`, `solid-js/store`, `<Suspense>`, `<ErrorBoundary>`, `createResource`, `onMount`, `classList` — Solid 2.0 uses `@solidjs/web`, `<Loading>`, `<Errored>`, async `createMemo`, `onSettled`, and array/object `class`).
-  - Flag creating an async `createMemo` outside the child component of `<Errored>` when `reset()` is expected to retry (the failed memo would stay cached instead of re-mounting).
+  - Flag relying on `<Errored>`'s `reset()` to clear component signals, discard stale in-flight requests, or retry sibling async `createMemo`s that caught errors or remained pending inside `<Loading>`: in Solid 2.0, `reset()` only recomputes failing sources without unmounting/remounting children (use a keyed `<Show when={epoch()} keyed>` remount instead). Also flag creating an async `createMemo` outside the remounted boundary when recovery is expected to re-fetch it.
 - **Missing behavioral coverage**: Flag production behavior changes in `web/src/**` (error handling, `401`/`502`/`503` branches, token validation/storage, degraded `200` with `healthy: false`, interactive retries/actions) that lack a targeted Vitest behavioral test in `web/src/**/*.test.{ts,tsx}`.
 - **Anti-slop & hollow abstractions**: Flag single-use wrapper components/helpers without a real invariant, premature routing/state frameworks before multiple views exist, dead code, or AI-voice comments restating obvious JSX/TS lines.
 

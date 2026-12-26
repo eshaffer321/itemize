@@ -2,8 +2,10 @@ package ci_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -417,6 +419,257 @@ func TestSecurityDocsAndReleaseVerificationPresent(t *testing.T) {
 			t.Errorf("README.md is missing %q in release verification docs", want)
 		}
 	}
+}
+
+func TestPreCommitChecksStagedWebTypes(t *testing.T) {
+	root := repoRoot(t)
+
+	makefileBytes, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	makefile := string(makefileBytes)
+	if !strings.Contains(makefile, "pre-commit-local: check-fmt-staged check-web-types-staged lint vet") {
+		t.Fatal("Makefile pre-commit-local must include check-web-types-staged")
+	}
+	if !strings.Contains(makefile, "scripts/check-web-types-staged.sh $(TYGO)") {
+		t.Fatal("Makefile check-web-types-staged target must invoke scripts/check-web-types-staged.sh $(TYGO)")
+	}
+
+	scriptBytes, err := os.ReadFile(filepath.Join(root, "scripts", "check-web-types-staged.sh"))
+	if err != nil {
+		t.Fatalf("read scripts/check-web-types-staged.sh: %v", err)
+	}
+	script := string(scriptBytes)
+
+	// Every Go package configured in web/tygo.yaml must be watched by the staged-input pathspec.
+	tygoBytes, err := os.ReadFile(filepath.Join(root, "web", "tygo.yaml"))
+	if err != nil {
+		t.Fatalf("read web/tygo.yaml: %v", err)
+	}
+	var tygoCfg struct {
+		Packages []struct {
+			Path         string   `yaml:"path"`
+			IncludeFiles []string `yaml:"include_files"`
+		} `yaml:"packages"`
+	}
+	if err := yaml.Unmarshal(tygoBytes, &tygoCfg); err != nil {
+		t.Fatalf("parse web/tygo.yaml: %v", err)
+	}
+	const modulePrefix = "github.com/eshaffer321/itemize/"
+	for _, pkg := range tygoCfg.Packages {
+		relDir, ok := strings.CutPrefix(pkg.Path, modulePrefix)
+		if !ok {
+			t.Fatalf("unexpected tygo package path %q (want prefix %q)", pkg.Path, modulePrefix)
+		}
+		if len(pkg.IncludeFiles) == 0 {
+			wantGlob := "'" + relDir + "/*.go'"
+			if !strings.Contains(script, wantGlob) {
+				t.Errorf("scripts/check-web-types-staged.sh does not watch %s from web/tygo.yaml", wantGlob)
+			}
+			continue
+		}
+		for _, file := range pkg.IncludeFiles {
+			wantPath := "'" + relDir + "/" + file + "'"
+			if !strings.Contains(script, wantPath) {
+				t.Errorf("scripts/check-web-types-staged.sh does not watch %s from web/tygo.yaml", wantPath)
+			}
+		}
+	}
+}
+
+func TestCheckWebTypesStagedScriptBehavior(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hook script test requires POSIX bash")
+	}
+
+	root := repoRoot(t)
+	scriptPath := filepath.Join(root, "scripts", "check-web-types-staged.sh")
+
+	// Strip inherited GIT_* env vars (set when go test runs inside a git hook)
+	// and disable global/system gitconfig (e.g. GPG signing or global hooks).
+	cleanGitEnv := func() []string {
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "GIT_") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		return append(env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	}
+
+	initRepo := func(t *testing.T) (repoDir, fakeTygo, markerFile string) {
+		t.Helper()
+		repoDir = t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			cmd.Env = cleanGitEnv()
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-q")
+		runGit("config", "user.email", "test@example.com")
+		runGit("config", "user.name", "Test User")
+
+		mustWrite := func(rel, content string) {
+			t.Helper()
+			full := filepath.Join(repoDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", full, err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatalf("write %s: %v", full, err)
+			}
+		}
+
+		mustWrite("internal/api/dto/items.go", "package dto\ntype Item struct{ Name string }\n")
+		mustWrite("internal/api/dto/items_test.go", "package dto\n")
+		mustWrite("README.md", "hello\n")
+		mustWrite("web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"web/src/types.generated.ts\"\n")
+		mustWrite("web/src/types.generated.ts", "// generated from items.go v1\n")
+
+		runGit("add", ".")
+		runGit("commit", "-q", "-m", "init")
+
+		markerFile = filepath.Join(t.TempDir(), "tygo-ran")
+		fakeTygo = filepath.Join(t.TempDir(), "fake-tygo.sh")
+		fakeScript := `#!/usr/bin/env bash
+set -euo pipefail
+touch "$FAKE_TYGO_MARKER"
+cfg=""
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == "--config" ]]; then
+    cfg="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+re='output_path:[[:space:]]*"([^"]+)"'
+while IFS= read -r line; do
+  if [[ "$line" =~ $re ]]; then
+    printf '%s\n' "$FAKE_TYGO_CONTENT" > "${BASH_REMATCH[1]}"
+  fi
+done < "$cfg"
+`
+		if err := os.WriteFile(fakeTygo, []byte(fakeScript), 0o755); err != nil {
+			t.Fatalf("write fake tygo: %v", err)
+		}
+		return repoDir, fakeTygo, markerFile
+	}
+
+	runCheck := func(t *testing.T, repoDir, fakeTygo, markerFile, content string) (string, error) {
+		t.Helper()
+		cmd := exec.Command("/bin/bash", scriptPath, fakeTygo)
+		cmd.Dir = repoDir
+		cmd.Env = append(cleanGitEnv(),
+			"FAKE_TYGO_MARKER="+markerFile,
+			"FAKE_TYGO_CONTENT="+content,
+		)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	stageFile := func(t *testing.T, repoDir, rel, content string) {
+		t.Helper()
+		full := filepath.Join(repoDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		cmd := exec.Command("git", "add", rel)
+		cmd.Dir = repoDir
+		cmd.Env = cleanGitEnv()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git add %s: %v\n%s", rel, err, out)
+		}
+	}
+
+	t.Run("skips without running tygo when only unrelated or dto test files are staged", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "README.md", "updated\n")
+		stageFile(t, repoDir, "internal/api/dto/items_test.go", "package dto // test\n")
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker, "// should not run")
+		if err != nil {
+			t.Fatalf("expected skip success, got err=%v\n%s", err, out)
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatalf("expected tygo not to run for unrelated/test staged files")
+		}
+	})
+
+	t.Run("passes when staged DTO and staged generated types match", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "internal/api/dto/items.go", "package dto\ntype Item struct{ SKU string }\n")
+		stageFile(t, repoDir, "web/src/types.generated.ts", "// generated from items.go v2\n")
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v2")
+		if err != nil {
+			t.Fatalf("expected pass, got err=%v\n%s", err, out)
+		}
+		if _, statErr := os.Stat(marker); statErr != nil {
+			t.Fatalf("expected tygo to run: %v", statErr)
+		}
+	})
+
+	t.Run("fails without mutating working tree when staged types are stale or unstaged", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "internal/api/dto/items.go", "package dto\ntype Item struct{ SKU string }\n")
+		// Even if working tree has updated generated types, forgetting git add must fail.
+		wtPath := filepath.Join(repoDir, "web", "src", "types.generated.ts")
+		if err := os.WriteFile(wtPath, []byte("// working tree untouched sentinel\n"), 0o644); err != nil {
+			t.Fatalf("write wt file: %v", err)
+		}
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v2")
+		if err == nil {
+			t.Fatalf("expected failure on stale staged types, got success:\n%s", out)
+		}
+		if !strings.Contains(out, "make web-types") {
+			t.Fatalf("expected actionable fix hint, got:\n%s", out)
+		}
+		gotWT, err := os.ReadFile(wtPath)
+		if err != nil {
+			t.Fatalf("read wt file: %v", err)
+		}
+		if string(gotWT) != "// working tree untouched sentinel\n" {
+			t.Fatalf("check script mutated working tree file: got %q", string(gotWT))
+		}
+	})
+
+	t.Run("fails when a stale tracked generated file is no longer emitted", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "web/src/types.stale.generated.ts", "// obsolete\n")
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker, "// generated from items.go v1")
+		if err == nil {
+			t.Fatalf("expected failure for stale tracked generated file, got success:\n%s", out)
+		}
+		if !strings.Contains(out, "types.stale.generated.ts") {
+			t.Fatalf("expected stale filename in error, got:\n%s", out)
+		}
+	})
+
+	t.Run("refuses unsupported output_path outside web/src", func(t *testing.T) {
+		repoDir, fakeTygo, marker := initRepo(t)
+		stageFile(t, repoDir, "web/tygo.yaml", "packages:\n  - path: \"github.com/eshaffer321/itemize/internal/api/dto\"\n    output_path: \"../escape.ts\"\n")
+
+		out, err := runCheck(t, repoDir, fakeTygo, marker, "// bad")
+		if err == nil {
+			t.Fatalf("expected refusal for output_path outside web/src/, got success:\n%s", out)
+		}
+		if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+			t.Fatal("tygo must not execute when output_path cannot be redirected safely")
+		}
+	})
 }
 
 func repoRoot(t *testing.T) string {
