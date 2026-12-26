@@ -2401,3 +2401,73 @@ func TestProcessOrder_ApplyCachedStateSingleTagFailureRemainsRetryable(t *testin
 	require.NoError(t, err)
 	assert.Equal(t, "success", rec.Status)
 }
+
+// When sameIDSafeRepairNeeded repairs a status="success" transaction with a
+// [TEMP] category and fails on the post-primary sync-tag write, the record is
+// downgraded to provisional so the next sync retries the tag via
+// ensureReconciledMetadata instead of skipping as already processed.
+func TestProcessOrder_SameIDSafeRepairTagFailureRemainsRetryable(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	order := reconciliationTestOrder("ORDER-B4-REPAIR", orderDate, 42.00)
+	store := storage.NewMockRepository()
+	store.AddRecord(&storage.ProcessingRecord{
+		OrderID:           order.GetID(),
+		Provider:          "Amazon",
+		TransactionID:     "txn-b4-repair",
+		OrderDate:         orderDate,
+		ProcessedAt:       orderDate,
+		TransactionAmount: -42.00,
+		Status:            "success",
+		CategoryID:        "groc",
+		CategoryName:      "Groceries",
+		MonarchNotes:      "Groceries:\n- Milk $42.00",
+	})
+	posted := &monarch.Transaction{
+		ID:       "txn-b4-repair",
+		Amount:   -42.00,
+		Date:     monarch.Date{Time: orderDate},
+		Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Pending"},
+	}
+	client := &reconciliationTestClient{
+		detailsByID: map[string]*monarch.TransactionDetails{
+			"txn-b4-repair": {Transaction: posted},
+		},
+		tagsErrByID: map[string]error{"txn-b4-repair": errors.New("tag api down")},
+	}
+	orch := &Orchestrator{
+		storage:              store,
+		reconciliationClient: client,
+		syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "sync-tag"},
+		logger:               reconciliationTestLogger(),
+	}
+
+	processed, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.ErrorContains(t, err, "tag api down")
+	assert.False(t, processed)
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"])
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"].CategoryID)
+	assert.Equal(t, "groc", *client.updatedCalls["txn-b4-repair"].CategoryID)
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"].Notes)
+	assert.Equal(t, "Groceries:\n- Milk $42.00", *client.updatedCalls["txn-b4-repair"].Notes)
+	rec, err := store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "provisional", rec.Status)
+	assert.Contains(t, rec.ErrorMessage, "tag api down")
+
+	// Simulate the primary update having landed on Monarch while the tag write failed.
+	delete(client.tagsErrByID, "txn-b4-repair")
+	client.updatedCalls = nil
+	client.updatedTransactionID = ""
+	posted.Category = &monarch.TransactionCategory{ID: "groc", Name: "Groceries"}
+	posted.Notes = "Groceries:\n- Milk $42.00"
+	processed, skipped, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.NoError(t, err)
+	assert.True(t, processed)
+	assert.False(t, skipped)
+	assert.Empty(t, client.updatedCalls, "next sync should only apply missing metadata, not rewrite category/notes")
+	assert.Equal(t, []string{"sync-tag"}, client.tagsByID["txn-b4-repair"])
+	rec, err = store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "success", rec.Status)
+	assert.Empty(t, rec.ErrorMessage)
+}

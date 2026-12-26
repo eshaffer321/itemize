@@ -82,6 +82,9 @@ func TestMergeCharges_PropagatesDeleteErrWithFailedDeletions(t *testing.T) {
 	require.ErrorAs(t, err, &unfinished)
 	assert.Equal(t, []string{"t30", "t20"}, unfinished.Undeleted)
 	assert.Equal(t, map[string]float64{"t30": -30, "t20": -20}, unfinished.Amounts)
+	assert.True(t, unfinished.UpdateConfirmed)
+	assert.Equal(t, "merged charges into transaction t50 but could not delete t30, t20, so Monarch counts those charges twice until the next sync deletes them: failed to delete 2 of 2 transactions: "+clients.ErrMonarchAuth.Error(), err.Error())
+	assert.NotContains(t, err.Error(), "if the merge into transaction")
 }
 
 // Review (#217): the merge's update landed (the merged transaction carries its
@@ -285,7 +288,14 @@ func TestUnfinishedMergeError(t *testing.T) {
 	assert.Contains(t, partial.Error(), "could not delete t30, t20")
 	assert.NoError(t, partial.Unwrap())
 
+	confirmed := &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}}, UpdateConfirmed: true}
+	assert.Equal(t, "merged charges into transaction t50 but could not delete t30, t20, so Monarch counts those charges twice until the next sync deletes them", confirmed.Error())
+
 	failure := errors.New("update failed")
+	ambiguous := &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}}, Err: failure}
+	assert.Equal(t, "update failed; if the merge into transaction t50 reached Monarch, the next sync deletes t30, t20", ambiguous.Error())
+	assert.ErrorIs(t, ambiguous, failure)
+
 	wrapped := &UnfinishedMergeError{Err: failure}
 	assert.Equal(t, "update failed", wrapped.Error())
 	assert.ErrorIs(t, wrapped, failure)

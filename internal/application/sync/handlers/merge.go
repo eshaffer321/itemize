@@ -79,21 +79,28 @@ type UnfinishedMerge struct {
 // UnfinishedMergeError is an order's failure after its charges may have been
 // merged. The orchestrator records the merge with the failed order, and the
 // next sync finishes it by these IDs (see WithUnfinishedMerge). Err is the
-// failure, unless it is only that charges could not be deleted.
+// underlying failure (including consolidation delete failures when present).
+// UpdateConfirmed is true when the primary transaction update succeeded and
+// only deleting the remaining charges failed.
 type UnfinishedMergeError struct {
 	UnfinishedMerge
-	Err error
+	Err             error
+	UpdateConfirmed bool
 }
 
 func (e *UnfinishedMergeError) Error() string {
-	if e.Err != nil && len(e.Undeleted) > 0 {
-		return fmt.Sprintf("%v; if the merge into transaction %s reached Monarch, the next sync deletes %s", e.Err, e.Merged, strings.Join(e.Undeleted, ", "))
-	}
-	if e.Err != nil {
+	if e.Err != nil && len(e.Undeleted) == 0 {
 		return e.Err.Error()
 	}
-	return fmt.Sprintf("merged charges into transaction %s but could not delete %s, so Monarch counts those charges twice until the next sync deletes them",
+	if e.Err != nil && !e.UpdateConfirmed {
+		return fmt.Sprintf("%v; if the merge into transaction %s reached Monarch, the next sync deletes %s", e.Err, e.Merged, strings.Join(e.Undeleted, ", "))
+	}
+	msg := fmt.Sprintf("merged charges into transaction %s but could not delete %s, so Monarch counts those charges twice until the next sync deletes them",
 		e.Merged, strings.Join(e.Undeleted, ", "))
+	if e.Err != nil {
+		return fmt.Sprintf("%s: %v", msg, e.Err)
+	}
+	return msg
 }
 
 func (e *UnfinishedMergeError) Unwrap() error { return e.Err }
@@ -146,7 +153,7 @@ func mergeCharges(ctx context.Context, c TransactionConsolidator, txns []*monarc
 		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{
 			Merged: result.ConsolidatedTransaction.ID, Undeleted: result.FailedDeletions, Total: total,
 			Amounts: chargeAmounts(txns, result.FailedDeletions),
-		}, Err: result.DeleteErr}
+		}, Err: result.DeleteErr, UpdateConfirmed: true}
 	}
 	return result.ConsolidatedTransaction, nil
 }

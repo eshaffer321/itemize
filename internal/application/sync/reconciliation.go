@@ -219,6 +219,19 @@ func (o *Orchestrator) reconcileStoredOrder(
 			"dry_run", dryRun)
 	} else if !stateMatches && !dryRun {
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
+			if record.Status == "success" && !redirected {
+				// Persist provisional so the next sync retries (including
+				// post-primary metadata/tag writes via ensureReconciledMetadata)
+				// even after sameIDSafeRepairNeeded moves the row off [TEMP].
+				provisional := *record
+				provisional.RunID = o.runID
+				provisional.Status = provisionalStatus
+				provisional.ErrorMessage = applyErr.Error()
+				provisional.ProcessedAt = time.Now()
+				if saveErr := o.storage.SaveRecord(&provisional); saveErr != nil {
+					return true, false, false, nil, errors.Join(applyErr, fmt.Errorf("save provisional record: %w", saveErr))
+				}
+			}
 			return true, false, false, nil, applyErr
 		}
 	} else if stateMatches && (redirected || record.Status == provisionalStatus) && !dryRun {
