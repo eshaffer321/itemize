@@ -68,19 +68,29 @@ func FuzzSanitizeAndRedact(f *testing.F) {
 			canaryUser, canaryPass, canaryJSON, canaryKV,
 			canarySK, canaryGemini, canaryJWT, canaryHomeUsr,
 		} {
+			if strings.Contains(prefix, canary) || strings.Contains(suffix, canary) {
+				continue
+			}
 			if strings.Contains(gotDiag, canary) {
 				t.Fatalf("SanitizeDiagnosticText leaked canary %q in %q", canary, gotDiag)
 			}
 		}
 
-		// URL endpoint redactors must strip userinfo, query, fragment (and path for Origin).
+		// URL endpoint redactors must strip userinfo, query, fragment (and path for Origin)
+		// across dynamic fuzz-supplied path, query, and fragment segments.
 		const (
 			canaryQuery = "CNRYQUERY777"
 			canaryFrag  = "CNRYFRAG888"
 			canaryPath  = "CNRYPATH999"
 		)
-		rawURL := "https://" + canaryUser + ":" + canaryPass + "@proxy.example.com/" + canaryPath + "?token=" + canaryQuery + "#" + canaryFrag
+		rawURL := "https://" + canaryUser + ":" + canaryPass + "@proxy.example.com/" +
+			canaryPath + url.PathEscape(prefix) +
+			"?token=" + canaryQuery + "&extra=" + url.QueryEscape(suffix) +
+			"#" + canaryFrag + url.QueryEscape(prefix)
 		for _, secret := range []string{canaryUser, canaryPass, canaryQuery, canaryFrag} {
+			if strings.Contains(prefix, secret) || strings.Contains(suffix, secret) {
+				continue
+			}
 			if got := FormatEndpoint(rawURL); strings.Contains(got, secret) {
 				t.Fatalf("FormatEndpoint leaked %q in %q", secret, got)
 			}
@@ -88,19 +98,30 @@ func FuzzSanitizeAndRedact(f *testing.F) {
 				t.Fatalf("FormatEndpointOrigin leaked %q in %q", secret, got)
 			}
 		}
-		if got := FormatEndpointOrigin(rawURL); strings.Contains(got, canaryPath) {
-			t.Fatalf("FormatEndpointOrigin leaked path %q in %q", canaryPath, got)
+		if !strings.Contains(prefix, canaryPath) {
+			if got := FormatEndpointOrigin(rawURL); strings.Contains(got, canaryPath) {
+				t.Fatalf("FormatEndpointOrigin leaked path %q in %q", canaryPath, got)
+			}
 		}
 
-		// Transport error sanitizer must strip userinfo, query, fragment, and redirect Location headers.
-		urlErr := &url.Error{
-			Op:  "Get",
-			URL: rawURL,
-			Err: errors.New("invalid Location header: https://evil.example/?tok=" + canaryQuery + " " + prefix),
+		// Transport error sanitizer must strip userinfo, query, fragment, and redirect
+		// Location headers across plain, nested *url.Error, and Location-header errors.
+		var innerErr error
+		switch len(prefix) % 3 {
+		case 0:
+			innerErr = errors.New("dial failed: " + suffix)
+		case 1:
+			innerErr = &url.Error{Op: "Get", URL: rawURL, Err: errors.New("timeout")}
+		default:
+			innerErr = errors.New("invalid Location header: https://evil.example/?tok=" + canaryQuery + " " + prefix)
 		}
-		sanitized := SanitizeTransportError(urlErr)
+		_ = SanitizeTransportError(&url.Error{Op: "Get", URL: prefix, Err: errors.New(suffix)})
+		sanitized := SanitizeTransportError(&url.Error{Op: "Get", URL: rawURL, Err: innerErr})
 		msg := sanitized.Error()
 		for _, secret := range []string{canaryUser, canaryPass, canaryQuery, canaryFrag} {
+			if strings.Contains(prefix, secret) || strings.Contains(suffix, secret) {
+				continue
+			}
 			if strings.Contains(msg, secret) {
 				t.Fatalf("SanitizeTransportError leaked %q in %q", secret, msg)
 			}

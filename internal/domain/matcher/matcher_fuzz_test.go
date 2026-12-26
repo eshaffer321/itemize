@@ -132,25 +132,16 @@ func FuzzMatcherInvariants(f *testing.F) {
 			}
 		}
 
-		// 3. FindMultipleMatchesWithDates: no panics and disjoint unclaimed matches
+		// 3. FindMultipleMatchesWithDates: no panics, skips nil/used/zero-date, and disjoint matches
 		if len(positiveAmounts) > 0 {
 			if mm, err := m.FindMultipleMatchesWithDates(order, txns, used, positiveAmounts, nil); err == nil && mm != nil {
-				seen := make(map[string]bool)
-				for i, match := range mm.Matches {
-					if match == nil {
-						continue
-					}
-					if match.Transaction == nil {
-						t.Fatalf("FindMultipleMatchesWithDates match[%d] has nil transaction", i)
-					}
-					if used[match.Transaction.ID] {
-						t.Fatalf("FindMultipleMatchesWithDates returned used transaction %q", match.Transaction.ID)
-					}
-					if seen[match.Transaction.ID] {
-						t.Fatalf("FindMultipleMatchesWithDates returned duplicate transaction %q", match.Transaction.ID)
-					}
-					seen[match.Transaction.ID] = true
-				}
+				verifyMultiMatch(t, mm, used)
+			}
+			// Also test with a zero orderDate so zero-date transactions would sit at
+			// dateDiff == 0 without the explicit tx.Date.IsZero() guard.
+			zeroOrder := &mockOrder{id: "ord-zero", date: time.Time{}, total: orderTotal}
+			if mm, err := m.FindMultipleMatchesWithDates(zeroOrder, txns, used, positiveAmounts, nil); err == nil && mm != nil {
+				verifyMultiMatch(t, mm, used)
 			}
 		}
 
@@ -168,6 +159,29 @@ func FuzzMatcherInvariants(f *testing.F) {
 			}
 		}
 	})
+}
+
+func verifyMultiMatch(t *testing.T, mm *MultiMatchResult, used map[string]bool) {
+	t.Helper()
+	seen := make(map[string]bool)
+	for i, match := range mm.Matches {
+		if match == nil {
+			continue
+		}
+		if match.Transaction == nil {
+			t.Fatalf("FindMultipleMatchesWithDates match[%d] has nil transaction", i)
+		}
+		if used[match.Transaction.ID] {
+			t.Fatalf("FindMultipleMatchesWithDates returned used transaction %q", match.Transaction.ID)
+		}
+		if match.Transaction.Date.IsZero() {
+			t.Fatalf("FindMultipleMatchesWithDates returned zero-date transaction %q", match.Transaction.ID)
+		}
+		if seen[match.Transaction.ID] {
+			t.Fatalf("FindMultipleMatchesWithDates returned duplicate transaction %q", match.Transaction.ID)
+		}
+		seen[match.Transaction.ID] = true
+	}
 }
 
 func verifySubset(t *testing.T, subset []*monarch.Transaction, used map[string]bool, target, tol float64) {
