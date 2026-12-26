@@ -332,10 +332,13 @@ describe("UnmatchedView", () => {
       ["Resolved", "4"],
     ]);
 
-    // Verify suggested retries omit dead /sync links when /sync is not registered.
-    expect(container.querySelectorAll(".unmatched-retries a")).toHaveLength(0);
-    expect(container.textContent).toContain("Retry lookback: 12d");
-    expect(container.textContent).toContain("Retry lookback: 10d");
+    // Verify suggested retries link to the registered /sync route.
+    const retryLinks = Array.from(container.querySelectorAll(".unmatched-retries a"));
+    expect(retryLinks).toHaveLength(2);
+    expect(retryLinks[0]?.getAttribute("href")).toBe("/sync?provider=walmart&days=12");
+    expect(retryLinks[0]?.textContent).toContain("Retry sync (12d)");
+    expect(retryLinks[1]?.getAttribute("href")).toBe("/sync?provider=amazon&account=wife&days=10");
+    expect(retryLinks[1]?.textContent).toContain("Retry sync (10d)");
     expect(container.textContent).toContain("itemize walmart -days 12");
     expect(container.textContent).toContain("itemize amazon -account wife -days 10");
 
@@ -362,10 +365,8 @@ describe("UnmatchedView", () => {
     });
   });
 
-  it("renders suggested retry links when /sync route is registered", async () => {
-    vi.spyOn(routes, "some").mockImplementation((predicate) =>
-      Boolean(predicate({ path: "/sync", label: "Sync", component: () => null }, 0, routes)),
-    );
+  it("omits suggested retry links when /sync route is not registered", async () => {
+    vi.spyOn(routes, "some").mockReturnValue(false);
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
@@ -380,12 +381,9 @@ describe("UnmatchedView", () => {
 
     await vi.waitFor(() => {
       flush();
-      const retryLinks = Array.from(container.querySelectorAll(".unmatched-retries a"));
-      expect(retryLinks).toHaveLength(2);
-      expect(retryLinks[0]?.getAttribute("href")).toBe("/sync?provider=walmart&days=12");
-      expect(retryLinks[1]?.getAttribute("href")).toBe(
-        "/sync?provider=amazon&account=wife&days=10",
-      );
+      expect(container.querySelectorAll(".unmatched-retries a")).toHaveLength(0);
+      expect(container.textContent).toContain("Retry lookback: 12d");
+      expect(container.textContent).toContain("Retry lookback: 10d");
     });
   });
 
