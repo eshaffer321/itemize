@@ -2,20 +2,15 @@ package storage
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestStorage_SaveLedger(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "ledger_test.db")
 
-	s, err := NewStorage(tmpFile.Name())
+	s, err := NewStorage(dbPath)
 	if err != nil {
 		t.Fatalf("failed to create storage: %v", err)
 	}
@@ -121,15 +116,9 @@ func TestStorage_SaveLedger(t *testing.T) {
 }
 
 func TestStorage_LedgerVersioning(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_version_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "ledger_version_test.db")
 
-	s, err := NewStorage(tmpFile.Name())
+	s, err := NewStorage(dbPath)
 	if err != nil {
 		t.Fatalf("failed to create storage: %v", err)
 	}
@@ -213,15 +202,9 @@ func TestStorage_LedgerVersioning(t *testing.T) {
 }
 
 func TestStorage_GetLedgerByID(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_byid_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "ledger_byid_test.db")
 
-	s, err := NewStorage(tmpFile.Name())
+	s, err := NewStorage(dbPath)
 	if err != nil {
 		t.Fatalf("failed to create storage: %v", err)
 	}
@@ -262,15 +245,9 @@ func TestStorage_GetLedgerByID(t *testing.T) {
 }
 
 func TestStorage_ListLedgers(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_list_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "ledger_list_test.db")
 
-	s, err := NewStorage(tmpFile.Name())
+	s, err := NewStorage(dbPath)
 	if err != nil {
 		t.Fatalf("failed to create storage: %v", err)
 	}
@@ -352,14 +329,9 @@ func TestStorage_ListLedgers(t *testing.T) {
 }
 
 func TestStorage_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
-	tmpFile, err := os.CreateTemp("", "ledger_case_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "ledger_case_test.db")
 
-	s, err := NewStorage(tmpFile.Name())
+	s, err := NewStorage(dbPath)
 	if err != nil {
 		t.Fatalf("failed to create storage: %v", err)
 	}

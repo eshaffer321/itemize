@@ -293,7 +293,7 @@ type LedgerCharge struct {
 	PaymentMethod  string    `json:"payment_method"`      // "CREDITCARD", "GIFTCARD"
 	CardType       string    `json:"card_type,omitempty"` // "VISA", "AMEX"
 	CardLastFour   string    `json:"card_last_four,omitempty"`
-	ChargedAt      time.Time `json:"charged_at,omitempty"` // When the charge occurred
+	ChargedAt      time.Time `json:"charged_at,omitzero"` // When the charge occurred
 }
 
 // LedgerFilters defines filters for querying ledgers
@@ -357,7 +357,7 @@ type TransactionSnapshot struct {
 	OriginalTagIDs       []string   `json:"original_tag_ids"`
 	OriginalOwnerUserID  string     `json:"original_owner_user_id,omitempty"`
 	OwnerModified        bool       `json:"owner_modified"`
-	CapturedAt           time.Time  `json:"captured_at,omitempty"`
+	CapturedAt           time.Time  `json:"captured_at,omitzero"`
 	RevertedAt           *time.Time `json:"reverted_at,omitempty"`
 }
 
