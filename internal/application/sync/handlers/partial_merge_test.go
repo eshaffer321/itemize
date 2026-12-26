@@ -139,7 +139,7 @@ var mergeItems = []providers.OrderItem{
 
 func walmartThreeChargeOrder(now time.Time) (*walmartTestOrder, []*monarch.Transaction) {
 	order := &walmartTestOrder{
-		id: "W-PARTIAL", date: now, total: 100, subtotal: 92, tax: 8, isMultiDeliver: true,
+		id: "W-PARTIAL", date: now, total: 100, subtotal: 92, tax: 8,
 		charges: []float64{50, 30, 20},
 		items:   mergeItems,
 	}
@@ -206,7 +206,7 @@ func TestWalmartHandler_PartialMerge_StopsAndNextSyncFinishesIt(t *testing.T) {
 func TestWalmartHandler_PartialAggregateMerge_StopsAndNextSyncFinishesIt(t *testing.T) {
 	now := time.Now()
 	order := &walmartTestOrder{
-		id: "W-PARTIAL-AGG", date: now, total: 100, subtotal: 92, tax: 8, isMultiDeliver: true,
+		id: "W-PARTIAL-AGG", date: now, total: 100, subtotal: 92, tax: 8,
 		charges: []float64{60, 40}, // the bank charged $70 + $30 instead
 		items:   mergeItems,
 	}
@@ -276,7 +276,7 @@ func TestWalmartHandler_RecordedMerge_DeletesOnlyRecordedCharges(t *testing.T) {
 func TestWalmartHandler_AggregateLeftoverPastMatchWindow_IsFinishedFromRecord(t *testing.T) {
 	now := time.Now().AddDate(0, 0, -12)
 	order := &walmartTestOrder{
-		id: "W-LATE", date: now, total: 100, subtotal: 92, tax: 8, isMultiDeliver: true,
+		id: "W-LATE", date: now, total: 100, subtotal: 92, tax: 8,
 		charges: []float64{60, 40}, // the bank charged $70 + $30 instead
 		items:   mergeItems,
 	}

@@ -26,18 +26,17 @@ import (
 
 // walmartTestOrder implements WalmartOrder for testing
 type walmartTestOrder struct {
-	id             string
-	date           time.Time
-	total          float64
-	subtotal       float64
-	tax            float64
-	items          []providers.OrderItem
-	charges        []float64
-	refundCharges  []float64
-	refundItems    []providers.OrderItem
-	chargesErr     error
-	refundsErr     error
-	isMultiDeliver bool
+	id            string
+	date          time.Time
+	total         float64
+	subtotal      float64
+	tax           float64
+	items         []providers.OrderItem
+	charges       []float64
+	refundCharges []float64
+	refundItems   []providers.OrderItem
+	chargesErr    error
+	refundsErr    error
 }
 
 func (m *walmartTestOrder) GetID() string                   { return m.id }
@@ -67,10 +66,6 @@ func (m *walmartTestOrder) GetRefundCharges() ([]float64, error) {
 
 func (m *walmartTestOrder) GetRefundItems() ([]providers.OrderItem, error) {
 	return m.refundItems, nil
-}
-
-func (m *walmartTestOrder) IsMultiDelivery() (bool, error) {
-	return m.isMultiDeliver, nil
 }
 
 // walmartTestItem implements providers.OrderItem
@@ -575,16 +570,15 @@ func TestWalmartHandler_ProcessOrder_ProcessesRefundWhenPurchaseAlreadyConsolida
 
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id:             "ORDER-REFUND-AFTER-CONSOLIDATION",
-		date:           orderDate,
-		total:          86.06,
-		subtotal:       80.00,
-		tax:            6.06,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Milk", price: 50.00, quantity: 1}, &walmartTestItem{name: "Bread", price: 30.00, quantity: 1}},
-		charges:        []float64{4.63, 3.48, 16.90, 5.80, 47.73, 5.27, 2.25},
-		refundCharges:  []float64{5.58},
-		refundItems:    []providers.OrderItem{&walmartTestItem{name: "Milk", price: 5.00, quantity: 1}},
-		isMultiDeliver: true,
+		id:            "ORDER-REFUND-AFTER-CONSOLIDATION",
+		date:          orderDate,
+		total:         86.06,
+		subtotal:      80.00,
+		tax:           6.06,
+		items:         []providers.OrderItem{&walmartTestItem{name: "Milk", price: 50.00, quantity: 1}, &walmartTestItem{name: "Bread", price: 30.00, quantity: 1}},
+		charges:       []float64{4.63, 3.48, 16.90, 5.80, 47.73, 5.27, 2.25},
+		refundCharges: []float64{5.58},
+		refundItems:   []providers.OrderItem{&walmartTestItem{name: "Milk", price: 5.00, quantity: 1}},
 	}
 
 	txns := []*monarch.Transaction{
@@ -661,14 +655,13 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_Success(t *testing.T) {
 
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id:             "ORDER-MD",
-		date:           orderDate,
-		total:          150.00,
-		subtotal:       140.00,
-		tax:            10.00,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 140.00, quantity: 1}},
-		charges:        []float64{80.00, 70.00}, // Two charges
-		isMultiDeliver: true,
+		id:       "ORDER-MD",
+		date:     orderDate,
+		total:    150.00,
+		subtotal: 140.00,
+		tax:      10.00,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 140.00, quantity: 1}},
+		charges:  []float64{80.00, 70.00}, // Two charges
 	}
 
 	txns := []*monarch.Transaction{
@@ -696,14 +689,13 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_Success(t *testing.T) {
 func TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTransactions(t *testing.T) {
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id:             "ORDER-MULTI-PENDING",
-		date:           orderDate,
-		total:          100.00,
-		subtotal:       95.00,
-		tax:            5.00,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 95.00, quantity: 1}},
-		charges:        []float64{60.00, 40.00},
-		isMultiDeliver: true,
+		id:       "ORDER-MULTI-PENDING",
+		date:     orderDate,
+		total:    100.00,
+		subtotal: 95.00,
+		tax:      5.00,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 95.00, quantity: 1}},
+		charges:  []float64{60.00, 40.00},
 	}
 	txns := []*monarch.Transaction{
 		{ID: "pending-1", Amount: -60.00, Date: walmartToMonarchDate(orderDate), Pending: true},
@@ -742,14 +734,13 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTran
 func TestWalmartHandler_ProcessOrder_MultiDelivery_AggregateFallbackPendingDoesNotLeakUsedTxnIDs(t *testing.T) {
 	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	order := &walmartTestOrder{
-		id:             "ORDER-AGG-PENDING",
-		date:           orderDate,
-		total:          100.00,
-		subtotal:       95.00,
-		tax:            5.00,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 95.00, quantity: 1}},
-		charges:        []float64{60.00, 40.00},
-		isMultiDeliver: true,
+		id:       "ORDER-AGG-PENDING",
+		date:     orderDate,
+		total:    100.00,
+		subtotal: 95.00,
+		tax:      5.00,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 95.00, quantity: 1}},
+		charges:  []float64{60.00, 40.00},
 	}
 	// Bank re-split the $100 order into $70 + $30 (one pending), triggering subset fallback.
 	txns := []*monarch.Transaction{
@@ -776,14 +767,13 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_FallsBackToAggregateTransacti
 
 	orderDate := time.Date(2026, 7, 6, 6, 25, 25, 0, time.FixedZone("MDT", -6*60*60))
 	order := &walmartTestOrder{
-		id:             "200015335172701",
-		date:           orderDate,
-		total:          51.15,
-		subtotal:       47.00,
-		tax:            4.15,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 47.00, quantity: 1}},
-		charges:        []float64{42.16, 8.99},
-		isMultiDeliver: true,
+		id:       "200015335172701",
+		date:     orderDate,
+		total:    51.15,
+		subtotal: 47.00,
+		tax:      4.15,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 47.00, quantity: 1}},
+		charges:  []float64{42.16, 8.99},
 	}
 
 	txns := []*monarch.Transaction{
@@ -862,14 +852,13 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_FallsBackToAggregateSubset(t 
 
 	orderDate := time.Date(2026, 7, 1, 8, 37, 37, 0, time.FixedZone("MDT", -6*60*60))
 	order := &walmartTestOrder{
-		id:             "200015072601480",
-		date:           orderDate,
-		total:          75.61,
-		subtotal:       70.00,
-		tax:            5.61,
-		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 70.00, quantity: 1}},
-		charges:        []float64{0.01, 4.08, 71.52},
-		isMultiDeliver: true,
+		id:       "200015072601480",
+		date:     orderDate,
+		total:    75.61,
+		subtotal: 70.00,
+		tax:      5.61,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Item", price: 70.00, quantity: 1}},
+		charges:  []float64{0.01, 4.08, 71.52},
 	}
 
 	txns := []*monarch.Transaction{
@@ -902,11 +891,10 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_MissingTransaction(t *testing
 
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id:             "ORDER-MD-MISSING",
-		date:           orderDate,
-		total:          150.00,
-		charges:        []float64{80.00, 70.00}, // Two charges expected
-		isMultiDeliver: true,
+		id:      "ORDER-MD-MISSING",
+		date:    orderDate,
+		total:   150.00,
+		charges: []float64{80.00, 70.00}, // Two charges expected
 	}
 
 	// Only one matching transaction
@@ -937,11 +925,10 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_ErrorMessageReportsActualFoun
 
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id:             "ORDER-MD-PARTIAL",
-		date:           orderDate,
-		total:          150.00,
-		charges:        []float64{80.00, 70.00}, // Two charges expected
-		isMultiDeliver: true,
+		id:      "ORDER-MD-PARTIAL",
+		date:    orderDate,
+		total:   150.00,
+		charges: []float64{80.00, 70.00}, // Two charges expected
 	}
 
 	// Only one matching transaction - should find 1 of 2
@@ -1445,11 +1432,10 @@ func TestWalmartHandler_UnmatchedPathsLogAtInfoNotWarn(t *testing.T) {
 		{
 			name: "multi delivery missing charges",
 			order: &walmartTestOrder{
-				id:             "WM-LOG-3",
-				date:           orderDate,
-				total:          150.00,
-				charges:        []float64{80.00, 70.00},
-				isMultiDeliver: true,
+				id:      "WM-LOG-3",
+				date:    orderDate,
+				total:   150.00,
+				charges: []float64{80.00, 70.00},
 			},
 			txns: []*monarch.Transaction{
 				{ID: "txn-1", Amount: -80.00, Date: walmartToMonarchDate(orderDate)},
@@ -1522,9 +1508,8 @@ func TestWalmartHandler_WithoutConsolidator_MergesNothing(t *testing.T) {
 		monarchClient := &walmartTestMonarch{}
 		order := &walmartTestOrder{
 			id: "NO-CONSOLIDATOR-AGGREGATE", date: orderDate, total: 75.61, subtotal: 70.00, tax: 5.61,
-			items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 70.00, quantity: 1}},
-			charges:        []float64{0.01, 4.08, 71.52},
-			isMultiDeliver: true,
+			items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 70.00, quantity: 1}},
+			charges: []float64{0.01, 4.08, 71.52},
 		}
 		txns := []*monarch.Transaction{
 			{ID: "txn-75-60", Amount: -75.60, Date: walmartToMonarchDate(orderDate)},

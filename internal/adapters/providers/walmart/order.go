@@ -378,16 +378,6 @@ func isRetryableLedgerError(ctx context.Context, err error) bool {
 	return errors.As(err, &networkErr) && networkErr.Timeout()
 }
 
-// IsMultiDelivery checks if order was split into multiple deliveries
-// Returns true if there are multiple final charges
-func (o *Order) IsMultiDelivery() (bool, error) {
-	charges, err := o.GetFinalCharges()
-	if err != nil {
-		return false, err
-	}
-	return len(charges) > 1, nil
-}
-
 // GetRawLedger returns the cached ledger data for persistence
 // Returns nil if ledger hasn't been fetched yet
 func (o *Order) GetRawLedger() *walmartclient.OrderLedger {

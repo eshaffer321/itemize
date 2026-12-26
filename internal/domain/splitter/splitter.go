@@ -181,11 +181,7 @@ func BuildSplitResultWithOptions(
 		return out, nil
 	}
 
-	splits, err := buildMultiCategorySplits(order, transaction, categorizations, opts)
-	if err != nil {
-		return nil, err
-	}
-	out.Splits = splits
+	out.Splits = buildMultiCategorySplits(order, transaction, categorizations, opts)
 	return out, nil
 }
 
@@ -337,7 +333,7 @@ func buildMultiCategorySplits(
 	transaction *monarch.Transaction,
 	categorizations []categorizer.ItemCategorization,
 	opts BuildOptions,
-) ([]*monarch.TransactionSplit, error) {
+) []*monarch.TransactionSplit {
 	// Group items by category
 	type categoryGroup struct {
 		categoryID   string
@@ -454,7 +450,7 @@ func buildMultiCategorySplits(
 		}
 	}
 
-	return splits, nil
+	return splits
 }
 
 // roundTo2 rounds a float64 to 2 decimal places

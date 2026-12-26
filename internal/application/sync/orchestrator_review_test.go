@@ -67,7 +67,7 @@ func (m *stubHandlerMonarch) SetTransactionTags(_ context.Context, _ string, _ .
 func newReviewTestOrchestrator(store storage.Repository, llm *stubLLMChat, hm *stubHandlerMonarch, rc transactionReconciliationClient) *Orchestrator {
 	logger := reconciliationTestLogger()
 	catCache := clients.NewStorageCache(store, logger)
-	cat := categorizer.NewCategorizer(llm, catCache, "test-model")
+	cat := newTestCategorizer(llm, catCache, "test-model")
 	spl := splitter.NewSplitter(cat)
 	m := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
 	simple := handlers.NewSimpleHandler(m, spl, hm, logger)
@@ -483,7 +483,7 @@ func TestNewOrchestrator_PropagatesCategorizerReviewThreshold(t *testing.T) {
 	llm := &stubLLMChat{
 		response: `{"categorizations":[{"item_name":"USB Cable","category_id":"groc","category_name":"Groceries","confidence":0.60}]}`,
 	}
-	cat := categorizer.NewCategorizer(llm, nil, "test-model")
+	cat := newTestCategorizer(llm, nil, "test-model")
 	cat.SetReviewThreshold(0.46)
 	orch := NewOrchestrator(
 		&MockProvider{},

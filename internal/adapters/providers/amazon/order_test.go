@@ -135,11 +135,6 @@ func TestOrder_GetFinalChargesAndNonBankAmount_TransactionsUnavailable(t *testin
 	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
 	assert.ErrorIs(t, err, cause)
 
-	isMulti, err := order.IsMultiDelivery()
-	require.Error(t, err)
-	assert.False(t, isMulti)
-	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
-
 	rawJSON, err := json.Marshal(order.GetRawData())
 	require.NoError(t, err)
 	assert.NotContains(t, string(rawJSON), "TransactionsErr")
@@ -174,59 +169,6 @@ func TestOrder_GetFinalCharges_SkipsRefunds(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, charges, 1, "Should skip refund transactions")
 	assert.Equal(t, 50.00, charges[0])
-}
-
-func TestOrder_IsMultiDelivery_WithFilteredPoints(t *testing.T) {
-	// Test that multi-delivery detection correctly filters points
-	parsedOrder := &ParsedOrder{
-		ID:    "112-4559127-2161020",
-		Date:  time.Now(),
-		Total: 103.27,
-		Transactions: []*ParsedTransaction{
-			{
-				Amount: 52.55,
-				Last4:  "1211",
-				Type:   "charge",
-			},
-			{
-				Amount: 50.72,
-				Last4:  "1211",
-				Type:   "charge",
-			},
-			{
-				Amount: 8.03,
-				Last4:  "", // Points - not bank
-				Type:   "charge",
-			},
-		},
-	}
-
-	order := NewOrder(parsedOrder, nil)
-
-	isMulti, err := order.IsMultiDelivery()
-	assert.NoError(t, err)
-	assert.True(t, isMulti, "Should detect 2 bank charges as multi-delivery")
-}
-
-func TestOrder_IsMultiDelivery_SingleCharge(t *testing.T) {
-	parsedOrder := &ParsedOrder{
-		ID:    "test-single-order",
-		Date:  time.Now(),
-		Total: 50.00,
-		Transactions: []*ParsedTransaction{
-			{
-				Amount: 50.00,
-				Last4:  "1211",
-				Type:   "charge",
-			},
-		},
-	}
-
-	order := NewOrder(parsedOrder, nil)
-
-	isMulti, err := order.IsMultiDelivery()
-	assert.NoError(t, err)
-	assert.False(t, isMulti, "Single charge should not be multi-delivery")
 }
 
 func TestOrder_GetNonBankAmount_WithPoints(t *testing.T) {
@@ -346,44 +288,6 @@ func TestOrder_GetNonBankAmount_SkipsRefunds(t *testing.T) {
 	nonBankAmount, err := order.GetNonBankAmount()
 	assert.NoError(t, err)
 	assert.Equal(t, 25.00, nonBankAmount, "Should skip refunds")
-}
-
-func TestOrder_GetTransactionDates(t *testing.T) {
-	date1 := time.Date(2024, 11, 21, 0, 0, 0, 0, time.UTC)
-	date2 := time.Date(2024, 11, 22, 0, 0, 0, 0, time.UTC)
-
-	parsedOrder := &ParsedOrder{
-		ID:    "test-dates",
-		Date:  date1,
-		Total: 100.00,
-		Transactions: []*ParsedTransaction{
-			{
-				Amount: 50.00,
-				Last4:  "1211",
-				Type:   "charge",
-				Date:   date1,
-			},
-			{
-				Amount: 50.00,
-				Last4:  "1211",
-				Type:   "charge",
-				Date:   date2,
-			},
-			{
-				Amount: 25.00,
-				Last4:  "1211",
-				Type:   "refund", // Refund - should be excluded
-				Date:   date2,
-			},
-		},
-	}
-
-	order := NewOrder(parsedOrder, nil)
-
-	dates := order.GetTransactionDates()
-	assert.Len(t, dates, 2)
-	assert.Contains(t, dates, date1)
-	assert.Contains(t, dates, date2)
 }
 
 func TestOrder_GetItemsForChargeUsesLineTotalsForShipmentMatching(t *testing.T) {

@@ -301,10 +301,9 @@ func resolveUnassignedOrNotesCategoryName(
 func buildOrderReportFromHandlerResult(
 	order providers.Order,
 	res *handlers.ProcessResult,
-	handlerErr error,
 	catNames map[string]string,
 ) OrderReport {
-	return buildOrderReportAt(order, res, handlerErr, catNames, time.Now())
+	return buildOrderReportAt(order, res, nil, catNames, time.Now())
 }
 
 func buildOrderReportAt(

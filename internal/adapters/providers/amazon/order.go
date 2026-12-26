@@ -274,29 +274,6 @@ func (o *Order) GetItemsForCharge(chargeAmount float64) []providers.OrderItem {
 	return items
 }
 
-// IsMultiDelivery checks if order was split into multiple shipments/charges
-// Returns true if there are multiple final charges
-func (o *Order) IsMultiDelivery() (bool, error) {
-	charges, err := o.GetFinalCharges()
-	if err != nil {
-		return false, err
-	}
-	return len(charges) > 1, nil
-}
-
-// GetTransactionDates returns the charge dates from transactions
-// This is useful for matching to Monarch transactions since charge date
-// may differ from order date
-func (o *Order) GetTransactionDates() []time.Time {
-	var dates []time.Time
-	for _, tx := range o.parsedOrder.Transactions {
-		if tx.Type == "charge" && !tx.Date.IsZero() {
-			dates = append(dates, tx.Date)
-		}
-	}
-	return dates
-}
-
 // OrderItem wraps a ParsedOrderItem to implement the providers.OrderItem interface
 type OrderItem struct {
 	parsedItem *ParsedOrderItem

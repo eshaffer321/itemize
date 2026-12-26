@@ -13,7 +13,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -115,7 +114,7 @@ func TestOrchestrator_Run_AmazonTransactionsErrorVsEmptyPending(t *testing.T) {
 		Tags:         &integTagService{txns: txSvc.txns, calls: &txSvc.calls},
 		Household:    &integHouseholdService{hh: &monarch.Household{}},
 	}
-	cat := categorizer.NewCategorizer(&stubLLMChat{response: `{"categorizations":[]}`}, nil, "test-model")
+	cat := newTestCategorizer(&stubLLMChat{response: `{"categorizations":[]}`}, nil, "test-model")
 	orch := NewOrchestrator(provider, &clients.Clients{Monarch: mClient, Categorizer: cat}, store, reconciliationTestLogger())
 
 	res, err := orch.Run(ctx, Options{
@@ -203,7 +202,7 @@ func TestOrchestrator_Run_AbortsOnFatalAmazonReturnErrorAndDegradesNonFatal(t *t
 			Tags:         &integTagService{txns: txSvc.txns, calls: &txSvc.calls},
 			Household:    &integHouseholdService{hh: &monarch.Household{}},
 		}
-		cat := categorizer.NewCategorizer(&stubLLMChat{response: `{"categorizations":[]}`}, nil, "test-model")
+		cat := newTestCategorizer(&stubLLMChat{response: `{"categorizations":[]}`}, nil, "test-model")
 		return NewOrchestrator(provider, &clients.Clients{Monarch: mClient, Categorizer: cat}, store, reconciliationTestLogger())
 	}
 

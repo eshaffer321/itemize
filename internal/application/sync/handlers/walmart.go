@@ -12,7 +12,6 @@ import (
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
-	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -20,17 +19,7 @@ import (
 type WalmartOrder interface {
 	providers.Order
 	GetFinalCharges() ([]float64, error)
-	IsMultiDelivery() (bool, error)
-}
-
-// WalmartOrderWithRefunds extends WalmartOrder with refund ledger access.
-type WalmartOrderWithRefunds interface {
-	WalmartOrder
 	GetRefundCharges() ([]float64, error)
-}
-
-type WalmartOrderWithRefundItems interface {
-	WalmartOrder
 	GetRefundItems() ([]providers.OrderItem, error)
 }
 
@@ -399,54 +388,24 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 
 	// Apply to Monarch
 	if splitRes.Splits == nil {
-		categoryID := splitRes.CategoryID
-		notes := splitRes.Notes
+		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, h.syncMeta, h.logger, dryRun, result)
+	}
 
-		result.CategoryID = categoryID
-		result.CategoryName = splitRes.CategoryName
-		if result.CategoryName == "" {
-			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
+	// Multiple categories - apply splits
+	if !dryRun {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
+			return nil, fmt.Errorf("update splits error: %w", err)
 		}
-		result.MonarchNotes = notes
-
-		if !dryRun {
-			needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
-			params := &monarch.UpdateTransactionParams{
-				Notes: &notes,
-			}
-			if categoryID != "" {
-				params.CategoryID = &categoryID
-			}
-			if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
-				return nil, fmt.Errorf("update transaction error: %w", err)
-			}
-			h.logger.Debug("Updated transaction category",
-				"order_id", order.GetID(),
-				"transaction_id", transaction.ID,
-				"category_id", categoryID,
-				"needs_review", needsReview)
-		} else {
-			h.logger.Debug("[DRY RUN] Would update transaction category",
-				"order_id", order.GetID(),
-				"category_id", categoryID)
-		}
+		h.logger.Debug("Applied splits",
+			"order_id", order.GetID(),
+			"transaction_id", transaction.ID,
+			"split_count", len(splitRes.Splits),
+			"needs_review", needsReview)
 	} else {
-		// Multiple categories - apply splits
-		if !dryRun {
-			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-			if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
-				return nil, fmt.Errorf("update splits error: %w", err)
-			}
-			h.logger.Debug("Applied splits",
-				"order_id", order.GetID(),
-				"transaction_id", transaction.ID,
-				"split_count", len(splitRes.Splits),
-				"needs_review", needsReview)
-		} else {
-			h.logger.Debug("[DRY RUN] Would apply splits",
-				"order_id", order.GetID(),
-				"split_count", len(splitRes.Splits))
-		}
+		h.logger.Debug("[DRY RUN] Would apply splits",
+			"order_id", order.GetID(),
+			"split_count", len(splitRes.Splits))
 	}
 
 	result.Transaction = transaction

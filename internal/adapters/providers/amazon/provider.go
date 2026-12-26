@@ -292,20 +292,6 @@ func (p *Provider) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
-// MerchantSearchTerms returns the merchant names to search for in Monarch.
-func (p *Provider) MerchantSearchTerms() []string {
-	return []string{
-		"Amazon",
-		"AMZN",
-		"Amzn Mktp",
-		"AMZN Mktp US",
-		"Amazon.com",
-		"Amazon Prime",
-		"Prime Video",
-		"Whole Foods",
-	}
-}
-
 func (p *Provider) getClient() (amazonClient, error) {
 	if p.client != nil {
 		return p.client, nil

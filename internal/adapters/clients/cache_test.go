@@ -13,6 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newTestCategorizer(client categorizer.ChatClient, cache categorizer.Cache, model string) *categorizer.Categorizer {
+	return categorizer.NewCategorizerWithBackend(categorizer.NewChatBackendWithProvider(client, "", model), cache)
+}
+
 type stubChatClient struct {
 	calls int
 	resp  categorizer.CategorizationResult
@@ -63,7 +67,7 @@ func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
 
 	// Run 1: misses cache, calls LLM, writes rich metadata to repo.
-	cat1 := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+	cat1 := newTestCategorizer(chat, cache, "gpt-6-luna")
 	res1, err := cat1.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	require.Len(t, res1.Categorizations, 1)
@@ -79,7 +83,7 @@ func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 
 	// Run 2 (new Categorizer instance sharing the same repo): hits cache, 0 LLM calls,
 	// and preserves the unconfirmed LLM confidence rather than promoting to 1.0.
-	cat2 := categorizer.NewCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
+	cat2 := newTestCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
 	res2, err := cat2.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	require.Len(t, res2.Categorizations, 1)
@@ -154,7 +158,7 @@ func TestStorageCache_SelfHealsDeletedMonarchCategoryEvenWhenUserOrLearned(t *te
 	items := []categorizer.Item{{Name: "Organic Whole Milk", Price: 5.49}}
 	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
 
-	cat := categorizer.NewCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
+	cat := newTestCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
 	_, err := cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	assert.Equal(t, 1, chat.calls)
@@ -216,7 +220,7 @@ func TestStorageCache_PreservesProvenanceAndConfidence(t *testing.T) {
 		},
 	}
 	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
-	cat := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+	cat := newTestCategorizer(chat, cache, "gpt-6-luna")
 
 	// First call hits Confirmed Item, re-scores Legacy LLM, and classifies Mystery Item.
 	res1, err := cat.CategorizeItems(context.Background(), []categorizer.Item{

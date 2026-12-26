@@ -10,7 +10,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -49,7 +48,7 @@ func TestRun_NegativeTotalOrderSplitsCreditAsRefund(t *testing.T) {
 	}}}
 	orch := NewOrchestrator(prov, &clients.Clients{
 		Monarch:     &monarch.Client{Transactions: txSvc},
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, store, reconciliationTestLogger())
 
 	res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
@@ -92,7 +91,7 @@ func TestRun_RetryKeepsOriginalSnapshot(t *testing.T) {
 	llm := &stubLLMChat{response: `{"categorizations":[{"item_name":"Drill","category_id":"cat-tools","category_name":"Tools","confidence":0.95}]}`}
 	orch := NewOrchestrator(prov, &clients.Clients{
 		Monarch:     &monarch.Client{Transactions: txSvc},
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, store, reconciliationTestLogger())
 
 	store.SaveRecordErr = errors.New("interrupted")

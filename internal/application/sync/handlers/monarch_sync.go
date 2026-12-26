@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -268,6 +270,58 @@ func ApplySingleTransaction(
 	}
 
 	return nil
+}
+
+// applySingleCategoryUpdate populates single-category audit fields on result
+// and, outside dry-run, writes the category/notes update through
+// ApplySingleTransaction (preserving snapshot, review, owner, and tag rules).
+func applySingleCategoryUpdate(
+	ctx context.Context,
+	client MonarchClient,
+	order providers.Order,
+	tx *monarch.Transaction,
+	splitRes *splitter.SplitResult,
+	cfg SyncMetadataConfig,
+	logger *slog.Logger,
+	dryRun bool,
+	result *ProcessResult,
+) (*ProcessResult, error) {
+	categoryID := splitRes.CategoryID
+	categoryName := splitRes.CategoryName
+	notes := splitRes.Notes
+
+	result.CategoryID = categoryID
+	result.MonarchNotes = notes
+	if categoryName == "" {
+		categoryName = splitter.ExtractSingleCategoryHeader(notes)
+	}
+	result.CategoryName = categoryName
+
+	if !dryRun {
+		needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", cfg)
+		params := &monarch.UpdateTransactionParams{
+			Notes: &notes,
+		}
+		if categoryID != "" {
+			params.CategoryID = &categoryID
+		}
+		if err := ApplySingleTransaction(ctx, client, tx, params, needsReview, cfg, logger, order.GetID()); err != nil {
+			return nil, fmt.Errorf("update transaction error: %w", err)
+		}
+		logger.Debug("Updated transaction category",
+			"order_id", order.GetID(),
+			"transaction_id", tx.ID,
+			"category_id", categoryID,
+			"needs_review", needsReview)
+	} else {
+		logger.Debug("[DRY RUN] Would update transaction category",
+			"order_id", order.GetID(),
+			"category_id", categoryID)
+	}
+
+	result.Transaction = tx
+	result.Processed = true
+	return result, nil
 }
 
 // ApplySplitTransaction applies multi-category splits to a Monarch transaction

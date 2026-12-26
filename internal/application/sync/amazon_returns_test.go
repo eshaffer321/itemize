@@ -236,7 +236,7 @@ func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t 
 	memCache.SetEntry("item one", "Item One", "kid-needs", "Kid Needs", "gpt-6-luna", 0.60)
 	memCache.SetEntry("item two", "Item Two", "kid-needs", "Kid Needs", "gpt-6-luna", 0.35)
 
-	cat := categorizer.NewCategorizer(nil, memCache, "gpt-6-luna")
+	cat := newTestCategorizer(nil, memCache, "gpt-6-luna")
 	cat.SetReviewThreshold(0.46)
 	spl := splitter.NewSplitter(cat)
 	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})

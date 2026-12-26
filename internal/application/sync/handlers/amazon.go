@@ -27,7 +27,6 @@ type AmazonOrder interface {
 	// GetFinalCharges. Zero or missing entries mean the date is unknown.
 	GetFinalChargeDates() []time.Time
 	GetNonBankAmount() (float64, error)
-	IsMultiDelivery() (bool, error)
 	// GetItemsForCharge returns only the items that belong to the shipment
 	// matching the given charge amount. Falls back to all items when shipment
 	// data is unavailable or the order has a single shipment.
@@ -505,7 +504,7 @@ func (h *AmazonHandler) ProcessOrder(
 	var splitRes *splitter.SplitResult
 	var outcome *ReviewOutcome
 	if deferConsolidation {
-		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, preview, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, preview, usedTxnIDs, catCategories, monarchCategories, dryRun)
 		if reviewErr != nil {
 			return nil, reviewErr
 		}
@@ -539,64 +538,38 @@ func (h *AmazonHandler) ProcessOrder(
 
 	// Step 9: Apply to Monarch
 	if splitRes.Splits == nil {
-		categoryID := splitRes.CategoryID
-		notes := splitRes.Notes
-
-		// Populate audit trail fields
-		result.CategoryID = categoryID
-		result.CategoryName = splitRes.CategoryName
-		if result.CategoryName == "" {
-			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
-		}
-		result.MonarchNotes = notes
-
-		if !dryRun {
-			needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
-			params := &monarch.UpdateTransactionParams{
-				Notes: &notes,
+		if !dryRun && splitRes.CategoryID == "" {
+			categoryName := splitRes.CategoryName
+			if categoryName == "" {
+				categoryName = splitter.ExtractSingleCategoryHeader(splitRes.Notes)
 			}
 			// Only set category if the LLM returned a valid Monarch category ID.
 			// An empty ID means the categorizer couldn't map to a known category —
 			// we still write notes so the order is recorded, but skip the category
 			// update to avoid a Monarch API error.
-			if categoryID != "" {
-				params.CategoryID = &categoryID
-			} else {
-				h.logger.Warn("Skipping category update — no valid Monarch category ID returned by LLM",
-					"order_id", order.GetID(),
-					"transaction_id", consolidatedTxn.ID,
-					"category_name", result.CategoryName)
-			}
-			if err := ApplySingleTransaction(ctx, h.monarch, consolidatedTxn, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
-				return nil, fmt.Errorf("update transaction error: %w", err)
-			}
-			h.logger.Debug("Updated transaction notes",
+			h.logger.Warn("Skipping category update — no valid Monarch category ID returned by LLM",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
-				"category_id", categoryID,
-				"needs_review", needsReview)
-		} else {
-			h.logger.Debug("[DRY RUN] Would update transaction",
-				"order_id", order.GetID(),
-				"category_id", categoryID)
+				"category_name", categoryName)
 		}
+		return applySingleCategoryUpdate(ctx, h.monarch, order, consolidatedTxn, splitRes, h.syncMeta, h.logger, dryRun, result)
+	}
+
+	// Multiple categories - apply splits
+	if !dryRun {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+		if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
+			return nil, fmt.Errorf("update splits error: %w", err)
+		}
+		h.logger.Debug("Applied splits",
+			"order_id", order.GetID(),
+			"transaction_id", consolidatedTxn.ID,
+			"split_count", len(splitRes.Splits),
+			"needs_review", needsReview)
 	} else {
-		// Multiple categories - apply splits
-		if !dryRun {
-			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-			if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
-				return nil, fmt.Errorf("update splits error: %w", err)
-			}
-			h.logger.Debug("Applied splits",
-				"order_id", order.GetID(),
-				"transaction_id", consolidatedTxn.ID,
-				"split_count", len(splitRes.Splits),
-				"needs_review", needsReview)
-		} else {
-			h.logger.Debug("[DRY RUN] Would apply splits",
-				"order_id", order.GetID(),
-				"split_count", len(splitRes.Splits))
-		}
+		h.logger.Debug("[DRY RUN] Would apply splits",
+			"order_id", order.GetID(),
+			"split_count", len(splitRes.Splits))
 	}
 
 	result.Transaction = consolidatedTxn

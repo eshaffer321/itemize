@@ -199,7 +199,7 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 	}
 }
 
-// recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info.
+// recordSuccessWithResult records a successful processing with optional handler result.
 // It reports whether the record was saved.
 func (o *Orchestrator) recordSuccessWithResult(
 	order providers.Order,
@@ -207,7 +207,6 @@ func (o *Orchestrator) recordSuccessWithResult(
 	splits []*monarch.TransactionSplit,
 	dryRun bool,
 	result *handlers.ProcessResult,
-	multiDeliveryInfo *storage.MultiDeliveryInfo,
 ) bool {
 	if o.storage != nil {
 		itemsToRecord := order.GetItems()
@@ -245,13 +244,6 @@ func (o *Orchestrator) recordSuccessWithResult(
 		}
 		if dryRun {
 			record.Status = "dry-run"
-		}
-
-		// Add multi-delivery metadata if provided
-		if multiDeliveryInfo != nil {
-			if err := record.SetMultiDeliveryInfo(multiDeliveryInfo); err != nil {
-				o.logger.Error("Failed to set multi-delivery info", "error", err)
-			}
 		}
 
 		// Add audit trail data from handler result

@@ -42,11 +42,7 @@ func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) ([]
 	if refundCount != 1 {
 		return nil, nil
 	}
-	refundOrder, ok := order.(WalmartOrderWithRefundItems)
-	if !ok {
-		return nil, nil
-	}
-	items, err := refundOrder.GetRefundItems()
+	items, err := order.GetRefundItems()
 	if err != nil {
 		h.logger.Warn("Failed to get refunded Walmart items", "order_id", order.GetID(), "error", err)
 		return nil, fmt.Errorf("get Walmart refund items: %w", err)
@@ -55,12 +51,7 @@ func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) ([]
 }
 
 func (h *WalmartHandler) getRefundCharges(order WalmartOrder) ([]float64, error) {
-	refundOrder, ok := order.(WalmartOrderWithRefunds)
-	if !ok {
-		return nil, nil
-	}
-
-	refunds, err := refundOrder.GetRefundCharges()
+	refunds, err := order.GetRefundCharges()
 	if err != nil {
 		if errors.Is(err, walmartprovider.ErrPaymentPending) {
 			h.logger.Debug("No refund charges available for pending order",

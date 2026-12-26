@@ -243,7 +243,7 @@ func rvWalmartSetup(conf float64) (*WalmartHandler, *rvMonarch, *rvConsolidator,
 	h := NewWalmartHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), con, splitter.NewSplitter(cat), mon, nil)
 	now := time.Now()
 	order := &walmartTestOrder{
-		id: "W1", date: now, total: 150, subtotal: 140, tax: 10, isMultiDeliver: true,
+		id: "W1", date: now, total: 150, subtotal: 140, tax: 10,
 		charges: []float64{80, 70},
 		items: []providers.OrderItem{
 			&walmartTestItem{name: "Milk", price: 60, quantity: 1},
@@ -544,7 +544,7 @@ func TestReview_Policy_CachedLowConfidenceLLMStillPrompts(t *testing.T) {
 	chat := &rvStaticChatClient{
 		payload: `{"categorizations":[{"item_name":"Mystery Gadget","category_id":"elec","category_name":"Electronics","confidence":0.45}]}`,
 	}
-	cat := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+	cat := categorizer.NewCategorizerWithBackend(categorizer.NewChatBackendWithProvider(chat, "", "gpt-6-luna"), cache)
 	mon := &rvMonarch{}
 	h := NewSimpleHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), splitter.NewSplitter(cat), mon, nil)
 

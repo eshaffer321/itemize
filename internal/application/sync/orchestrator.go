@@ -115,7 +115,7 @@ func (o *Orchestrator) persistCommittedResult(
 	now time.Time,
 ) {
 	// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
-	saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result, nil)
+	saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result)
 	if saved && !opts.DryRun {
 		txID := ""
 		if result.Transaction != nil {
@@ -406,7 +406,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	// Testing mode (no Monarch/LLM clients configured): exercise provider order fetch only.
 	if o.clients == nil {
 		if _, err := o.fetchOrders(ctx, opts); err != nil {
-			o.completeFailedRun(1)
+			o.completeFailedRun()
 			return nil, err
 		}
 		return result, nil
@@ -416,30 +416,30 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	// rate-limited retail providers so an expired MONARCH_COOKIE fails in ~250ms.
 	catCategories, monarchCategories, err := o.fetchCategories(ctx)
 	if err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 	if len(catCategories) == 0 {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, fmt.Errorf("0 eligible Monarch expense categories found (check categorizer.exclude_categories)")
 	}
 
 	providerTransactions, err := o.fetchMonarchTransactions(ctx, opts)
 	if err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 
 	// 2b. Resolve optional Monarch sync tag (no-op when disabled or in dry-run)
 	if err := o.resolveSyncTag(ctx, opts); err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 
 	// 3. Fetch orders from provider
 	fetched, err := o.fetchOrders(ctx, opts)
 	if err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 	orders := fetched.Orders
@@ -453,7 +453,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	// 4c. Resolve optional Monarch transaction owner (read-only lookup, also validated in dry-run)
 	resolvedOwnerLabel, err := o.resolveOwner(ctx, opts)
 	if err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 
@@ -471,7 +471,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	amazonReturns, returnsErr := o.fetchAmazonReturns(ctx)
 	if returnsErr != nil {
 		if fatalErr := amazonprovider.FatalFetchError(ctx, returnsErr); fatalErr != nil {
-			o.completeFailedRun(1)
+			o.completeFailedRun()
 			return nil, fatalErr
 		}
 		result.ErrorCount++
@@ -483,7 +483,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	// 5. Process orders
 	claims, err := o.prepareClaims(ctx, orders, providerTransactions, opts)
 	if err != nil {
-		o.completeFailedRun(1)
+		o.completeFailedRun()
 		return nil, err
 	}
 	o.claims = claims
@@ -546,11 +546,11 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	return result, nil
 }
 
-func (o *Orchestrator) completeFailedRun(errorCount int) {
+func (o *Orchestrator) completeFailedRun() {
 	if o.storage == nil || o.runID <= 0 {
 		return
 	}
-	if err := o.storage.CompleteSyncRun(o.runID, 0, 0, 0, errorCount); err != nil {
+	if err := o.storage.CompleteSyncRun(o.runID, 0, 0, 0, 1); err != nil {
 		o.logger.Warn("Failed to complete failed sync run tracking", "error", err)
 	}
 }

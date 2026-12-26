@@ -256,7 +256,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Organic Milk","category_id":"cat-groc","category_name":"Groceries","confidence":0.95}]}`,
 		}
-		cat := categorizer.NewCategorizer(llm, nil, "test-model")
+		cat := newTestCategorizer(llm, nil, "test-model")
 		svcClients := &clients.Clients{
 			Monarch:     mClient,
 			Categorizer: cat,
@@ -374,7 +374,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 				`{"item_name":"Lamp","category_id":"cat-home","category_name":"Home","confidence":0.95}` +
 				`]}`,
 		}
-		cat := categorizer.NewCategorizer(llm, nil, "test-model")
+		cat := newTestCategorizer(llm, nil, "test-model")
 		svcClients := &clients.Clients{Monarch: mClient, Categorizer: cat, SyncTag: "itemize"}
 		prov := &integProvider{
 			name:    "costco",
@@ -445,7 +445,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Organic Milk","category_id":"cat-groc","category_name":"Groceries","confidence":0.95}]}`,
 		}
-		svcClients := &clients.Clients{Monarch: mClient, Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"), SyncTag: "itemize"}
+		svcClients := &clients.Clients{Monarch: mClient, Categorizer: newTestCategorizer(llm, nil, "test-model"), SyncTag: "itemize"}
 		prov := &integProvider{
 			name: "costco", display: "Costco",
 			orders: []providers.Order{
@@ -522,7 +522,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Organic Milk","category_id":"cat-groc","category_name":"Groceries","confidence":0.95}]}`,
 		}
-		svcClients := &clients.Clients{Monarch: mClient, Categorizer: categorizer.NewCategorizer(llm, nil, "test-model")}
+		svcClients := &clients.Clients{Monarch: mClient, Categorizer: newTestCategorizer(llm, nil, "test-model")}
 		prov := &integProvider{
 			name: "costco", display: "Costco",
 			orders: []providers.Order{
@@ -589,7 +589,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Tumbler","category_id":"cat-home","category_name":"Home","confidence":0.95},{"item_name":"Mug","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`,
 		}
-		svcClients := &clients.Clients{Monarch: mClient, Categorizer: categorizer.NewCategorizer(llm, nil, "test-model")}
+		svcClients := &clients.Clients{Monarch: mClient, Categorizer: newTestCategorizer(llm, nil, "test-model")}
 		prov := &integProvider{name: "amazon", display: "Amazon"}
 		orch := NewOrchestrator(prov, svcClients, store, reconciliationTestLogger())
 		runID, err := store.StartSyncRun("Amazon", 14, false)
@@ -652,7 +652,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`,
 		}
-		svcClients := &clients.Clients{Monarch: mClient, Categorizer: categorizer.NewCategorizer(llm, nil, "test-model")}
+		svcClients := &clients.Clients{Monarch: mClient, Categorizer: newTestCategorizer(llm, nil, "test-model")}
 		prov := &integProvider{name: "walmart", display: "Walmart"}
 		orch := NewOrchestrator(prov, svcClients, store, reconciliationTestLogger())
 		runID, err := store.StartSyncRun("Walmart", 14, false)
@@ -706,7 +706,6 @@ type integWalmartOrder struct {
 }
 
 func (w *integWalmartOrder) GetFinalCharges() ([]float64, error)  { return w.charges, nil }
-func (w *integWalmartOrder) IsMultiDelivery() (bool, error)       { return false, nil }
 func (w *integWalmartOrder) GetRefundCharges() ([]float64, error) { return w.refundCharges, nil }
 func (w *integWalmartOrder) GetRefundItems() ([]providers.OrderItem, error) {
 	return w.refundItems, nil

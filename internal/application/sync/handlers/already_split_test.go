@@ -58,7 +58,7 @@ func TestWalmartHandler_AlreadySplit_SingleTransactionPaths(t *testing.T) {
 		},
 		{
 			name:  "multi-delivery matched by one aggregate transaction",
-			order: &walmartTestOrder{id: "W-AGG", date: orderDate, total: 51.15, subtotal: 47, tax: 4.15, items: item, charges: []float64{42.16, 8.99}, isMultiDeliver: true},
+			order: &walmartTestOrder{id: "W-AGG", date: orderDate, total: 51.15, subtotal: 47, tax: 4.15, items: item, charges: []float64{42.16, 8.99}},
 			txns:  []*monarch.Transaction{{ID: "split", Amount: -51.15, Date: walmartToMonarchDate(orderDate), HasSplits: true}},
 		},
 	}
@@ -85,7 +85,7 @@ func TestWalmartHandler_AlreadySplit_SingleTransactionPaths(t *testing.T) {
 func TestWalmartHandler_AlreadySplit_MultiDeliverySkipsBeforeConsolidation(t *testing.T) {
 	orderDate := time.Now()
 	order := &walmartTestOrder{
-		id: "W-MULTI", date: orderDate, total: 150, subtotal: 140, tax: 10, isMultiDeliver: true,
+		id: "W-MULTI", date: orderDate, total: 150, subtotal: 140, tax: 10,
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 140, quantity: 1}},
 		charges: []float64{80, 70},
 	}
@@ -112,7 +112,7 @@ func TestWalmartHandler_AlreadySplit_MultiDeliverySkipsBeforeConsolidation(t *te
 func TestWalmartHandler_AlreadySplit_AggregateSubsetSkipsBeforeConsolidation(t *testing.T) {
 	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	order := &walmartTestOrder{
-		id: "W-AGG-SUBSET", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		id: "W-AGG-SUBSET", date: orderDate, total: 100, subtotal: 95, tax: 5,
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
 		charges: []float64{60, 40},
 	}
@@ -140,7 +140,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedConsolidationIsNotResumed(t *tes
 	orderDate := time.Now()
 	charges := []float64{60, 40}
 	order := &walmartTestOrder{
-		id: "W-RESUME", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		id: "W-RESUME", date: orderDate, total: 100, subtotal: 95, tax: 5,
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
 		charges: charges,
 	}
@@ -169,7 +169,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedConsolidationReservesMergedPrima
 	orderDate := time.Now()
 	charges := []float64{60, 40}
 	order := &walmartTestOrder{
-		id: "W-RESUME-SPLIT-EXTRA", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		id: "W-RESUME-SPLIT-EXTRA", date: orderDate, total: 100, subtotal: 95, tax: 5,
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
 		charges: charges,
 	}
@@ -310,7 +310,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedMergeWarnsAboutLeftoverCharges(t
 	orderDate := time.Now()
 	charges := []float64{60, 40}
 	order := &walmartTestOrder{
-		id: "W-LEFTOVER", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		id: "W-LEFTOVER", date: orderDate, total: 100, subtotal: 95, tax: 5,
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
 		charges: charges,
 	}

@@ -58,9 +58,6 @@ func (m *mockAmazonOrder) GetFinalChargeDates() []time.Time {
 func (m *mockAmazonOrder) GetNonBankAmount() (float64, error) {
 	return m.nonBankAmount, m.nonBankErr
 }
-func (m *mockAmazonOrder) IsMultiDelivery() (bool, error) {
-	return len(m.bankCharges) > 1, nil
-}
 func (m *mockAmazonOrder) GetItemsForCharge(_ float64) []providers.OrderItem {
 	return m.items
 }

@@ -94,7 +94,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"transaction_count", len(matchedTxns))
 
 	// Review before anything is merged or deleted in Monarch.
-	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +151,7 @@ func (h *WalmartHandler) finishRecordedMerge(
 
 	// The merged transaction already carries the total, so it is the preview.
 	// Skipping leaves the order unprocessed, with its merge still recorded.
-	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, set, merged, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, set, merged, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +243,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		"ledger_total", ledgerTotal,
 		"transaction_count", len(matchedTxns))
 
-	approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	if reviewErr != nil {
 		return nil, reviewErr
 	}
