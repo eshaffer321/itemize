@@ -87,6 +87,8 @@ type simpleTestMonarch struct {
 	getSplitsErr      error
 	setTagsErr        error
 	updateErr         error
+	updateErrByID     map[string]error
+	setTagsErrByID    map[string]error
 	err               error
 }
 
@@ -100,6 +102,9 @@ func (m *simpleTestMonarch) UpdateTransaction(ctx context.Context, id string, pa
 	m.lastUpdateID = id
 	m.lastUpdateParams = params
 	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
+	if err := m.updateErrByID[id]; err != nil {
+		return err
+	}
 	if m.updateErr != nil {
 		return m.updateErr
 	}
@@ -119,6 +124,9 @@ func (m *simpleTestMonarch) GetSplits(ctx context.Context, id string) ([]*monarc
 }
 
 func (m *simpleTestMonarch) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if err := m.setTagsErrByID[id]; err != nil {
+		return err
+	}
 	if m.setTagsErr != nil {
 		return m.setTagsErr
 	}

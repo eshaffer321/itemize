@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -161,19 +162,20 @@ func (c *Consolidator) ConsolidateTransactions(
 	}
 
 	// Delete extra transactions
-	failedDeletions, err := c.deleteExtraTransactions(ctx, extras, order, dryRun)
-	if err != nil {
+	failedDeletions, deleteErr := c.deleteExtraTransactions(ctx, extras, order, dryRun)
+	if deleteErr != nil {
 		c.logger.Warn("Some transactions failed to delete",
 			"failed_count", len(failedDeletions),
-			"error", err,
+			"error", deleteErr,
 		)
-		// Don't return error - partial consolidation is acceptable
-		// Caller will handle failed deletions
+		// Keep returning partial result with FailedDeletions so mergeCharges
+		// records every undeleted leftover alongside DeleteErr.
 	}
 
 	result := &handlers.ConsolidationResult{
 		ConsolidatedTransaction: updated,
 		FailedDeletions:         failedDeletions,
+		DeleteErr:               deleteErr,
 	}
 
 	c.logger.Info("Consolidation complete",
@@ -316,7 +318,7 @@ func (c *Consolidator) deleteExtraTransactions(
 	var failedDeletions []string
 	var lastError error
 
-	for _, txn := range extras {
+	for i, txn := range extras {
 		// Check if transaction has splits (safety check)
 		if txn.HasSplits {
 			c.logger.Error("Cannot delete transaction with splits",
@@ -353,6 +355,13 @@ func (c *Consolidator) deleteExtraTransactions(
 			)
 			failedDeletions = append(failedDeletions, txn.ID)
 			lastError = err
+			if errors.Is(err, clients.ErrMonarchAuth) {
+				// Stop issuing doomed calls while keeping UnfinishedMerge.Undeleted complete.
+				for _, remaining := range extras[i+1:] {
+					failedDeletions = append(failedDeletions, remaining.ID)
+				}
+				break
+			}
 			continue
 		}
 

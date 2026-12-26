@@ -218,11 +218,6 @@ func (o *Orchestrator) reconcileStoredOrder(
 			"redirected", redirected,
 			"dry_run", dryRun)
 	} else if !stateMatches && !dryRun {
-		if redirected {
-			if retargetErr := o.storage.RetargetTransactionSnapshot(order.GetID(), record.TransactionID, transaction.ID, false); retargetErr != nil {
-				return true, false, false, nil, fmt.Errorf("retarget transaction snapshot before reconciliation write: %w", retargetErr)
-			}
-		}
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
 			return true, false, false, nil, applyErr
 		}
@@ -256,6 +251,16 @@ func (o *Orchestrator) reconcileStoredOrder(
 					"previous_transaction_id", record.TransactionID,
 					"transaction_id", transaction.ID,
 					"error", retargetErr)
+			}
+			// If an earlier redirected attempt already moved the active snapshot to
+			// transaction.ID before failing, record.TransactionID has no active row left.
+			if redirected && ownerModified {
+				if retargetErr := o.storage.RetargetTransactionSnapshot(order.GetID(), transaction.ID, transaction.ID, true); retargetErr != nil {
+					o.logger.Warn("Failed to mark owner change on posted transaction snapshot",
+						"order_id", order.GetID(),
+						"transaction_id", transaction.ID,
+						"error", retargetErr)
+				}
 			}
 		}
 		o.resolveUnmatched(order.GetID(), transaction.ID, o.nowTime())
@@ -330,6 +335,11 @@ func (o *Orchestrator) syncMetaForTransaction(record *storage.ProcessingRecord, 
 	origRecorder := meta.RecordSnapshot
 	isReplacement := transaction.ID != record.TransactionID
 	meta.RecordSnapshot = func(ctx context.Context, snap handlers.TransactionSnapshotData) error {
+		if isReplacement && o.storage != nil {
+			if err := o.storage.RetargetTransactionSnapshot(record.OrderID, record.TransactionID, transaction.ID, false); err != nil {
+				return fmt.Errorf("retarget transaction snapshot before reconciliation write: %w", err)
+			}
+		}
 		snap.OrderID = record.OrderID
 		if isReplacement {
 			snap.Role = storage.SnapshotRolePostedReplacement
@@ -436,6 +446,23 @@ func (o *Orchestrator) applyCachedState(
 	return nil
 }
 
+func (o *Orchestrator) markOwnerModifiedForUndo(orderID, recordedTxnID, currentTxnID string) error {
+	if o.storage == nil {
+		return nil
+	}
+	if recordedTxnID != "" {
+		if err := o.storage.RetargetTransactionSnapshot(orderID, recordedTxnID, recordedTxnID, true); err != nil {
+			return fmt.Errorf("mark owner change for undo: %w", err)
+		}
+	}
+	if currentTxnID != "" && currentTxnID != recordedTxnID {
+		if err := o.storage.RetargetTransactionSnapshot(orderID, currentTxnID, currentTxnID, true); err != nil {
+			return fmt.Errorf("mark owner change for undo: %w", err)
+		}
+	}
+	return nil
+}
+
 func (o *Orchestrator) ensureReconciledMetadata(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
@@ -472,9 +499,9 @@ func (o *Orchestrator) ensureReconciledMetadata(
 		if needsOwnerUpdate {
 			// Undo restores the owner only if the snapshot says it was changed.
 			// Mark before mutating so a partial parent/child failure stays undoable.
-			if o.storage != nil && record.TransactionID != "" {
-				if retargetErr := o.storage.RetargetTransactionSnapshot(record.OrderID, record.TransactionID, record.TransactionID, true); retargetErr != nil {
-					return false, fmt.Errorf("mark owner change for undo: %w", retargetErr)
+			if o.storage != nil && (record.TransactionID != "" || transaction.ID != "") {
+				if retargetErr := o.markOwnerModifiedForUndo(record.OrderID, record.TransactionID, transaction.ID); retargetErr != nil {
+					return false, retargetErr
 				}
 				ownerModified = true
 			}
@@ -541,9 +568,9 @@ func (o *Orchestrator) ensureReconciledMetadata(
 				childParams.NeedsReview = &expectedNeedsReview
 			}
 			if childNeedsOwner {
-				if !ownerModified && o.storage != nil && record.TransactionID != "" {
-					if retargetErr := o.storage.RetargetTransactionSnapshot(record.OrderID, record.TransactionID, record.TransactionID, true); retargetErr != nil {
-						return false, fmt.Errorf("mark owner change for undo: %w", retargetErr)
+				if !ownerModified && o.storage != nil && (record.TransactionID != "" || transaction.ID != "") {
+					if retargetErr := o.markOwnerModifiedForUndo(record.OrderID, record.TransactionID, transaction.ID); retargetErr != nil {
+						return false, retargetErr
 					}
 					ownerModified = true
 				}

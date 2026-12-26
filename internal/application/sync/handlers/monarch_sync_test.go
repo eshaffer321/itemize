@@ -228,11 +228,23 @@ func TestApplySplitTransaction_ParentAndChildrenMetadata(t *testing.T) {
 	})
 
 	t.Run("joins parent and all child metadata errors without short-circuiting", func(t *testing.T) {
-		parentErr := errors.New("update failed")
-		tagErr := errors.New("tag failed")
+		parentUpdateErr := errors.New("parent update failed")
+		parentTagErr := errors.New("parent tag failed")
+		child1UpdateErr := errors.New("child-1 update failed")
+		child1TagErr := errors.New("child-1 tag failed")
+		child2UpdateErr := errors.New("child-2 update failed")
+		child2TagErr := errors.New("child-2 tag failed")
 		mc := &simpleTestMonarch{
-			updateErr:  parentErr,
-			setTagsErr: tagErr,
+			updateErrByID: map[string]error{
+				"parent-all": parentUpdateErr,
+				"child-1":    child1UpdateErr,
+				"child-2":    child2UpdateErr,
+			},
+			setTagsErrByID: map[string]error{
+				"parent-all": parentTagErr,
+				"child-1":    child1TagErr,
+				"child-2":    child2TagErr,
+			},
 			splitsByTxnID: map[string][]*monarch.TransactionSplit{
 				"parent-all": {
 					{ID: "child-1"},
@@ -243,8 +255,12 @@ func TestApplySplitTransaction_ParentAndChildrenMetadata(t *testing.T) {
 		tx := &monarch.Transaction{ID: "parent-all"}
 
 		err := ApplySplitTransaction(ctx, mc, tx, splits, true, SyncMetadataConfig{SyncTagID: "sync-tag"}, nil, "ORD-ALL")
-		require.ErrorIs(t, err, parentErr)
-		require.ErrorIs(t, err, tagErr)
+		require.ErrorIs(t, err, parentUpdateErr)
+		require.ErrorIs(t, err, parentTagErr)
+		require.ErrorIs(t, err, child1UpdateErr)
+		require.ErrorIs(t, err, child1TagErr)
+		require.ErrorIs(t, err, child2UpdateErr)
+		require.ErrorIs(t, err, child2TagErr)
 		assert.Len(t, mc.updateCalls, 3, "parent and both children must be attempted")
 	})
 

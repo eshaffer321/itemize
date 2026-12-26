@@ -77,9 +77,10 @@ unrecorded splits for single-transaction providers, for Amazon/Walmart orders wh
 unfinished merge has no undeleted leftovers left, and for single-transaction Amazon/Walmart orders
 with a single active `matched` snapshot. It still skips multi-snapshot orders and merges with
 undeleted leftovers. For a single-transaction Walmart order that also has refund charges
-(`GetRefundCharges`), recovery holds the split transaction as `"transaction already has splits"`
-instead of marking the order `success` and silently skipping inline refunds; remove the splits in
-Monarch and sync again to redo it.
+(`GetRefundCharges`), recovery still confirms the splits, finishes any pending split metadata
+(`NeedsReview`, owner, tags), reserves the transaction, and reports an error leaving the order
+unfinalized instead of marking it `success` and silently skipping inline refunds; remove the splits in
+Monarch and sync again to redo both purchase and refunds.
 
 **Limit:** an order whose items all fall in one category is applied as a category change, not
 splits, so its transaction has `HasSplits: false`. Re-running it after a database reset re-applies
