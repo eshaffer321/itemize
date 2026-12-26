@@ -27,7 +27,7 @@ Walmart orders can show a single grand total (plus driver tip) in the order API 
   - Iterates every entry in `ledger.PaymentMethods` and keeps only positive `FinalCharges` on `CREDITCARD` payment methods. Gift cards and store credit do not appear in bank feeds and are skipped.
   - Negative `CREDITCARD` entries represent refunds and are exposed separately via `Order.GetRefundCharges()` (paired with `Order.GetRefundItems()`).
   - If `ledger.PaymentMethods` is empty: completed `IN_STORE` receipts with a single `CREDITCARD` payment method fall back to `Order.GetTotal()` (`inStoreCreditCardCharge`); all other orders return `ErrPaymentPending`, which the handler skips with `SkipReasonNotCharged` (`"not yet charged"`) unless refunds are present.
-  - If no positive credit-card charges exist (for example, fully refunded or paid entirely with gift cards), `GetFinalCharges` returns `ErrNoPositiveCharges`. When refund charges are present, the handler runs `processRefundOnlyOrder`; otherwise it falls back to `processWithOrderTotal`.
+  - If no positive credit-card charges exist (for example, fully refunded or paid entirely with gift cards), `GetFinalCharges` returns `ErrNoPositiveCharges`. When refund charges are present, the handler runs `processRefundOnlyOrder`; otherwise it returns a permanent skip (`"paid entirely with gift cards/points"`) instead of falling back to `processWithOrderTotal`.
   - Any other ledger error logs a warning and falls back to matching against `Order.GetTotal()`.
 
 ## Order Routing & Matching

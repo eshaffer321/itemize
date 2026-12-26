@@ -125,6 +125,13 @@ func (h *WalmartHandler) ProcessOrder(
 					"refunds", refundCharges)
 				return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 			}
+			h.logger.Info("Order paid entirely with gift cards/points — no bank transaction to match",
+				"order_id", order.GetID(),
+				"order_total", order.GetTotal())
+			return &ProcessResult{
+				Skipped:    true,
+				SkipReason: "paid entirely with gift cards/points",
+			}, nil
 		}
 		// For other ledger errors, fall through to regular matching using order total
 		h.logger.Warn("Failed to get ledger charges, falling back to order total",
@@ -202,13 +209,6 @@ func (h *WalmartHandler) ProcessOrder(
 			return result, nil
 		}
 		return h.handleMixedOrderRefundError(order, result, refundErr)
-	}
-	if result.Skipped && len(refundResults) > 0 {
-		result.Skipped = false
-		result.SkipReason = ""
-		result.Processed = true
-		copyPrimaryRefundToResult(result, refundResults[0])
-		result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 	}
 	return result, nil
 }
