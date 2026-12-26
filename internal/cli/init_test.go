@@ -1079,10 +1079,7 @@ type initCleanupErrStore struct {
 }
 
 func (s *initCleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
-	type activeSetter interface {
-		SetActiveRecord(context.Context, credentials.Record) error
-	}
-	if err := s.Store.(activeSetter).SetActiveRecord(ctx, rec); err != nil {
+	if err := s.Store.SetActiveRecord(ctx, rec); err != nil {
 		return err
 	}
 	return s.err

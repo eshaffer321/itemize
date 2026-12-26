@@ -23,7 +23,7 @@ func float64Ptr(v float64) *float64 { return &v }
 
 // newTestClient returns a Client wired to the given test server.
 func newTestClient(srv *httptest.Server) *Client {
-	c := NewClient("test-key")
+	c := NewClientWithBaseURL("test-key", defaultBaseURL)
 	c.baseURL = srv.URL
 	return c
 }
@@ -91,7 +91,10 @@ func TestCreateChatCompletion_Success(t *testing.T) {
 		assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
 
 		var body messagesRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		assert.Equal(t, "claude-haiku-4-5-20251001", body.Model)
 		assert.Equal(t, defaultMaxTokens, body.MaxTokens)
 
@@ -115,9 +118,15 @@ func TestCreateChatCompletion_Success(t *testing.T) {
 func TestCreateChatCompletion_PrefillsAndReassemblesJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body messagesRequest
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		// Last message must be the "{" prefill on the assistant turn.
-		require.Len(t, body.Messages, 2)
+		if !assert.Len(t, body.Messages, 2) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		assert.Equal(t, "assistant", body.Messages[1].Role)
 		assert.Equal(t, "{", body.Messages[1].Content)
 
@@ -461,13 +470,18 @@ func TestParseMessagesResponse_ExtractsJSONWhenNotPrefilled(t *testing.T) {
 func TestCreateChatCompletion_Claude5PlusWireAndFencedJSON(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]any
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&raw))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&raw)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		_, hasTemp := raw["temperature"]
 		assert.False(t, hasTemp, "Claude 5+ must omit temperature")
 
 		msgs, ok := raw["messages"].([]any)
-		require.True(t, ok)
-		require.Len(t, msgs, 1, "Claude 5+ must omit trailing assistant prefill")
+		if !assert.True(t, ok) || !assert.Len(t, msgs, 1, "Claude 5+ must omit trailing assistant prefill") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"Here is the JSON:\n`+"```json\\n{\\\"ok\\\":true}\\n```"+`"}]}`)
@@ -492,7 +506,7 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 	t.Run("Endpoint", func(t *testing.T) {
 		var nilClient *Client
 		assert.Equal(t, "", nilClient.Endpoint())
-		assert.Equal(t, "", NewClient("key").Endpoint())
+		assert.Equal(t, "", NewClientWithBaseURL("key", defaultBaseURL).Endpoint())
 		assert.Equal(t, "", NewClientWithBaseURL("key", "").Endpoint())
 		assert.Equal(t, "", NewClientWithBaseURL("key", "https://api.anthropic.com/v1/").Endpoint())
 		assert.Equal(t,
@@ -509,13 +523,13 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 		_, err := nilClient.CheckOffline()
 		require.Error(t, err)
 
-		_, err = NewClient("").CheckOffline()
+		_, err = NewClientWithBaseURL("", defaultBaseURL).CheckOffline()
 		require.Error(t, err)
 
-		_, err = NewClient("   ").CheckOffline()
+		_, err = NewClientWithBaseURL("   ", defaultBaseURL).CheckOffline()
 		require.Error(t, err)
 
-		detail, err := NewClient("sk-ant-test").CheckOffline()
+		detail, err := NewClientWithBaseURL("sk-ant-test", defaultBaseURL).CheckOffline()
 		require.NoError(t, err)
 		assert.Equal(t, "key configured (offline)", detail)
 	})

@@ -36,11 +36,6 @@ type Client struct {
 	hasLastModels bool
 }
 
-// NewClient creates a new OpenAI client targeting DefaultBaseURL.
-func NewClient(apiKey string) *Client {
-	return NewClientWithBaseURL(apiKey, DefaultBaseURL)
-}
-
 // NewClientWithBaseURL creates an OpenAI client targeting baseURL (falling back to DefaultBaseURL when empty).
 func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	trimmedURL := strings.TrimSpace(baseURL)
@@ -107,23 +102,6 @@ func (c *Client) providerName() string {
 		return c.provider
 	}
 	return "OpenAI"
-}
-
-// SetHeader attaches an optional extra HTTP header sent on every API request.
-// Empty keys/values are ignored and Authorization/Content-Type cannot be overridden.
-func (c *Client) SetHeader(key, value string) {
-	if c == nil {
-		return
-	}
-	k := strings.TrimSpace(key)
-	v := strings.TrimSpace(value)
-	if k == "" || v == "" {
-		return
-	}
-	if c.headers == nil {
-		c.headers = make(http.Header)
-	}
-	c.headers.Set(k, v)
 }
 
 // WithHeaders merges optional extra HTTP headers onto the client and returns c.

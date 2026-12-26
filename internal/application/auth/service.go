@@ -49,11 +49,8 @@ func WrapCallbackWaitError(waitCtx context.Context, err error) error {
 
 // LoginOptions configures a provider login flow.
 type LoginOptions struct {
-	Model       string
-	NoBrowser   bool
-	Timeout     time.Duration
-	OpenBrowser func(ctx context.Context, authURL string) error
-	OnPrompt    func(authURL string)
+	Model   string
+	Timeout time.Duration
 }
 
 // PendingFlow represents an initiated, in-flight authentication flow.
@@ -111,14 +108,6 @@ func authFlowTerminalInfo(af *authFlow) (bool, time.Time) {
 	return isTerm, ts
 }
 
-type activeRecordSetter interface {
-	SetActiveRecord(ctx context.Context, rec credentials.Record) error
-}
-
-type statusSnapshotReader interface {
-	StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error)
-}
-
 type providerState struct {
 	mu        sync.Mutex
 	logoutGen atomic.Uint64
@@ -165,8 +154,7 @@ func (s *Service) Store() credentials.Store {
 }
 
 // SaveActiveRecord atomically persists rec and activates its provider in the
-// underlying store. It returns an error if ctx is canceled, rec.Provider is
-// empty, or the store does not support atomic save-and-activate.
+// underlying store. It returns an error if ctx is canceled or rec.Provider is empty.
 func (s *Service) SaveActiveRecord(ctx context.Context, rec credentials.Record) error {
 	_, err := s.commitActiveRecord(ctx, rec)
 	return err
@@ -202,14 +190,6 @@ func (s *Service) SelectLocal(ctx context.Context, provider, baseURL, model stri
 	return rec.Redacted(now), err
 }
 
-func (s *Service) requireAtomicStore() (activeRecordSetter, error) {
-	atomicStore, ok := s.store.(activeRecordSetter)
-	if !ok {
-		return nil, errors.New("credential store does not support atomic save and activation")
-	}
-	return atomicStore, nil
-}
-
 func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record) (committed bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -228,11 +208,7 @@ func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = time.Now().UTC()
 	}
-	atomicStore, err := s.requireAtomicStore()
-	if err != nil {
-		return false, err
-	}
-	err = atomicStore.SetActiveRecord(ctx, rec)
+	err = s.store.SetActiveRecord(ctx, rec)
 	isCleanup := credentials.IsFallbackCleanupError(err)
 	committed = err == nil || isCleanup
 	if committed && s.logger != nil {
@@ -506,10 +482,6 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 			rec.Provider = key
 		}
 
-		if _, err := s.requireAtomicStore(); err != nil {
-			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, err)
-		}
-
 		// Commit point: transition atomically out of "pending" to "committing"
 		// and clear cancel so CancelFlow / flow.Cancel cannot abort store writes.
 		var commitAbortErr error
@@ -585,40 +557,6 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 	return flow, nil
 }
 
-// Login runs a complete interactive login flow for provider, opening the browser
-// unless NoBrowser is true while always providing the manual URL fallback prompt.
-func (s *Service) Login(ctx context.Context, provider string, opts LoginOptions) (credentials.RedactedStatus, error) {
-	flow, err := s.StartLogin(ctx, provider, opts)
-	if err != nil {
-		return credentials.RedactedStatus{}, err
-	}
-	defer func() {
-		if flow.Cancel != nil {
-			flow.Cancel()
-		}
-	}()
-
-	if flow.AuthURL != "" {
-		if !opts.NoBrowser && opts.OpenBrowser != nil {
-			if openErr := opts.OpenBrowser(ctx, flow.AuthURL); openErr != nil && s.logger != nil {
-				s.logger.Debug("browser launch failed; falling back to manual URL prompt", "error", openErr)
-			}
-		}
-		if opts.OnPrompt != nil {
-			opts.OnPrompt(flow.AuthURL)
-		}
-	}
-
-	rec, err := flow.Wait(ctx)
-	if err != nil {
-		if credentials.IsFallbackCleanupError(err) {
-			return rec.Redacted(time.Now().UTC()), err
-		}
-		return credentials.RedactedStatus{}, err
-	}
-	return rec.Redacted(time.Now().UTC()), nil
-}
-
 // CancelFlow cancels an in-flight pending login flow by ID. It returns
 // ErrFlowNotFound if the ID is unknown and ErrFlowNotCancellable if the flow is
 // already committing or in a terminal state.
@@ -652,27 +590,9 @@ func (s *Service) FlowStatus(flowID string) (FlowSnapshot, error) {
 
 // Status returns the current store metadata and all redacted stored credentials.
 func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
-	var (
-		info   credentials.StoreInfo
-		creds  []credentials.RedactedStatus
-		active string
-		err    error
-	)
-	if snapReader, ok := s.store.(statusSnapshotReader); ok {
-		info, creds, active, err = snapReader.StatusSnapshot(ctx)
-		if err != nil {
-			return AuthStatus{}, err
-		}
-	} else {
-		info = s.store.Info(ctx)
-		creds, err = s.store.List(ctx)
-		if err != nil {
-			return AuthStatus{}, err
-		}
-		active, err = s.store.GetActive(ctx)
-		if err != nil {
-			return AuthStatus{}, err
-		}
+	info, creds, active, err := s.store.StatusSnapshot(ctx)
+	if err != nil {
+		return AuthStatus{}, err
 	}
 	filtered := make([]credentials.RedactedStatus, 0, len(creds))
 	nonAIKeys := make(map[string]struct{})

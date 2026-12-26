@@ -43,13 +43,12 @@ func TestFileStore_PermissionsAndPersistence(t *testing.T) {
 	fs := NewFileStore(path)
 
 	ctx := t.Context()
-	require.NoError(t, fs.Set(ctx, Record{
+	require.NoError(t, fs.SetActiveRecord(ctx, Record{
 		Provider: ProviderOpenAI,
 		Kind:     KindAPIKey,
 		APIKey:   "sk-super-secret-value",
 		Model:    "gpt-6-luna",
 	}))
-	require.NoError(t, fs.SetActive(ctx, ProviderOpenAI))
 
 	dirInfo, err := os.Stat(dir)
 	require.NoError(t, err)
@@ -87,6 +86,18 @@ func TestFileStore_PermissionsAndPersistence(t *testing.T) {
 	assert.Equal(t, ProviderAnthropic, list[0].Provider)
 	assert.Equal(t, ProviderOpenAI, list[1].Provider)
 
+	// StatusSnapshot returns file backend metadata, sorted redacted credentials, and active provider.
+	snapInfo, snapCreds, snapActive, err := fs.StatusSnapshot(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, BackendFile, snapInfo.Backend)
+	assert.Equal(t, path, snapInfo.Path)
+	assert.Equal(t, ProviderOpenAI, snapActive)
+	require.Len(t, snapCreds, 2)
+	assert.Equal(t, ProviderAnthropic, snapCreds[0].Provider)
+	assert.True(t, snapCreds[0].HasSecret)
+	assert.Equal(t, ProviderOpenAI, snapCreds[1].Provider)
+	assert.True(t, snapCreds[1].HasSecret)
+
 	// Corrupt JSON returns error cleanly
 	require.NoError(t, os.WriteFile(path, []byte("{not-json"), 0o600))
 	_, err = fs.Get(ctx, ProviderOpenAI)
@@ -94,6 +105,8 @@ func TestFileStore_PermissionsAndPersistence(t *testing.T) {
 	_, err = fs.List(ctx)
 	assert.Error(t, err)
 	_, err = fs.GetActive(ctx)
+	assert.Error(t, err)
+	_, _, _, err = fs.StatusSnapshot(ctx)
 	assert.Error(t, err)
 }
 

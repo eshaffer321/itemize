@@ -81,38 +81,17 @@ func TestService_LoginStatusAndLogout(t *testing.T) {
 
 	assert.Equal(t, []string{"fakeoauth"}, svc.Providers())
 
-	var promptedURL string
-	browserCalled := false
-	status, err := svc.Login(t.Context(), "fakeoauth", LoginOptions{
-		Model:     "model-from-flag",
-		NoBrowser: true,
-		OpenBrowser: func(context.Context, string) error {
-			browserCalled = true
-			return nil
-		},
-		OnPrompt: func(authURL string) {
-			promptedURL = authURL
-		},
+	flow, err := svc.StartLogin(t.Context(), "fakeoauth", LoginOptions{
+		Model: "model-from-flag",
 	})
 	require.NoError(t, err)
-	assert.False(t, browserCalled, "-no-browser must skip browser launch")
-	assert.Equal(t, "https://auth.example.com/authorize?state=abc", promptedURL)
+	assert.Equal(t, "https://auth.example.com/authorize?state=abc", flow.AuthURL)
+	rec, err := flow.Wait(t.Context())
+	require.NoError(t, err)
+	status := rec.Redacted(time.Now().UTC())
 	assert.Equal(t, "fakeoauth", status.Provider)
 	assert.Equal(t, "model-from-flag", status.Model)
 	assert.True(t, status.HasSecret)
-
-	// Browser error falls back to OnPrompt.
-	promptedURL = ""
-	_, err = svc.Login(t.Context(), "fakeoauth", LoginOptions{
-		OpenBrowser: func(context.Context, string) error {
-			return errors.New("headless")
-		},
-		OnPrompt: func(authURL string) {
-			promptedURL = authURL
-		},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, "https://auth.example.com/authorize?state=abc", promptedURL)
 
 	// Status reports store info + redacted credentials + active provider.
 	st, err := svc.Status(t.Context())
@@ -136,7 +115,7 @@ func TestService_LoginStatusAndLogout(t *testing.T) {
 func TestService_UnknownProviderAndValidationError(t *testing.T) {
 	svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
 
-	_, err := svc.Login(t.Context(), "unknown", LoginOptions{})
+	_, err := svc.StartLogin(t.Context(), "unknown", LoginOptions{})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrUnknownProvider)
 
@@ -147,7 +126,7 @@ func TestService_UnknownProviderAndValidationError(t *testing.T) {
 			return errors.New("token rejected")
 		},
 	})
-	flow, err := svc.StartLogin(t.Context(), "bad", LoginOptions{NoBrowser: true})
+	flow, err := svc.StartLogin(t.Context(), "bad", LoginOptions{})
 	require.NoError(t, err)
 	_, err = flow.Wait(t.Context())
 	require.Error(t, err)
@@ -272,10 +251,6 @@ type failingActiveStore struct {
 	setActiveErr error
 }
 
-func (f *failingActiveStore) SetActive(_ context.Context, _ string) error {
-	return f.setActiveErr
-}
-
 func (f *failingActiveStore) SetActiveRecord(_ context.Context, _ credentials.Record) error {
 	return f.setActiveErr
 }
@@ -321,7 +296,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 		require.NoError(t, svc.CancelFlow(f2.ID))
 	})
 
-	t.Run("SetActive failure keeps error visible", func(t *testing.T) {
+	t.Run("SetActiveRecord failure keeps error visible", func(t *testing.T) {
 		baseStore := credentials.NewStore(credentials.StoreOptions{
 			Keyring:  credentials.NewMemoryKeyring(),
 			FilePath: filepath.Join(t.TempDir(), "creds.json"),
@@ -336,7 +311,9 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			displayName: "Rollback",
 		})
 
-		_, err := svc.Login(t.Context(), "rollbackp", LoginOptions{NoBrowser: true})
+		flow, err := svc.StartLogin(t.Context(), "rollbackp", LoginOptions{})
+		require.NoError(t, err)
+		_, err = flow.Wait(t.Context())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "active write failed")
 	})
@@ -391,7 +368,9 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 				}, nil
 			},
 		})
-		_, err := svc.Login(t.Context(), "expected", LoginOptions{NoBrowser: true})
+		flow, err := svc.StartLogin(t.Context(), "expected", LoginOptions{})
+		require.NoError(t, err)
+		_, err = flow.Wait(t.Context())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "mismatched provider")
 		_, getErr := store.Get(t.Context(), "expected")
@@ -425,44 +404,6 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.False(t, waitInvoked)
 		_, getErr := store.Get(t.Context(), "precut")
-		assert.ErrorIs(t, getErr, credentials.ErrNotFound)
-	})
-
-	t.Run("Login invokes OnPrompt even when OpenBrowser succeeds", func(t *testing.T) {
-		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
-		svc.RegisterProvider(&fakeAuthProvider{
-			name:        "prompted",
-			displayName: "Prompted",
-		})
-		var browserURL, promptedURL string
-		_, err := svc.Login(t.Context(), "prompted", LoginOptions{
-			OpenBrowser: func(_ context.Context, rawURL string) error {
-				browserURL = rawURL
-				return nil
-			},
-			OnPrompt: func(rawURL string) {
-				promptedURL = rawURL
-			},
-		})
-		require.NoError(t, err)
-		assert.NotEmpty(t, browserURL)
-		assert.Equal(t, browserURL, promptedURL)
-	})
-
-	t.Run("rejects store without atomic SetActiveRecord", func(t *testing.T) {
-		baseStore := credentials.NewStore(credentials.StoreOptions{
-			Keyring:  credentials.NewMemoryKeyring(),
-			FilePath: filepath.Join(t.TempDir(), "creds.json"),
-			GOOS:     "darwin",
-		})
-		nonAtomic := struct{ credentials.Store }{Store: baseStore}
-		svc := NewService(nonAtomic, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		svc.RegisterProvider(&fakeAuthProvider{name: "nonatomic", displayName: "NonAtomic"})
-
-		_, err := svc.Login(t.Context(), "nonatomic", LoginOptions{NoBrowser: true})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "atomic")
-		_, getErr := baseStore.Get(t.Context(), "nonatomic")
 		assert.ErrorIs(t, getErr, credentials.ErrNotFound)
 	})
 
@@ -688,7 +629,9 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 		svc := NewService(ctxAwareStore, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		svc.RegisterProvider(&fakeAuthProvider{name: "commitiso", displayName: "CommitIso"})
 
-		rec, err := svc.Login(waitCtx, "commitiso", LoginOptions{NoBrowser: true})
+		flow, err := svc.StartLogin(waitCtx, "commitiso", LoginOptions{})
+		require.NoError(t, err)
+		rec, err := flow.Wait(waitCtx)
 		require.NoError(t, err)
 		assert.Equal(t, "commitiso", rec.Provider)
 		assert.NoError(t, ctxAwareStore.seenCtxErr, "committed store write must not receive canceled caller context")
@@ -917,11 +860,7 @@ func (s *ctxCancelCheckingStore) SetActiveRecord(ctx context.Context, rec creden
 	if s.seenCtxErr != nil {
 		return s.seenCtxErr
 	}
-	return s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec)
-}
-
-type nonAtomicStore struct {
-	credentials.Store
+	return s.Store.SetActiveRecord(ctx, rec)
 }
 
 type cleanupErrStore struct {
@@ -930,7 +869,7 @@ type cleanupErrStore struct {
 }
 
 func (s *cleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
-	if err := s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec); err != nil {
+	if err := s.Store.SetActiveRecord(ctx, rec); err != nil {
 		return err
 	}
 	return s.cleanupErr
@@ -939,12 +878,11 @@ func (s *cleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.R
 func TestService_SaveActiveRecord(t *testing.T) {
 	t.Run("atomically saves and activates credential record", func(t *testing.T) {
 		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-old",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
 
 		err := svc.SaveActiveRecord(t.Context(), credentials.Record{
 			Provider: "  Anthropic ",
@@ -967,7 +905,11 @@ func TestService_SaveActiveRecord(t *testing.T) {
 
 	t.Run("canceled context leaves store untouched", func(t *testing.T) {
 		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-old",
+		}))
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
@@ -985,20 +927,11 @@ func TestService_SaveActiveRecord(t *testing.T) {
 		assert.ErrorIs(t, gErr, credentials.ErrNotFound)
 	})
 
-	t.Run("rejects empty provider and non-atomic store", func(t *testing.T) {
-		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+	t.Run("rejects empty provider", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
 		err := svc.SaveActiveRecord(t.Context(), credentials.Record{Kind: credentials.KindAPIKey, APIKey: "sk-x"})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "provider cannot be empty")
-
-		nonAtomicSvc := NewService(nonAtomicStore{Store: store}, nil)
-		err = nonAtomicSvc.SaveActiveRecord(t.Context(), credentials.Record{
-			Provider: credentials.ProviderOpenAI,
-			Kind:     credentials.KindAPIKey,
-			APIKey:   "sk-x",
-		})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "does not support atomic save")
 	})
 
 	t.Run("accepts nil context, propagates FallbackCleanupError after logging saved credential", func(t *testing.T) {
@@ -1027,7 +960,7 @@ func TestService_SaveActiveRecord(t *testing.T) {
 		_ = svc
 	})
 
-	t.Run("OAuth StartLogin and Login preserve committed record and completed state on FallbackCleanupError", func(t *testing.T) {
+	t.Run("OAuth StartLogin preserves committed record and completed state on FallbackCleanupError", func(t *testing.T) {
 		var logBuf syncSafeBuffer
 		_, store := newTestAuthService(t, credentials.NewMemoryKeyring())
 		cleanupErr := &credentials.FallbackCleanupError{
@@ -1052,11 +985,6 @@ func TestService_SaveActiveRecord(t *testing.T) {
 		snap, sErr := wrapSvc.FlowStatus(flow.ID)
 		require.NoError(t, sErr)
 		assert.Equal(t, "completed", snap.State)
-
-		status, loginErr := wrapSvc.Login(t.Context(), credentials.ProviderOpenRouter, LoginOptions{NoBrowser: true})
-		require.ErrorAs(t, loginErr, &gotCleanup)
-		assert.Equal(t, credentials.ProviderOpenRouter, status.Provider)
-		assert.True(t, status.HasSecret)
 	})
 }
 
@@ -1069,7 +997,9 @@ func TestService_IsolatesMonarchNonAICredentials(t *testing.T) {
 	})
 
 	// Seed an AI provider ("fakeoauth") and a non-AI Monarch session cookie.
-	_, err := svc.Login(ctx, "fakeoauth", LoginOptions{NoBrowser: true})
+	flow, err := svc.StartLogin(ctx, "fakeoauth", LoginOptions{})
+	require.NoError(t, err)
+	_, err = flow.Wait(ctx)
 	require.NoError(t, err)
 	require.NoError(t, store.Set(ctx, credentials.Record{
 		Provider:      credentials.ProviderMonarch,
@@ -1661,5 +1591,5 @@ type blockingSetActiveStore struct {
 func (s *blockingSetActiveStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
 	close(s.entered)
 	<-s.release
-	return s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec)
+	return s.Store.SetActiveRecord(ctx, rec)
 }

@@ -59,13 +59,12 @@ func TestRunAuthCommand_StatusStoresAndRedaction(t *testing.T) {
 			FilePath: filepath.Join(t.TempDir(), "creds.json"),
 			GOOS:     "darwin",
 		})
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-very-secret-keyring-key",
 			Model:    "gpt-6-luna",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
 
 		deps := AuthDeps{Store: store}
 		var out, errOut bytes.Buffer
@@ -305,12 +304,11 @@ func TestRunAuthCommand_StatusGeminiRedaction(t *testing.T) {
 		FilePath: filepath.Join(t.TempDir(), "creds.json"),
 		GOOS:     "darwin",
 	})
-	require.NoError(t, store.Set(t.Context(), credentials.Record{
+	require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 		Provider: credentials.ProviderGemini,
 		Kind:     credentials.KindAPIKey,
 		APIKey:   "AIza-very-secret-gemini-key",
 	}))
-	require.NoError(t, store.SetActive(t.Context(), credentials.ProviderGemini))
 
 	deps := AuthDeps{Store: store}
 	var out, errOut bytes.Buffer

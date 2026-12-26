@@ -523,12 +523,11 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-openai-store",
 		}))
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAnthropic,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-ant-store",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAnthropic))
 
 		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.NoError(t, err)
@@ -539,13 +538,12 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	t.Run("config.yaml overrides auth store", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAnthropic,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-ant-store",
 			Model:    "claude-store-model",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAnthropic))
 
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{
@@ -907,14 +905,13 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	t.Run("env/config openai or anthropic outranks chatgpt in auth store", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider:    credentials.ProviderChatGPT,
 			Kind:        credentials.KindOAuthPKCE,
 			AccessToken: "siwc-tok",
 			Scopes:      []string{"chatgpt.tokens.use.direct"},
 			Model:       "gpt-5.4-mini",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderChatGPT))
 
 		cfg := &config.Config{
 			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
@@ -1074,7 +1071,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		assert.Equal(t, "", authHeader.Load())
 	})
 
-	t.Run("stored KindLocal record activates via SetActive and follows OPENAI_MODEL > config.yaml > Record.Model", func(t *testing.T) {
+	t.Run("stored KindLocal record activates via SetActiveRecord and follows OPENAI_MODEL > config.yaml > Record.Model", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
 
@@ -1088,13 +1085,12 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1",
 			Model:    "qwen2.5:7b",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
 
 		// 1. Both LoadFromEnv default model and config.yaml's default gpt-6-luna are ignored in favor of Record.Model.
 		resStore, err := ResolveBackendWithStore(config.LoadFromEnv(), store, discardLogger())
@@ -1151,13 +1147,12 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	t.Run("stored local record never overrides explicit env or config API keys", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderLMStudio,
 			Kind:     credentials.KindLocal,
 			BaseURL:  "http://localhost:1234/v1",
 			Model:    "meta-llama-3.1-8b-instruct",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderLMStudio))
 
 		// Config API key wins over auth store.
 		resCfg, err := ResolveBackendWithStore(&config.Config{
@@ -1178,13 +1173,12 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	t.Run("stored local record with invalid BaseURL surfaces saved endpoint error without raw URL", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
 			BaseURL:  "localhost:11434/v1?secret=tok",
 			Model:    "llama3.2:latest",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
 
 		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.Error(t, err)
@@ -1519,7 +1513,11 @@ func TestSelectBackend_Gemini(t *testing.T) {
 		require.NotEmpty(t, resBothStore.Warnings)
 
 		// Active provider in store selects gemini over openrouter.
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderGemini))
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+		}))
 		resActiveStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.NoError(t, err)
 		assert.Equal(t, "gemini", resActiveStore.Backend.Info().Provider)
@@ -1778,8 +1776,7 @@ func TestResolveRecordBackend(t *testing.T) {
 			WarnWriter: io.Discard,
 			GOOS:       "darwin",
 		})
-		require.NoError(t, store.Set(t.Context(), rec))
-		require.NoError(t, store.SetActive(t.Context(), rec.Provider))
+		require.NoError(t, store.SetActiveRecord(t.Context(), rec))
 
 		directRes, err := ResolveRecordBackend(rec, discardLogger())
 		require.NoError(t, err)
@@ -1933,8 +1930,7 @@ func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
 			BaseURL:  "https://localhost:11434/tenant%2Fa/v1?profile=a",
 			Model:    "llama3.2:latest",
 		}
-		require.NoError(t, store.Set(t.Context(), saved))
-		require.NoError(t, store.SetActive(t.Context(), saved.Provider))
+		require.NoError(t, store.SetActiveRecord(t.Context(), saved))
 
 		// Verify ConnectionURL preserves escaped path & query while Endpoint() is redacted.
 		recRes, err := ResolveRecordBackend(saved, discardLogger())
@@ -2043,12 +2039,11 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 		assert.Contains(t, err.Error(), "itemize init")
 
 		// Wrong Kind in store is not treated as configured even if active.
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
 			Kind:     credentials.KindAPIKey,
 			Model:    "ignored-wrong-kind",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
 		_, err = ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.ErrorIs(t, err, ErrNoLLMConfigured)
 
@@ -2078,12 +2073,11 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	t.Run("enforces AGY_CLI_MODEL > agy_cli.model > Record.Model > default and effectiveCredentialSource", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
 			Kind:     credentials.KindCLI,
 			Model:    "store-model",
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
 
 		// 1. Store record only -> auth_store + store-model.
 		res1, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
@@ -2122,11 +2116,10 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	t.Run("env and config auto-detect win over active store agy-cli", func(t *testing.T) {
 		testenv.Isolate(t)
 		store := newStore(t)
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
+		require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
 			Kind:     credentials.KindCLI,
 		}))
-		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
 
 		resCfg, err := ResolveBackendWithStore(&config.Config{
 			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
@@ -2195,4 +2188,38 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 		assert.Contains(t, err.Error(), "redirects are not allowed")
 		assert.Zero(t, targetHits.Load(), "redirect target must never be contacted by loopback local backend")
 	})
+}
+
+func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
+	testenv.Isolate(t)
+	ctx := t.Context()
+
+	var nilSnap *storeSnapshot
+	assert.Error(t, nilSnap.SetActiveRecord(ctx, credentials.Record{Provider: credentials.ProviderOpenAI}))
+	info, creds, active, err := nilSnap.StatusSnapshot(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.StoreInfo{}, info)
+	assert.Empty(t, creds)
+	assert.Empty(t, active)
+
+	inner := credentials.NewStore(credentials.StoreOptions{
+		Keyring:    credentials.NewMemoryKeyring(),
+		FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+		WarnWriter: io.Discard,
+		GOOS:       "darwin",
+	})
+	snap := newStoreSnapshot(inner)
+	require.NoError(t, snap.SetActiveRecord(ctx, credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-snap-test",
+	}))
+
+	info, creds, active, err = snap.StatusSnapshot(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.BackendKeyring, info.Backend)
+	assert.Equal(t, credentials.ProviderOpenAI, active)
+	require.Len(t, creds, 1)
+	assert.Equal(t, credentials.ProviderOpenAI, creds[0].Provider)
+	assert.True(t, creds[0].HasSecret)
 }

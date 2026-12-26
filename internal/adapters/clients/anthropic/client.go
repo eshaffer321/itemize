@@ -41,11 +41,6 @@ type Client struct {
 	apiVersion string
 }
 
-// NewClient creates a new Anthropic client.
-func NewClient(apiKey string) *Client {
-	return NewClientWithBaseURL(apiKey, defaultBaseURL)
-}
-
 // NewClientWithBaseURL creates an Anthropic client targeting baseURL (falling back to the default Anthropic endpoint when empty).
 func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	trimmedURL := strings.TrimSpace(baseURL)

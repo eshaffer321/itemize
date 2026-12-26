@@ -465,10 +465,6 @@ func (f *FileStore) lockExclusive() (func(), error) {
 }
 
 func (f *FileStore) Delete(_ context.Context, provider string) error {
-	return f.deleteWithActivePolicy(provider, true)
-}
-
-func (f *FileStore) deleteWithActivePolicy(provider string, stampClear bool) error {
 	key := normalizeProvider(provider)
 	if key == "" {
 		if f.goos == osWindows {
@@ -481,7 +477,7 @@ func (f *FileStore) deleteWithActivePolicy(provider string, stampClear bool) err
 		return err
 	}
 	defer unlock()
-	return f.deleteWithActivePolicyUnlocked(key, stampClear, 0)
+	return f.deleteWithActivePolicyUnlocked(key, true, 0)
 }
 
 func (f *FileStore) deleteWithActivePolicyUnlocked(key string, stampClear bool, clearSeq uint64) error {
@@ -556,7 +552,7 @@ func (f *FileStore) List(_ context.Context) ([]RedactedStatus, error) {
 }
 
 func (f *FileStore) GetActive(_ context.Context) (string, error) {
-	p, _, _, err := f.getActiveMeta()
+	p, _, err := f.getActiveMeta()
 	return p, err
 }
 
@@ -586,6 +582,20 @@ func (f *FileStore) hasAIState() (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// StatusSnapshot returns the store metadata, redacted records, and active provider.
+func (f *FileStore) StatusSnapshot(_ context.Context) (StoreInfo, []RedactedStatus, string, error) {
+	records, active, _, _, err := f.statusSnapshot()
+	if err != nil {
+		return StoreInfo{}, nil, "", err
+	}
+	now := f.now().UTC()
+	creds := make([]RedactedStatus, 0, len(records))
+	for _, rec := range records {
+		creds = append(creds, rec.Redacted(now))
+	}
+	return StoreInfo{Backend: BackendFile, Path: f.path}, creds, active, nil
 }
 
 func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS time.Time, activeSeq uint64, err error) {
@@ -647,12 +657,12 @@ func (f *FileStore) snapshotFullUnlocked() (fileSnapshot, error) {
 	}, nil
 }
 
-func (f *FileStore) getActiveMeta() (string, time.Time, uint64, error) {
+func (f *FileStore) getActiveMeta() (string, uint64, error) {
 	meta, err := f.getActiveMetaFull()
 	if err != nil {
-		return "", time.Time{}, 0, err
+		return "", 0, err
 	}
-	return meta.Provider, meta.UpdatedAt, meta.Seq, nil
+	return meta.Provider, meta.Seq, nil
 }
 
 func (f *FileStore) getActiveMetaFull() (fileActiveMeta, error) {
@@ -697,85 +707,6 @@ func (f *FileStore) getActiveMetaHint() (uint64, string) {
 		return 0, ""
 	}
 	return meta.Seq, meta.WriteID
-}
-
-func (f *FileStore) SetActive(ctx context.Context, provider string) error {
-	return f.setActiveWithMeta(ctx, fileActiveMeta{Provider: provider})
-}
-
-func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) error {
-	key := normalizeProvider(meta.Provider)
-	if IsNonAIProvider(key) {
-		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
-	}
-	if meta.UpdatedAt.IsZero() {
-		meta.UpdatedAt = f.now().UTC()
-	}
-	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
-		if key != "" {
-			if existing, ok := payload.Records[key]; ok && IsNonAIRecord(existing) {
-				return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
-			}
-		}
-		if meta.Seq <= payload.ActiveSeq {
-			meta.Seq = payload.ActiveSeq + 1
-		}
-		payload.ActiveProvider = key
-		payload.ActiveUpdatedAt = meta.UpdatedAt
-		payload.ActiveSeq = meta.Seq
-		payload.ActiveWriteID = meta.WriteID
-		payload.ActiveSupersedesKeyring = meta.SupersedesKeyring
-		return nil
-	})
-}
-
-func (f *FileStore) clearActiveIfExists(ts time.Time, seq, obsFileSeq uint64, obsFileWriteID string) error {
-	if f.goos == osWindows {
-		return nil
-	}
-	if strings.TrimSpace(f.path) == "" {
-		return nil
-	}
-	pathMu := procguard.PathMutex(f.path)
-	pathMu.Lock()
-	defer pathMu.Unlock()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
-		return nil
-	}
-	unlockProc, err := procguard.LockSidecar(f.path, ensureCredsDir)
-	if err != nil {
-		return err
-	}
-	defer unlockProc()
-
-	payload, err := f.loadLocked()
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if payload.ActiveSeq != obsFileSeq || payload.ActiveWriteID != obsFileWriteID {
-		return nil
-	}
-	if normalizeProvider(payload.ActiveProvider) == "" && !payload.ActiveUpdatedAt.IsZero() && payload.ActiveSeq >= seq {
-		return nil
-	}
-	if ts.IsZero() {
-		ts = f.now().UTC()
-	}
-	if seq <= payload.ActiveSeq {
-		seq = payload.ActiveSeq + 1
-	}
-	payload.ActiveProvider = ""
-	payload.ActiveUpdatedAt = ts
-	payload.ActiveSeq = seq
-	payload.ActiveWriteID = ""
-	payload.ActiveSupersedesKeyring = false
-	return f.saveLocked(payload)
 }
 
 func (f *FileStore) loadOrEmptyLocked() (fileCredentialsPayload, error) {

@@ -227,7 +227,8 @@ type Store interface {
 	Delete(ctx context.Context, provider string) error
 	List(ctx context.Context) ([]RedactedStatus, error)
 	GetActive(ctx context.Context) (string, error)
-	SetActive(ctx context.Context, provider string) error
+	SetActiveRecord(ctx context.Context, rec Record) error
+	StatusSnapshot(ctx context.Context) (StoreInfo, []RedactedStatus, string, error)
 	BackendName() string
 	Info(ctx context.Context) StoreInfo
 	// ConfiguredFilePath returns the store's static configured file path (if any)
@@ -375,13 +376,13 @@ func (s *fallbackStore) ConfiguredFilePath() string {
 	return s.filePath
 }
 
-func (s *fallbackStore) Info(ctx context.Context) StoreInfo {
+func (s *fallbackStore) Info(_ context.Context) StoreInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.infoLocked(ctx)
+	return s.infoLocked()
 }
 
-func (s *fallbackStore) infoLocked(_ context.Context) StoreInfo {
+func (s *fallbackStore) infoLocked() StoreInfo {
 	if s.goos == osWindows {
 		if s.forceFile || s.disableKeychain || s.keyring == nil {
 			return StoreInfo{Backend: BackendUnsupported}
@@ -422,13 +423,13 @@ func (s *fallbackStore) infoFromKeyringHealthLocked(krHealthy bool) StoreInfo {
 	return StoreInfo{Backend: BackendKeyring}
 }
 
-func (s *fallbackStore) StatusSnapshot(ctx context.Context) (StoreInfo, []RedactedStatus, string, error) {
+func (s *fallbackStore) StatusSnapshot(_ context.Context) (StoreInfo, []RedactedStatus, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.shouldUseFileDirectLocked() {
 		info := s.infoFromKeyringHealthLocked(false)
-		creds, active, err := s.fileStatusSnapshotLocked(ctx)
+		creds, active, err := s.fileStatusSnapshotLocked()
 		if err != nil {
 			return StoreInfo{}, nil, "", err
 		}
@@ -437,7 +438,7 @@ func (s *fallbackStore) StatusSnapshot(ctx context.Context) (StoreInfo, []Redact
 
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
-		creds, active, err := s.fileStatusSnapshotLocked(ctx)
+		creds, active, err := s.fileStatusSnapshotLocked()
 		if err != nil {
 			return StoreInfo{}, nil, "", err
 		}
@@ -502,14 +503,14 @@ func (s *fallbackStore) StatusSnapshot(ctx context.Context) (StoreInfo, []Redact
 		}
 	}
 
-	active, err := s.resolveActiveFromFileValuesLocked(ctx, krActive, krTS, krSeq, krObsFileID, legacyActive, krActErr, fileSnap.Active, fileErr)
+	active, err := s.resolveActiveFromFileValuesLocked(krActive, krTS, krSeq, krObsFileID, legacyActive, krActErr, fileSnap.Active, fileErr)
 	if err != nil {
 		return StoreInfo{}, nil, "", err
 	}
 	return info, creds, active, nil
 }
 
-func (s *fallbackStore) fileStatusSnapshotLocked(_ context.Context) ([]RedactedStatus, string, error) {
+func (s *fallbackStore) fileStatusSnapshotLocked() ([]RedactedStatus, string, error) {
 	if s.goos == osWindows {
 		return nil, "", ErrWindowsFileFallbackUnsupported
 	}
@@ -645,25 +646,25 @@ func (s *fallbackStore) setLocked(ctx context.Context, rec Record) error {
 	rec.ObservedFileWriteID = ""
 
 	if s.shouldUseFileDirectLocked() {
-		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", ErrKeyringNotFound)
+		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", ErrKeyringNotFound)
 		return s.writeRecordToFileLocked(ctx, rec, errors.New("keyring disabled"))
 	}
 
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
-		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", lockErr)
+		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", lockErr)
 		rec.SupersedesKeyring = true
 		return s.writeRecordToFileLocked(ctx, rec, lockErr)
 	}
 	prevRaw, prevGetErr := s.keyring.Get(ServiceName, providerKeyringUser(key))
 	if prevGetErr != nil && !errors.Is(prevGetErr, ErrKeyringNotFound) {
 		unlockShared()
-		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", prevGetErr)
+		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", prevGetErr)
 		rec.SupersedesKeyring = true
 		return s.writeRecordToFileLocked(ctx, rec, prevGetErr)
 	}
 
-	nextSeq, obsFileID := s.nextWriteSeqLocked(ctx, key, prevRaw, prevGetErr)
+	nextSeq, obsFileID := s.nextWriteSeqLocked(key, prevRaw, prevGetErr)
 	rec.WriteSeq = nextSeq
 	rec.ObservedFileWriteID = obsFileID
 	encoded, err := json.Marshal(rec)
@@ -739,7 +740,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	}
 
 	if s.shouldUseFileDirectLocked() {
-		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", ErrKeyringNotFound)
+		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", ErrKeyringNotFound)
 		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, errors.New("keyring disabled"))
 	}
@@ -749,7 +750,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	}
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
-		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", lockErr)
+		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", lockErr)
 		rec.SupersedesKeyring = true
 		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		activeMeta.SupersedesKeyring = true
@@ -766,7 +767,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	if prevGetErr != nil && !errors.Is(prevGetErr, ErrKeyringNotFound) {
 		unlockShared()
 		if s.file != nil && s.goos != osWindows {
-			rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", prevGetErr)
+			rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", prevGetErr)
 			rec.SupersedesKeyring = true
 			activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 			activeMeta.SupersedesKeyring = true
@@ -780,7 +781,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	activeSeq, _, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
 	activeMeta.Seq = activeSeq
 
-	nextSeq, obsFileWriteID := s.nextWriteSeqLocked(ctx, key, prevRaw, prevGetErr)
+	nextSeq, obsFileWriteID := s.nextWriteSeqLocked(key, prevRaw, prevGetErr)
 	rec.WriteSeq = nextSeq
 	rec.ObservedFileWriteID = obsFileWriteID
 	encoded, err := json.Marshal(rec)
@@ -978,10 +979,11 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 			activeClearErr = fmt.Errorf("read active selection during delete for %q: %w", key, aErr)
 		} else if aErr == nil {
 			fileBeatsKeyring := fileActiveErr == nil && fileMeta.Provider != "" && fileMeta.Provider != key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
-			if curActive != "" && curActive != key && !fileBeatsKeyring {
+			fileDeletedWasActive := fileActiveErr == nil && fileMeta.Provider == key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
+			if curActive != "" && curActive != key && !fileBeatsKeyring && !fileDeletedWasActive {
 				keyringHasNewerOtherActive = true
 			}
-			if curActive == key {
+			if curActive == key || fileDeletedWasActive {
 				if fileBeatsKeyring {
 					// Preserve the newer file-store active provider: drop stale keyring key without stamping a clear.
 					if delActErr := s.keyring.Delete(ServiceName, keyringActiveUser); delActErr != nil && !errors.Is(delActErr, ErrKeyringNotFound) {
@@ -1179,7 +1181,7 @@ func (s *fallbackStore) getActiveLocked(ctx context.Context) (string, error) {
 		}
 	}
 	unlockShared()
-	return s.resolveActiveFromFileValuesLocked(ctx, krActive, krTS, krSeq, krObsFileID, legacyActive, krErr, fileMeta, fileErr)
+	return s.resolveActiveFromFileValuesLocked(krActive, krTS, krSeq, krObsFileID, legacyActive, krErr, fileMeta, fileErr)
 }
 
 func (s *fallbackStore) readKeyringActiveStateLocked() (krActive string, krTS time.Time, krSeq uint64, krObsFileID string, legacyActive string, krErr error) {
@@ -1194,7 +1196,7 @@ func (s *fallbackStore) readKeyringActiveStateLocked() (krActive string, krTS ti
 	return krActive, krTS, krSeq, krObsFileID, legacyActive, krErr
 }
 
-func (s *fallbackStore) resolveActiveFromFileValuesLocked(_ context.Context, krActive string, krTS time.Time, krSeq uint64, krObsFileID string, legacyActive string, krErr error, fileMeta fileActiveMeta, fileErr error) (string, error) {
+func (s *fallbackStore) resolveActiveFromFileValuesLocked(krActive string, krTS time.Time, krSeq uint64, krObsFileID string, legacyActive string, krErr error, fileMeta fileActiveMeta, fileErr error) (string, error) {
 	if krErr != nil && !errors.Is(krErr, ErrKeyringNotFound) {
 		if s.goos == osWindows {
 			return "", ErrWindowsFileFallbackUnsupported
@@ -1223,7 +1225,7 @@ func (s *fallbackStore) resolveActiveFromFileValuesLocked(_ context.Context, krA
 	return krActive, nil
 }
 
-func (s *fallbackStore) nextWriteSeqLocked(_ context.Context, key, prevRaw string, prevGetErr error) (uint64, string) {
+func (s *fallbackStore) nextWriteSeqLocked(key, prevRaw string, prevGetErr error) (uint64, string) {
 	var maxSeq uint64
 	if prevGetErr == nil && strings.TrimSpace(prevRaw) != "" {
 		var prevKR Record
@@ -1324,72 +1326,6 @@ func tombstoneMasksKeyring(tomb fileTombstone, krRec Record) bool {
 	return !tomb.DeletedAt.Before(effectiveWriteTime(krRec))
 }
 
-func (s *fallbackStore) SetActive(ctx context.Context, provider string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.setActiveLocked(ctx, provider)
-}
-
-func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) error {
-	key := normalizeProvider(provider)
-	if IsNonAIProvider(key) {
-		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
-	}
-	if key != "" {
-		if existing, _, getErr := s.getWithInfoLocked(ctx, key); getErr == nil && existing != nil && IsNonAIRecord(*existing) {
-			return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
-		}
-	}
-	ts := s.now().UTC()
-	meta := fileActiveMeta{
-		Provider:  key,
-		UpdatedAt: ts,
-		WriteID:   uuid.NewString(),
-	}
-	if s.shouldUseFileDirectLocked() {
-		meta.Seq, _, _ = s.nextActiveSeqLocked(0)
-		return s.setActiveFileLocked(ctx, meta, errors.New("keyring disabled"))
-	}
-
-	unlockShared, lockErr := s.lockKeyringShared()
-	if lockErr != nil {
-		meta.Seq, _, _ = s.nextActiveSeqLocked(0)
-		meta.SupersedesKeyring = true
-		return s.setActiveFileLocked(ctx, meta, lockErr)
-	}
-	_, _, krSeq, _, krActErr := s.loadKeyringActiveLocked()
-	krActiveUnreadable := krActErr != nil && !errors.Is(krActErr, ErrKeyringNotFound)
-	seq, obsFileSeq, obsFileActiveID := s.nextActiveSeqLocked(krSeq)
-	meta.Seq = seq
-	saveErr := s.saveKeyringActiveLocked(key, ts, seq, obsFileActiveID)
-	var idxErr error
-	if saveErr == nil && key == "" {
-		var idx keyringIndex
-		idx, idxErr = s.loadKeyringIndexLocked()
-		if idxErr == nil && normalizeProvider(idx.ActiveProvider) != "" {
-			idx.ActiveProvider = ""
-			idxErr = s.saveKeyringIndexLocked(idx)
-		}
-	}
-	unlockShared()
-
-	if saveErr != nil {
-		meta.SupersedesKeyring = krActiveUnreadable
-		return s.setActiveFileLocked(ctx, meta, saveErr)
-	}
-	if idxErr != nil {
-		return idxErr
-	}
-
-	if s.file != nil && s.goos != osWindows {
-		if key == "" {
-			return s.file.clearActiveIfExists(ts, seq, obsFileSeq, obsFileActiveID)
-		}
-		_ = s.file.clearActiveIfExists(ts, seq, obsFileSeq, obsFileActiveID)
-	}
-	return nil
-}
-
 func (s *fallbackStore) shouldUseFileDirectLocked() bool {
 	return s.forceFile || s.disableKeychain || s.keyring == nil
 }
@@ -1457,20 +1393,6 @@ func (s *fallbackStore) writeActiveRecordToFileLocked(ctx context.Context, rec R
 	if rec.HasSecret() {
 		s.emitFallbackWarningLocked(cause)
 	}
-	return nil
-}
-
-func (s *fallbackStore) setActiveFileLocked(ctx context.Context, meta fileActiveMeta, cause error) error {
-	if s.goos == osWindows {
-		return fmt.Errorf("%w: keyring error: %v", ErrWindowsFileFallbackUnsupported, cause)
-	}
-	if s.file == nil {
-		return fmt.Errorf("keyring unavailable (%w) and credentials file path could not be resolved", cause)
-	}
-	if err := s.file.setActiveWithMeta(ctx, meta); err != nil {
-		return err
-	}
-	s.usedFile = true
 	return nil
 }
 
