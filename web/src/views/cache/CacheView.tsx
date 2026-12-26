@@ -145,7 +145,7 @@ export function CacheView() {
 
   let disposed = false;
   let cacheDirty = false;
-  let suggestLoadedOnce = false;
+  let suggestDirty = true;
   let listSeq = 0;
   let listController: AbortController | undefined;
   let learnSeq = 0;
@@ -243,7 +243,7 @@ export function CacheView() {
       if (disposed || seq !== suggestSeq) {
         return;
       }
-      suggestLoadedOnce = true;
+      suggestDirty = false;
       setSuggestData(res);
     } catch (err) {
       if (disposed || seq !== suggestSeq || isAbortError(err)) {
@@ -266,7 +266,20 @@ export function CacheView() {
     }
   }
 
+  function markSuggestionsDirty() {
+    suggestDirty = true;
+    suggestController?.abort();
+    suggestController = undefined;
+    suggestSeq += 1;
+    setSuggestLoading(false);
+  }
+
   function invalidateLearnState() {
+    // Do not abort or discard an in-flight live apply: the server writes proposals
+    // sequentially without a wrapping transaction, so partial commits may already exist.
+    if (learnLoading() === "apply") {
+      return;
+    }
     learnController?.abort();
     learnController = undefined;
     learnSeq += 1;
@@ -283,6 +296,7 @@ export function CacheView() {
     return () => {
       disposed = true;
       listController?.abort();
+      // Aborting an in-flight apply on unmount cannot roll back proposals already committed.
       learnController?.abort();
       suggestController?.abort();
     };
@@ -293,7 +307,7 @@ export function CacheView() {
     if (tab === "explorer" && cacheDirty) {
       void fetchCache(appliedQuery(), appliedLimit());
     }
-    if (tab === "rules" && !suggestLoadedOnce && !suggestLoading()) {
+    if (tab === "rules" && suggestDirty && !suggestLoading()) {
       const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
       const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
       if (parsedMin.ok && parsedLimit.ok) {
@@ -356,6 +370,7 @@ export function CacheView() {
       if (disposed) {
         return;
       }
+      markSuggestionsDirty();
       setNotice(`Deleted cache entry "${key}".`, true);
       void fetchCache(appliedQuery(), appliedLimit());
     } catch (err) {
@@ -367,11 +382,13 @@ export function CacheView() {
         return;
       }
       if (err instanceof ApiError && err.status === 404) {
+        markSuggestionsDirty();
         setNotice(`Cache entry "${key}" was already removed; refreshing list.`, false);
         void fetchCache(appliedQuery(), appliedLimit());
         return;
       }
       if (err instanceof ApiError && err.status === 503) {
+        setCacheData(null);
         setCacheUnavailable(err.message);
         return;
       }
@@ -406,6 +423,7 @@ export function CacheView() {
       if (disposed) {
         return;
       }
+      markSuggestionsDirty();
       setConfirmMode({ kind: "none" });
       setPatternDraft("");
       setNotice(`Deleted ${res.deleted} cache entries matching "${pattern}".`, true);
@@ -420,6 +438,7 @@ export function CacheView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setConfirmMode({ kind: "none" });
+        setCacheData(null);
         setCacheUnavailable(err.message);
         return;
       }
@@ -443,6 +462,7 @@ export function CacheView() {
       if (disposed) {
         return;
       }
+      markSuggestionsDirty();
       setConfirmMode({ kind: "none" });
       setNotice(`Cleared ${res.cleared} cache entries.`, true);
       void fetchCache(appliedQuery(), appliedLimit());
@@ -456,6 +476,7 @@ export function CacheView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setConfirmMode({ kind: "none" });
+        setCacheData(null);
         setCacheUnavailable(err.message);
         return;
       }
@@ -559,6 +580,7 @@ export function CacheView() {
       setLearnPreview(null);
       setLearnApplied(res);
       cacheDirty = true;
+      markSuggestionsDirty();
     } catch (err) {
       if (disposed || seq !== learnSeq || isAbortError(err)) {
         return;
@@ -575,6 +597,9 @@ export function CacheView() {
         setLearnUnavailable(err.message);
         return;
       }
+      // Partial commits may already be saved on non-auth/non-503 apply failures.
+      cacheDirty = true;
+      markSuggestionsDirty();
       setLearnError(formatErrorMessage(err));
     } finally {
       if (!disposed && seq === learnSeq) {
@@ -704,6 +729,7 @@ export function CacheView() {
                   type="text"
                   class="input"
                   placeholder="Substring match (literal, case-insensitive)"
+                  disabled={bulkBusy()}
                   value={patternDraft()}
                   onInput={(e) => {
                     setPatternDraft(e.currentTarget.value);
@@ -926,8 +952,13 @@ export function CacheView() {
                 class="input tabular"
                 min={1}
                 max={MAX_LEARN_DAYS}
+                disabled={learnLoading() === "apply"}
                 value={learnDaysDraft()}
                 onInput={(e) => {
+                  if (learnLoading() === "apply") {
+                    e.currentTarget.value = learnDaysDraft();
+                    return;
+                  }
                   setLearnDaysDraft(e.currentTarget.value);
                   invalidateLearnState();
                 }}
@@ -938,8 +969,13 @@ export function CacheView() {
               <select
                 id="learn-provider-select"
                 class="select"
+                disabled={learnLoading() === "apply"}
                 value={learnProvider()}
                 onChange={(e) => {
+                  if (learnLoading() === "apply") {
+                    e.currentTarget.value = learnProvider();
+                    return;
+                  }
                   setLearnProvider(e.currentTarget.value);
                   invalidateLearnState();
                 }}
@@ -953,8 +989,13 @@ export function CacheView() {
               <input
                 id="learn-multi-item-checkbox"
                 type="checkbox"
+                disabled={learnLoading() === "apply"}
                 checked={learnIncludeMulti()}
                 onChange={(e) => {
+                  if (learnLoading() === "apply") {
+                    e.currentTarget.checked = learnIncludeMulti();
+                    return;
+                  }
                   setLearnIncludeMulti(e.currentTarget.checked);
                   invalidateLearnState();
                 }}
