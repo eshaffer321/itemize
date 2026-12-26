@@ -2055,3 +2055,176 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 		assert.Equal(t, filePath, gotInfo.Path)
 	})
 }
+
+func TestStore_DeletePreservesLegacyKeyringActivePointer(t *testing.T) {
+	if runtime.GOOS == osWindows {
+		t.Skip("POSIX file fallback is unsupported on Windows")
+	}
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	t.Run("zero-timestamp fallback active pointer does not stamp clear masking legacy keyring index active", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+		require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic"],"active_provider":"anthropic"}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+		// No keyringActiveUser entry: loadKeyringActiveLocked returns ErrKeyringNotFound.
+		require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   fallbackPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+
+		beforeActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, beforeActive)
+
+		require.NoError(t, s.Delete(ctx, ProviderOpenAI))
+
+		afterActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, afterActive, "deleting zero-timestamp fallback entry must not mask legacy keyring active provider")
+	})
+
+	t.Run("timestamped fallback active pointer that beat legacy keyring still stamps clear on delete", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+		require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic"],"active_provider":"anthropic"}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+		require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","active_updated_at":"2026-12-26T11:00:00Z","active_seq":1,"records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-new"}}}`), 0o600))
+
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   fallbackPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+
+		beforeActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, beforeActive)
+
+		require.NoError(t, s.Delete(ctx, ProviderOpenAI))
+
+		afterActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, afterActive, "deleting the newer timestamped fallback active provider should clear active selection")
+	})
+
+	t.Run("zero-timestamp fallback active pointer does not stamp clear masking legacy keyring index active with empty keyringActiveUser", func(t *testing.T) {
+		for name, rawActive := range map[string]string{
+			"empty string":          "",
+			"empty provider object": `{"provider":""}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				kr := NewMemoryKeyring()
+				fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+				require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic"],"active_provider":"anthropic"}`))
+				require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+				require.NoError(t, kr.Set(ServiceName, keyringActiveUser, rawActive))
+				require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+				s := NewStore(StoreOptions{
+					Keyring:    kr,
+					FilePath:   fallbackPath,
+					WarnWriter: io.Discard,
+					GOOS:       "linux",
+					Now:        func() time.Time { return now },
+				})
+
+				beforeActive, err := s.GetActive(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, ProviderAnthropic, beforeActive)
+
+				require.NoError(t, s.Delete(ctx, ProviderOpenAI))
+
+				afterActive, err := s.GetActive(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, ProviderAnthropic, afterActive, "deleting zero-timestamp fallback entry must not mask legacy keyring active provider")
+			})
+		}
+	})
+
+	t.Run("saveKeyringIndexLocked failure still avoids stamping clear over legacy keyring index active", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+		require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic","openai"],"active_provider":"anthropic"}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+		require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+		idxSaveErr := errors.New("index save failed")
+		s := NewStore(StoreOptions{
+			Keyring:    &failIndexAndRestoreKeyring{Keyring: kr, idxErr: idxSaveErr},
+			FilePath:   fallbackPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+
+		err := s.Delete(ctx, ProviderOpenAI)
+		require.ErrorIs(t, err, idxSaveErr)
+
+		afterActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, afterActive, "failed index save during delete must not stamp a clear masking legacy keyring active provider")
+	})
+
+	t.Run("loadKeyringIndexLocked and loadKeyringActiveLocked read failures avoid stamping clear over legacy keyring index active", func(t *testing.T) {
+		readErr := errors.New("transient keyring read failure")
+		for name, tc := range map[string]struct {
+			failUser  string
+			rawActive string
+			setActive bool
+		}{
+			"index read failure with missing keyringActiveUser": {
+				failUser: keyringIndexUser,
+			},
+			"index read failure with empty keyringActiveUser": {
+				failUser:  keyringIndexUser,
+				rawActive: "",
+				setActive: true,
+			},
+			"active read failure": {
+				failUser: keyringActiveUser,
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				kr := NewMemoryKeyring()
+				fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+				require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic"],"active_provider":"anthropic"}`))
+				require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+				if tc.setActive {
+					require.NoError(t, kr.Set(ServiceName, keyringActiveUser, tc.rawActive))
+				}
+				require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+				failing := NewStore(StoreOptions{
+					Keyring:    &failUserGetKeyring{Keyring: kr, failUser: tc.failUser, failErr: readErr},
+					FilePath:   fallbackPath,
+					WarnWriter: io.Discard,
+					GOOS:       "linux",
+					Now:        func() time.Time { return now },
+				})
+
+				err := failing.Delete(ctx, ProviderOpenAI)
+				require.ErrorIs(t, err, readErr)
+
+				recovered := NewStore(StoreOptions{
+					Keyring:    kr,
+					FilePath:   fallbackPath,
+					WarnWriter: io.Discard,
+					GOOS:       "linux",
+					Now:        func() time.Time { return now },
+				})
+				afterActive, err := recovered.GetActive(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, ProviderAnthropic, afterActive, "keyring read failure during delete must not stamp a clear masking legacy keyring active provider")
+			})
+		}
+	})
+}

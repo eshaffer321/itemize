@@ -89,8 +89,8 @@ outer:
 			}
 			parts, err := p.details(ctx, s, purchaseType)
 			if err != nil {
-				if fatal(err) {
-					return providers.FetchResult{}, err
+				if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+					return providers.FetchResult{}, fatalErr
 				}
 				// Orchestrator logs each PartialErrors entry once at Error.
 				p.logger.Warn("failed to fetch Target order details; continuing with remaining orders", "order_id", s.ID(), "error", err)
@@ -287,7 +287,18 @@ func convertSummary(s targetgo.OrderSummary, purchaseType string) *Order {
 	return buildOrder(s.ID(), kind, orderDate(s.Date()), total, total, s.Lines(), s)
 }
 
-func fatal(err error) bool {
-	return errors.Is(err, targetgo.ErrNotAuthenticated) || errors.Is(err, targetgo.ErrBlocked) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+func fatalFetchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, targetgo.ErrNotAuthenticated) || errors.Is(err, targetgo.ErrBlocked) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return err
+		}
+		return ctxErr
+	}
+	return nil
 }

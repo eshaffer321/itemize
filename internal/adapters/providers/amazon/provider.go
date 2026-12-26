@@ -4,6 +4,7 @@ package amazon
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -79,13 +80,15 @@ func isValidProfile(profile string) bool {
 
 // Provider implements the OrderProvider interface for Amazon.
 type Provider struct {
-	logger           *slog.Logger
-	rateLimit        time.Duration
-	profile          string
-	cookieFile       string
-	loadedCookieFile string
-	fingerprint      *amazongo.BrowserFingerprint
-	client           amazonClient
+	logger             *slog.Logger
+	rateLimit          time.Duration
+	profile            string
+	cookieFile         string
+	loadedCookieFile   string
+	loadedCookieDigest [sha256.Size]byte
+	hasLoadedDigest    bool
+	fingerprint        *amazongo.BrowserFingerprint
+	client             amazonClient
 }
 
 // ProviderConfig holds configuration for the Amazon provider.
@@ -321,13 +324,40 @@ func (p *Provider) getClient() (amazonClient, error) {
 		opts = append(opts, amazongo.WithCookieFile(p.cookieFile))
 	}
 
+	// Snapshot the file digest before amazongo.NewClient loads it so a concurrent
+	// connect refresh landing during or after load is never clobbered on save.
+	digest, digestErr := cookieFileDigest(cookieFile)
+	if digestErr != nil {
+		p.logger.Warn("failed to snapshot Amazon cookie file digest before load; cookie saves will be skipped",
+			slog.String("path", cookieFile),
+			slog.String("error", digestErr.Error()))
+	}
+
 	client, err := amazongo.NewClient(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Amazon client: %w", err)
 	}
 	p.loadedCookieFile = cookieFile
+	p.loadedCookieDigest = digest
+	p.hasLoadedDigest = digestErr == nil
 	p.client = client
 	return client, nil
+}
+
+func cookieFileDigest(path string) ([sha256.Size]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return [sha256.Size]byte{}, fmt.Errorf("cookie path is not a regular file: %s", path)
+	}
+	// #nosec G304 -- path is the provider's validated Amazon cookie snapshot path.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(data), nil
 }
 
 func (p *Provider) resolveBrowserFingerprint(cookieFile string) (*amazongo.BrowserFingerprint, error) {
@@ -378,9 +408,39 @@ func (p *Provider) saveCookies(client amazonClient) {
 			p.logger.Debug("skipping Amazon cookie save because cookie snapshot was removed", slog.String("path", cookiePath))
 			return
 		}
+		if p.loadedCookieFile != "" && !p.hasLoadedDigest {
+			p.logger.Warn("skipping Amazon cookie save because cookie snapshot digest is unavailable",
+				slog.String("path", cookiePath))
+			return
+		}
+		if p.hasLoadedDigest {
+			curDigest, digestErr := cookieFileDigest(cookiePath)
+			if digestErr != nil {
+				p.logger.Warn("skipping Amazon cookie save because cookie snapshot could not be verified",
+					slog.String("path", cookiePath),
+					slog.String("error", digestErr.Error()))
+				return
+			}
+			if curDigest != p.loadedCookieDigest {
+				p.logger.Info("skipping Amazon cookie save because cookie snapshot changed since load",
+					slog.String("path", cookiePath))
+				return
+			}
+		}
 	}
 	if err := client.SaveCookies(); err != nil {
 		p.logger.Warn("failed to save Amazon cookies", slog.String("error", err.Error()))
+		return
+	}
+	if cookiePath != "" && p.hasLoadedDigest {
+		if updatedDigest, digestErr := cookieFileDigest(cookiePath); digestErr == nil {
+			p.loadedCookieDigest = updatedDigest
+		} else {
+			p.logger.Warn("failed to refresh Amazon cookie file digest after save; subsequent cookie saves will be skipped",
+				slog.String("path", cookiePath),
+				slog.String("error", digestErr.Error()))
+			p.hasLoadedDigest = false
+		}
 	}
 }
 

@@ -906,6 +906,7 @@ type fakeAmazonClient struct {
 	healthChecked            bool
 	healthErr                error
 	cookiesSaved             bool
+	onSaveCookies            func()
 	saveCookiesErr           error
 	transactionFetches       map[string]int
 }
@@ -947,6 +948,9 @@ func (f *fakeAmazonClient) FetchOrder(_ context.Context, orderID string) (*amazo
 
 func (f *fakeAmazonClient) SaveCookies() error {
 	f.cookiesSaved = true
+	if f.onSaveCookies != nil {
+		f.onSaveCookies()
+	}
 	return f.saveCookiesErr
 }
 
@@ -1003,4 +1007,91 @@ func TestProvider_SaveCookiesRespectsDisconnectLeaseAndRemovedFile(t *testing.T)
 	providerRemoved.saveCookies(clientRemoved)
 	assert.False(t, clientRemoved.cookiesSaved, "saveCookies must not resurrect a cookie snapshot removed by disconnect")
 	assert.NoFileExists(t, cookieFile)
+
+	// 4. When connect refreshes the cookie file after getClient loaded the old
+	// snapshot, saveCookies must skip overwriting the newer cookies.
+	oldCookies := []*amazongo.Cookie{
+		{Name: "session-id", Value: "old-session", Domain: ".amazon.com", Path: "/"},
+		{Name: "session-token", Value: "old-token", Domain: ".amazon.com", Path: "/"},
+		{Name: "ubid-main", Value: "old-ubid", Domain: ".amazon.com", Path: "/"},
+		{Name: "at-main", Value: "old-at", Domain: ".amazon.com", Path: "/"},
+	}
+	newCookies := []*amazongo.Cookie{
+		{Name: "session-id", Value: "new-session", Domain: ".amazon.com", Path: "/"},
+		{Name: "session-token", Value: "new-token", Domain: ".amazon.com", Path: "/"},
+		{Name: "ubid-main", Value: "new-ubid", Domain: ".amazon.com", Path: "/"},
+		{Name: "at-main", Value: "new-at", Domain: ".amazon.com", Path: "/"},
+	}
+	writeAmazonCookieFile(t, cookieFile, oldCookies)
+	providerLoaded := NewProvider(nil, &ProviderConfig{CookieFile: cookieFile})
+	loadedClient, err := providerLoaded.getClient()
+	require.NoError(t, err)
+
+	// Simulate concurrent `itemize connect amazon` replacing cookies.json on disk.
+	writeAmazonCookieFile(t, cookieFile, newCookies)
+	refreshedBytes, err := os.ReadFile(cookieFile)
+	require.NoError(t, err)
+
+	providerLoaded.saveCookies(loadedClient)
+	afterBytes, err := os.ReadFile(cookieFile)
+	require.NoError(t, err)
+	assert.Equal(t, refreshedBytes, afterBytes, "saveCookies must not clobber cookies refreshed on disk since load")
+
+	// 5. When SaveCookies rotates cookies on disk, saveCookies refreshes its
+	// recorded digest so a second save succeeds, while a subsequent external
+	// edit is skipped.
+	providerUnchanged := NewProvider(nil, &ProviderConfig{CookieFile: cookieFile})
+	_, err = providerUnchanged.getClient()
+	require.NoError(t, err)
+	selfRotated := append(append([]*amazongo.Cookie(nil), newCookies...), &amazongo.Cookie{
+		Name: "x-main", Value: "rotated-by-save", Domain: ".amazon.com", Path: "/",
+	})
+	fakeSaved := &fakeAmazonClient{
+		onSaveCookies: func() {
+			writeAmazonCookieFile(t, cookieFile, selfRotated)
+		},
+	}
+	providerUnchanged.saveCookies(fakeSaved)
+	assert.True(t, fakeSaved.cookiesSaved)
+	fakeSaved2 := &fakeAmazonClient{}
+	providerUnchanged.saveCookies(fakeSaved2)
+	assert.True(t, fakeSaved2.cookiesSaved, "second save must succeed after digest is refreshed on first save")
+
+	// External update after save must invalidate the refreshed digest and skip saving.
+	writeAmazonCookieFile(t, cookieFile, oldCookies)
+	fakeExternal := &fakeAmazonClient{}
+	providerUnchanged.saveCookies(fakeExternal)
+	assert.False(t, fakeExternal.cookiesSaved, "external edit after refreshed digest must skip saving")
+
+	// 6. Pre-load digest failure (symlinked cookie file) fails closed and skips SaveCookies.
+	symDir := t.TempDir()
+	realCookie := filepath.Join(symDir, "real.json")
+	symCookie := filepath.Join(symDir, "cookies-sym.json")
+	writeAmazonCookieFile(t, realCookie, newCookies)
+	require.NoError(t, os.Symlink(realCookie, symCookie))
+	providerSym := NewProvider(nil, &ProviderConfig{CookieFile: symCookie})
+	_, err = providerSym.getClient()
+	require.NoError(t, err)
+	fakeSym := &fakeAmazonClient{}
+	providerSym.saveCookies(fakeSym)
+	assert.False(t, fakeSym.cookiesSaved, "pre-load cookieFileDigest failure must skip SaveCookies")
+
+	// 7. Post-save re-hash failure fails closed and skips subsequent SaveCookies.
+	rehashCookie := filepath.Join(t.TempDir(), "cookies-rehash.json")
+	writeAmazonCookieFile(t, rehashCookie, newCookies)
+	providerRehash := NewProvider(nil, &ProviderConfig{CookieFile: rehashCookie})
+	_, err = providerRehash.getClient()
+	require.NoError(t, err)
+	fakeRehash1 := &fakeAmazonClient{
+		onSaveCookies: func() {
+			// Replace regular file with symlink so post-save cookieFileDigest fails.
+			require.NoError(t, os.Remove(rehashCookie))
+			require.NoError(t, os.Symlink(realCookie, rehashCookie))
+		},
+	}
+	providerRehash.saveCookies(fakeRehash1)
+	assert.True(t, fakeRehash1.cookiesSaved)
+	fakeRehash2 := &fakeAmazonClient{}
+	providerRehash.saveCookies(fakeRehash2)
+	assert.False(t, fakeRehash2.cookiesSaved, "post-save re-hash failure must skip subsequent SaveCookies")
 }
