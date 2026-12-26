@@ -3122,9 +3122,9 @@ func TestProvider_FetchOrders_ReceiptDetailFailures(t *testing.T) {
 		assert.Empty(t, res.PartialErrors)
 	})
 
-	t.Run("all detail fetches fail but online orders remain keeps them with partial errors", func(t *testing.T) {
+	t.Run("all detail fetches fail but online orders remain keeps them with one partial error per receipt", func(t *testing.T) {
 		client := &fakeCostcoClient{
-			receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("FAIL_1")}},
+			receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("FAIL_1"), receipt("FAIL_2")}},
 			online:   online,
 		}
 		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
@@ -3133,9 +3133,23 @@ func TestProvider_FetchOrders_ReceiptDetailFailures(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, res.Orders, 1)
 		assert.Equal(t, "ONLINE_1", res.Orders[0].GetID())
-		require.Len(t, res.PartialErrors, 1)
+		require.Len(t, res.PartialErrors, 2)
 		assert.ErrorIs(t, res.PartialErrors[0], assert.AnError)
 		assert.Contains(t, res.PartialErrors[0].Error(), "FAIL_1")
+		assert.ErrorIs(t, res.PartialErrors[1], assert.AnError)
+		assert.Contains(t, res.PartialErrors[1].Error(), "FAIL_2")
+	})
+
+	t.Run("receipts listing failure with online success and no orders stays a partial error", func(t *testing.T) {
+		client := &fakeCostcoClient{receiptsErr: assert.AnError}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Empty(t, res.Orders)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], assert.AnError)
+		assert.Contains(t, res.PartialErrors[0].Error(), "failed to get receipts")
 	})
 
 	t.Run("detail auth error fails fast without requesting later receipts", func(t *testing.T) {

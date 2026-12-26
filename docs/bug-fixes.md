@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Costco receipt detail failures were logged and dropped, and auth errors kept looping
+
+**Description** A failed `GetReceiptDetail` call only logged a warning: the receipt fell back to an empty summary order and the failure never reached `FetchResult.PartialErrors`. Auth errors during receipt detail fetches kept looping over the remaining receipts, and an auth error from the receipts listing was reported as a partial error even when online orders succeeded.
+
+**Regression tests** `TestProvider_FetchOrders_ReceiptDetailFailures` in `internal/adapters/providers/costco/provider_test.go` (one failed detail fetch, all failed with no usable orders, all failed with online orders kept, detail auth error, receipts auth error).
+
+**Fix** `fetchReceipts` skips receipts whose detail fetch failed, records a barcode-specific partial error per miss, returns a fatal `receiptDetailsFailedError` when no receipt orders remain, and fails fast on receipt detail or listing auth errors. `FetchOrders` keeps usable orders from the other source and reports each missed receipt separately.
+
+**Reference** Branch `fix/costco-receipt-detail-failures`.
+
+---
+
 ### 2026-12-26: CLI help overstated `-dry-run` isolation and `-order-id` support, and `walmart -order-id` failed late
 
 **Description** Top-level and shared provider help described `-dry-run` as `"Run without making changes"` even though dry runs persist dry-run state and category cache entries in local SQLite, and offered `-order-id` without noting that Walmart always rejects it and Costco supports warehouse receipt barcodes only. Passing `-order-id` to `itemize walmart` also ran config loading and Monarch preflight before failing at runtime with exit code `1` (including whitespace-only values).

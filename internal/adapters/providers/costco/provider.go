@@ -214,6 +214,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	}
 
 	receipts, receiptPartialErrors, receiptsErr := p.fetchReceipts(ctx, client, opts)
+	receiptDetailsFailed := false
 	if receiptsErr != nil {
 		if IsAuthError(receiptsErr) || errors.Is(receiptsErr, context.Canceled) {
 			return providers.FetchResult{}, receiptsErr
@@ -224,7 +225,13 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			}
 			return providers.FetchResult{}, ctxErr
 		}
-		result.PartialErrors = append(result.PartialErrors, receiptsErr)
+		var detailErr *receiptDetailsFailedError
+		if errors.As(receiptsErr, &detailErr) {
+			receiptDetailsFailed = true
+			result.PartialErrors = append(result.PartialErrors, detailErr.errs...)
+		} else {
+			result.PartialErrors = append(result.PartialErrors, receiptsErr)
+		}
 	} else {
 		result.Orders = append(result.Orders, receipts...)
 		result.PartialErrors = append(result.PartialErrors, receiptPartialErrors...)
@@ -233,7 +240,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	if onlineErr != nil && receiptsErr != nil && len(onlineOrders) == 0 {
 		return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
 	}
-	if len(result.Orders) == 0 && receiptsErr != nil {
+	if receiptDetailsFailed && len(result.Orders) == 0 {
 		return providers.FetchResult{}, errors.Join(result.PartialErrors...)
 	}
 
@@ -392,11 +399,6 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 				if IsAuthError(err) {
 					return orders, partialErrors, fmt.Errorf("failed to get receipt details for %s: %w", receipt.TransactionBarcode, err)
 				}
-				p.log().Warn("failed to get receipt details",
-					slog.String("barcode", receipt.TransactionBarcode),
-					slog.String("documentType", receipt.DocumentType),
-					slog.String("error", err.Error()),
-				)
 				partialErrors = append(partialErrors, fmt.Errorf("costco receipt %s details: %w", receipt.TransactionBarcode, err))
 				continue
 			} else if fullReceipt != nil {
@@ -426,10 +428,25 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 	}
 
 	if len(orders) == 0 && len(partialErrors) > 0 {
-		return nil, partialErrors, fmt.Errorf("failed to fetch any Costco receipt details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+		return nil, partialErrors, &receiptDetailsFailedError{errs: partialErrors}
 	}
 
 	return orders, partialErrors, nil
+}
+
+// receiptDetailsFailedError reports that every requested receipt detail fetch
+// failed, so no receipt order could be built. errs holds one error per failed
+// receipt so callers can report each missed receipt.
+type receiptDetailsFailedError struct {
+	errs []error
+}
+
+func (e *receiptDetailsFailedError) Error() string {
+	return fmt.Sprintf("failed to fetch any Costco receipt details (%d failed): %v", len(e.errs), errors.Join(e.errs...))
+}
+
+func (e *receiptDetailsFailedError) Unwrap() []error {
+	return e.errs
 }
 
 // GetOrderDetails fetches detailed information for a specific order
