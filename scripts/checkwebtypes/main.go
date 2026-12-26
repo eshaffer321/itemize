@@ -316,21 +316,24 @@ func exportRawIndexBlobs(repoDir string, entries map[string]indexEntry, snapshot
 		return fmt.Errorf("start git cat-file --batch: %w", err)
 	}
 	waited := false
-	defer func() {
+	stopChild := func() {
 		if !waited {
+			waited = true
 			_ = stdoutPipe.Close()
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
 			_ = cmd.Wait()
 		}
-	}()
+	}
+	defer stopChild()
 
 	reader := bufio.NewReader(stdoutPipe)
 	cleanSnapshot := filepath.Clean(snapshotDir)
 	for _, relPath := range paths {
 		content, err := readBatchBlob(reader, relPath)
 		if err != nil {
+			stopChild()
 			return fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderrBuf.String()))
 		}
 		dst, err := safeSnapshotPath(cleanSnapshot, relPath)
