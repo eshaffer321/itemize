@@ -641,7 +641,7 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 }
 
 func TestClient_ExtraHeaders(t *testing.T) {
-	t.Run("SetHeader and WithHeaders attach custom headers on chat and health checks without clobbering auth", func(t *testing.T) {
+	t.Run("WithHeaders attaches custom headers on chat and health checks without clobbering auth", func(t *testing.T) {
 		var (
 			mu          sync.Mutex
 			seenHeaders []http.Header

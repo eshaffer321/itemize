@@ -300,7 +300,7 @@ func TestDefaultStore_EnvOverridesAndProcessOnceWarning(t *testing.T) {
 	assert.ErrorIs(t, krErr, ErrKeyringNotFound)
 }
 
-func TestStore_FallbackDeleteAndSetActive(t *testing.T) {
+func TestStore_FallbackDeleteAndSetActiveRecord(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file fallback is unsupported on Windows")
 	}
@@ -540,7 +540,7 @@ func TestStore_PerProviderFallbackNewerFileWinsAndDeletePreservesKeyringError(t 
 	assert.Equal(t, ProviderOpenAI, list[1].Provider)
 	assert.True(t, list[1].UpdatedAt.Equal(tNew), "List merge must reflect newer fallback UpdatedAt")
 
-	// Deleting the active provider clears active across keyring, legacy index, and existing fallback file.
+	// Deleting the active provider clears active selection.
 	// Use Gemini so OpenAI remains present in keyring for the delete-error check below.
 	require.NoError(t, s2.SetActiveRecord(ctx, Record{Provider: ProviderGemini, Kind: KindAPIKey, APIKey: "sk-clear-me"}))
 	require.NoError(t, s2.Delete(ctx, ProviderGemini))
@@ -1176,7 +1176,13 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		require.NoError(t, err)
 		assert.Equal(t, ProviderAnthropic, active)
 
-		// 3) Keyring recovers and sets OpenAI at the exact same timestamp -> OpenAI supersedes file.
+		// 3) Delete(Anthropic) clears active at the exact same timestamp -> cleared.
+		require.NoError(t, s.Delete(ctx, ProviderAnthropic))
+		active, err = s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, active)
+
+		// 4) Keyring recovers and sets OpenAI at the exact same timestamp -> OpenAI supersedes file.
 		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open-2"}))
 		active, err = s.GetActive(ctx)
 		require.NoError(t, err)
