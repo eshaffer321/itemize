@@ -602,6 +602,7 @@ export interface ItemResponse {
   quantity: number /* float64 */;
   unit_price: number /* float64 */;
   total_price: number /* float64 */;
+  sku?: string;
   category?: string;
   category_id?: string;
   source?: string;
@@ -638,6 +639,7 @@ export interface ItemSearchResultResponse {
   order_date: string;
   item_name: string;
   item_price: number /* float64 */;
+  sku?: string;
   category?: string;
 }
 /**
