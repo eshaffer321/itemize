@@ -391,12 +391,12 @@ func TestOrder_GetItemsForChargeUsesLineTotalsForShipmentMatching(t *testing.T) 
 		Subtotal: 100,
 		Tax:      6,
 		Items: []*ParsedOrderItem{
-			{Name: "Pair", Price: 80, Quantity: 2},
-			{Name: "Single", Price: 20, Quantity: 1},
+			{Name: "Pair", Price: 80, Quantity: 2, SKU: "B0PAIR0001"},
+			{Name: "Single", Price: 20, Quantity: 1, SKU: "B0SING0002"},
 		},
 		Shipments: []*ParsedShipment{
-			{Items: []*ParsedOrderItem{{Name: "Pair", Price: 80, Quantity: 2}}},
-			{Items: []*ParsedOrderItem{{Name: "Single", Price: 20, Quantity: 1}}},
+			{Items: []*ParsedOrderItem{{Name: "Pair", Price: 80, Quantity: 2, SKU: "B0PAIR0001"}}},
+			{Items: []*ParsedOrderItem{{Name: "Single", Price: 20, Quantity: 1, SKU: "B0SING0002"}}},
 		},
 	}, nil)
 
@@ -406,6 +406,7 @@ func TestOrder_GetItemsForChargeUsesLineTotalsForShipmentMatching(t *testing.T) 
 	assert.Equal(t, "Pair", items[0].GetName())
 	assert.Equal(t, 80.0, items[0].GetPrice())
 	assert.Equal(t, 2.0, items[0].GetQuantity())
+	assert.Equal(t, "B0PAIR0001", items[0].GetSKU())
 }
 
 func TestOrder_GetFinalChargeDates_AlignedWithCharges(t *testing.T) {

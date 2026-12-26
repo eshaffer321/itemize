@@ -1198,8 +1198,9 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 			p.order_id,
 			p.provider,
 			COALESCE(date(p.order_date), '') as order_date,
-			json_extract(item.value, '$.name') as item_name,
+			COALESCE(json_extract(item.value, '$.name'), '') as item_name,
 			COALESCE(json_extract(item.value, '$.total_price'), 0) as item_price,
+			json_extract(item.value, '$.sku') as sku,
 			json_extract(item.value, '$.category') as category
 		FROM processing_records p,
 		     json_each(CASE
@@ -1211,13 +1212,16 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 		  AND p.items_json != ''
 		  AND p.items_json != 'null'
 		  AND item.type = 'object'
-		  AND json_extract(item.value, '$.name') LIKE ? ESCAPE '\'
+		  AND (
+		      COALESCE(json_extract(item.value, '$.name'), '') LIKE ? ESCAPE '\'
+		      OR COALESCE(json_extract(item.value, '$.sku'), '') LIKE ? ESCAPE '\'
+		  )
 		ORDER BY p.order_date DESC
 		LIMIT ?
 	`
 
 	searchPattern := "%" + escapeLikePattern(query) + "%"
-	rows, err := s.db.Query(sqlQuery, searchPattern, limit)
+	rows, err := s.db.Query(sqlQuery, searchPattern, searchPattern, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1226,6 +1230,7 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 	var results []ItemSearchResult
 	for rows.Next() {
 		var r ItemSearchResult
+		var sku sql.NullString
 		var category sql.NullString
 		err := rows.Scan(
 			&r.OrderID,
@@ -1233,10 +1238,14 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 			&r.OrderDate,
 			&r.ItemName,
 			&r.ItemPrice,
+			&sku,
 			&category,
 		)
 		if err != nil {
 			return nil, err
+		}
+		if sku.Valid {
+			r.SKU = sku.String
 		}
 		if category.Valid {
 			r.Category = category.String

@@ -1424,13 +1424,12 @@ type syncTestItem struct {
 	price float64
 }
 
-func (i syncTestItem) GetName() string        { return i.name }
-func (i syncTestItem) GetPrice() float64      { return i.price }
-func (i syncTestItem) GetQuantity() float64   { return 1 }
-func (i syncTestItem) GetUnitPrice() float64  { return i.price }
-func (i syncTestItem) GetDescription() string { return "" }
-func (i syncTestItem) GetSKU() string         { return "" }
-func (i syncTestItem) GetCategory() string    { return "" }
+func (i syncTestItem) GetName() string       { return i.name }
+func (i syncTestItem) GetPrice() float64     { return i.price }
+func (i syncTestItem) GetQuantity() float64  { return 1 }
+func (i syncTestItem) GetUnitPrice() float64 { return i.price }
+func (i syncTestItem) GetSKU() string        { return "" }
+func (i syncTestItem) GetCategory() string   { return "" }
 
 type syncTestOrder struct {
 	id           string

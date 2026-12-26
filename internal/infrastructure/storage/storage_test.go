@@ -1206,6 +1206,46 @@ func TestStorage_SearchItems_AdversarialJSONAndWildcards(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, results)
 	})
+
+	t.Run("persists and searches item SKU alongside legacy rows without SKU", func(t *testing.T) {
+		rec := &ProcessingRecord{
+			OrderID:    "SKU-ORDER-1",
+			Provider:   "amazon",
+			OrderDate:  time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+			OrderTotal: 29.99,
+			Status:     "success",
+			Items: []OrderItem{
+				{Name: "USB-C Cable", Quantity: 1, UnitPrice: 19.99, TotalPrice: 19.99, SKU: "B0EXAMPLE1", Category: "Electronics"},
+				{Name: "Legacy Item", Quantity: 1, UnitPrice: 10.00, TotalPrice: 10.00, Category: "Household"},
+			},
+			Splits: []SplitDetail{
+				{
+					CategoryID:   "cat-elec",
+					CategoryName: "Electronics",
+					Amount:       -19.99,
+					Items:        []OrderItem{{Name: "USB-C Cable", Quantity: 1, UnitPrice: 19.99, TotalPrice: 19.99, SKU: "B0EXAMPLE1"}},
+				},
+			},
+		}
+		require.NoError(t, store.SaveRecord(rec))
+
+		loaded, err := store.GetRecord("SKU-ORDER-1")
+		require.NoError(t, err)
+		require.NotNil(t, loaded)
+		require.Len(t, loaded.Items, 2)
+		assert.Equal(t, "B0EXAMPLE1", loaded.Items[0].SKU)
+		assert.Empty(t, loaded.Items[1].SKU)
+		require.Len(t, loaded.Splits, 1)
+		require.Len(t, loaded.Splits[0].Items, 1)
+		assert.Equal(t, "B0EXAMPLE1", loaded.Splits[0].Items[0].SKU)
+
+		bySKU, err := store.SearchItems("b0example1", 10)
+		require.NoError(t, err)
+		require.Len(t, bySKU, 1)
+		assert.Equal(t, "SKU-ORDER-1", bySKU[0].OrderID)
+		assert.Equal(t, "USB-C Cable", bySKU[0].ItemName)
+		assert.Equal(t, "B0EXAMPLE1", bySKU[0].SKU)
+	})
 }
 
 func TestMockRepository_SearchItems_WhitespaceQuery(t *testing.T) {

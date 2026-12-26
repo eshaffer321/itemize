@@ -143,13 +143,12 @@ type refundOrderItem struct {
 	price float64
 }
 
-func (i refundOrderItem) GetName() string        { return i.item.Name }
-func (i refundOrderItem) GetPrice() float64      { return i.price }
-func (i refundOrderItem) GetQuantity() float64   { return 1 }
-func (i refundOrderItem) GetUnitPrice() float64  { return i.price }
-func (i refundOrderItem) GetDescription() string { return "" }
-func (i refundOrderItem) GetSKU() string         { return i.item.ASIN }
-func (i refundOrderItem) GetCategory() string    { return "" }
+func (i refundOrderItem) GetName() string       { return i.item.Name }
+func (i refundOrderItem) GetPrice() float64     { return i.price }
+func (i refundOrderItem) GetQuantity() float64  { return 1 }
+func (i refundOrderItem) GetUnitPrice() float64 { return i.price }
+func (i refundOrderItem) GetSKU() string        { return i.item.ASIN }
+func (i refundOrderItem) GetCategory() string   { return "" }
 
 type returnHistoryClient struct {
 	httpClient  *http.Client

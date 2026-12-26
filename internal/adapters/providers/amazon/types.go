@@ -28,6 +28,7 @@ type ParsedOrderItem struct {
 	Name     string
 	Price    float64
 	Quantity int
+	SKU      string
 }
 
 // ParsedTransaction is the internal representation of a transaction.

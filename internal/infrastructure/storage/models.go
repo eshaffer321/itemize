@@ -89,6 +89,7 @@ type OrderItem struct {
 	Quantity    float64 `json:"quantity"`
 	UnitPrice   float64 `json:"unit_price"`
 	TotalPrice  float64 `json:"total_price"`
+	SKU         string  `json:"sku,omitempty"`
 	Category    string  `json:"category,omitempty"`
 	CategoryID  string  `json:"category_id,omitempty"`
 	Source      string  `json:"source,omitempty"`

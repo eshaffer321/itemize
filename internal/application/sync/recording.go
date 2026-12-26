@@ -2,6 +2,7 @@ package sync
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -24,6 +25,7 @@ func convertOrderItems(items []providers.OrderItem) []storage.OrderItem {
 			Quantity:   item.GetQuantity(),
 			UnitPrice:  item.GetUnitPrice(),
 			TotalPrice: item.GetPrice(),
+			SKU:        strings.TrimSpace(item.GetSKU()),
 			Category:   item.GetCategory(),
 		}
 	}
@@ -105,6 +107,7 @@ func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.
 				Quantity:   qty,
 				UnitPrice:  item.Price / qty,
 				TotalPrice: item.Price,
+				SKU:        strings.TrimSpace(item.SKU),
 				Category:   item.RetailerCategory,
 			})
 			if cat.CategoryName != "" {

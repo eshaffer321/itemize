@@ -208,14 +208,6 @@ func (i *OrderItem) GetUnitPrice() float64 {
 	return 0.0
 }
 
-// GetDescription returns the item description
-func (i *OrderItem) GetDescription() string {
-	if i.item.ProductInfo != nil {
-		return i.item.ProductInfo.Name // Walmart doesn't separate name/description
-	}
-	return ""
-}
-
 // GetSKU returns the item SKU
 func (i *OrderItem) GetSKU() string {
 	if i.item.ProductInfo != nil {

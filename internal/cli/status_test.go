@@ -356,11 +356,11 @@ func TestOrderDetailView_StatusAndHistory(t *testing.T) {
 		Status:            "success",
 		MonarchNotes:      "Walmart order WM-DETAIL-1",
 		Items: []storage.OrderItem{
-			{Name: "Whole Milk", Quantity: 1, TotalPrice: 4.50, Category: "Groceries", Source: "cache"},
+			{Name: "Whole Milk", SKU: "WM-MILK-001", Quantity: 1, TotalPrice: 4.50, Category: "Groceries", Source: "cache"},
 			{Name: "Paper Towels", Quantity: 2, TotalPrice: 34.00, Category: "Household", Source: "llm"},
 		},
 		Splits: []storage.SplitDetail{
-			{CategoryID: "cat_groc", CategoryName: "Groceries", Amount: -5.00, Items: []storage.OrderItem{{Name: "Whole Milk"}}, Notes: "Whole Milk"},
+			{CategoryID: "cat_groc", CategoryName: "Groceries", Amount: -5.00, Items: []storage.OrderItem{{Name: "Whole Milk", SKU: "WM-MILK-001"}}, Notes: "Whole Milk"},
 			{CategoryID: "cat_home", CategoryName: "Household", Amount: -37.50, Items: []storage.OrderItem{{Name: "Paper Towels"}}, Notes: "Paper Towels"},
 		},
 	}))
@@ -389,18 +389,33 @@ func TestOrderDetailView_StatusAndHistory(t *testing.T) {
 	assert.Contains(t, got, "Attempt History")
 	assert.Contains(t, got, "transaction not posted yet")
 
-	// JSON detail via history <order-id> -json
-	out.Reset()
-	require.NoError(t, RunHistoryCommand(store, HistoryFlags{OrderID: "WM-DETAIL-1", JSON: true}, &out))
-	var detail OrderDetailReport
-	require.NoError(t, json.Unmarshal(out.Bytes(), &detail))
-	require.NotNil(t, detail.Order)
-	assert.Equal(t, "WM-DETAIL-1", detail.Order.OrderID)
-	require.Len(t, detail.Transactions, 1)
-	assert.Equal(t, "txn-100", detail.Transactions[0].TransactionID)
-	require.Len(t, detail.Attempts, 2)
-	assert.Equal(t, "failed", detail.Attempts[0].Status)
-	assert.Equal(t, "success", detail.Attempts[1].Status)
+	// JSON detail via history <order-id> -json and status <order-id> -json
+	for _, runJSON := range []func(*bytes.Buffer) error{
+		func(buf *bytes.Buffer) error {
+			return RunHistoryCommand(store, HistoryFlags{OrderID: "WM-DETAIL-1", JSON: true}, buf)
+		},
+		func(buf *bytes.Buffer) error {
+			return RunStatusCommand(store, StatusFlags{OrderID: "WM-DETAIL-1", JSON: true}, buf)
+		},
+	} {
+		out.Reset()
+		require.NoError(t, runJSON(&out))
+		var detail OrderDetailReport
+		require.NoError(t, json.Unmarshal(out.Bytes(), &detail))
+		require.NotNil(t, detail.Order)
+		assert.Equal(t, "WM-DETAIL-1", detail.Order.OrderID)
+		require.Len(t, detail.Order.Items, 2)
+		assert.Equal(t, "WM-MILK-001", detail.Order.Items[0].SKU)
+		assert.Empty(t, detail.Order.Items[1].SKU)
+		require.Len(t, detail.Order.Splits, 2)
+		require.Len(t, detail.Order.Splits[0].Items, 1)
+		assert.Equal(t, "WM-MILK-001", detail.Order.Splits[0].Items[0].SKU)
+		require.Len(t, detail.Transactions, 1)
+		assert.Equal(t, "txn-100", detail.Transactions[0].TransactionID)
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, "failed", detail.Attempts[0].Status)
+		assert.Equal(t, "success", detail.Attempts[1].Status)
+	}
 
 	// Not found returns error
 	err := RunHistoryCommand(store, HistoryFlags{OrderID: "DOES-NOT-EXIST"}, &out)

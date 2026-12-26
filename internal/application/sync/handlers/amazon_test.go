@@ -69,15 +69,15 @@ func (m *mockAmazonOrder) GetItemsForCharge(_ float64) []providers.OrderItem {
 type mockItem struct {
 	name  string
 	price float64
+	sku   string
 }
 
-func (m *mockItem) GetName() string        { return m.name }
-func (m *mockItem) GetPrice() float64      { return m.price }
-func (m *mockItem) GetQuantity() float64   { return 1 }
-func (m *mockItem) GetUnitPrice() float64  { return m.price }
-func (m *mockItem) GetDescription() string { return "" }
-func (m *mockItem) GetSKU() string         { return "" }
-func (m *mockItem) GetCategory() string    { return "" }
+func (m *mockItem) GetName() string       { return m.name }
+func (m *mockItem) GetPrice() float64     { return m.price }
+func (m *mockItem) GetQuantity() float64  { return 1 }
+func (m *mockItem) GetUnitPrice() float64 { return m.price }
+func (m *mockItem) GetSKU() string        { return m.sku }
+func (m *mockItem) GetCategory() string   { return "" }
 
 // mockConsolidator implements TransactionConsolidator
 type mockConsolidator struct {
@@ -1085,15 +1085,27 @@ func TestAllocatedItem(t *testing.T) {
 	item := &allocatedItem{
 		name:  "Test Item",
 		price: 42.50,
+		sku:   "B0ALLOC001",
 	}
 
 	assert.Equal(t, "Test Item", item.GetName())
 	assert.Equal(t, 42.50, item.GetPrice())
 	assert.Equal(t, 1.0, item.GetQuantity())
 	assert.Equal(t, 42.50, item.GetUnitPrice())
-	assert.Empty(t, item.GetDescription())
-	assert.Empty(t, item.GetSKU())
+	assert.Equal(t, "B0ALLOC001", item.GetSKU())
 	assert.Empty(t, item.GetCategory())
+
+	allocOrder := &allocatedAmazonOrder{
+		allocations: []allocator.Allocation{
+			{Name: "Test Item", AllocatedCost: 42.50},
+		},
+		baseItems: []providers.OrderItem{
+			&mockItem{name: "Test Item", price: 40.00, sku: "B0BASE0001"},
+		},
+	}
+	gotItems := allocOrder.GetItems()
+	require.Len(t, gotItems, 1)
+	assert.Equal(t, "B0BASE0001", gotItems[0].GetSKU())
 }
 
 type fixedCategorizer struct {

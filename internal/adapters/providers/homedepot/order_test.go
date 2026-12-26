@@ -153,11 +153,6 @@ func TestOrderItem_Prices(t *testing.T) {
 	assert.InDelta(t, 12.50, item.GetUnitPrice(), 0.001)
 }
 
-func TestOrderItem_GetDescription(t *testing.T) {
-	item := &OrderItem{item: hdgo.LineItem{Description: "Sample Paint"}}
-	assert.Equal(t, "Sample Paint", item.GetDescription())
-}
-
 func TestOrderItem_GetCategory_AlwaysEmpty(t *testing.T) {
 	// Home Depot's response doesn't expose a Monarch-mappable category;
 	// the LLM categorizer does the work downstream.
