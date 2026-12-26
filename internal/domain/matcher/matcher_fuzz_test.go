@@ -84,10 +84,7 @@ func FuzzMatcherInvariants(f *testing.F) {
 		m := NewMatcher(DefaultConfig())
 
 		// 1. FindMatch invariants
-		fm, err := m.FindMatch(order, txns, used)
-		if err != nil {
-			t.Fatalf("FindMatch unexpected error: %v", err)
-		}
+		fm := m.FindMatch(order, txns, used)
 		if fm != nil {
 			if fm.Transaction == nil {
 				t.Fatalf("FindMatch returned nil transaction inside result")
