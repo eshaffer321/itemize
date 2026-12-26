@@ -47,9 +47,11 @@ func NewStorage(dbPath string) (*Storage, error) {
 	}
 
 	// Configure per-connection pragmas so every pooled connection waits through
-	// transient write lock contention (e.g., concurrent dry-run sync jobs) and
-	// enforces foreign keys.
-	dsn := appendDSNParam(withTimeFormat(dbPath), "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	// transient write lock contention, enforces foreign keys, and uses WAL so
+	// readers don't block writers. _txlock=immediate starts write transactions
+	// with BEGIN IMMEDIATE to avoid SHARED->RESERVED upgrade deadlocks;
+	// read-only BeginTx transactions stay deferred.
+	dsn := appendDSNParam(withTimeFormat(dbPath), "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_txlock=immediate")
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -237,14 +239,41 @@ func (s *Storage) DB() *sql.DB {
 
 // SaveRecord saves an enhanced processing record
 func (s *Storage) SaveRecord(record *ProcessingRecord) error {
-	itemsJSON, _ := json.Marshal(record.Items)
-	splitsJSON, _ := json.Marshal(record.Splits)
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if err := saveRecordTx(tx, record); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SaveRecordWithTransactions atomically saves a processing record (and appends
+// its processing_attempts row) and replaces the order's current
+// order_transactions associations in a single transaction. Earlier refund
+// credits are kept when txns has none.
+func (s *Storage) SaveRecordWithTransactions(record *ProcessingRecord, txns []OrderTransaction) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := saveRecordTx(tx, record); err != nil {
+		return err
+	}
+	if err := replaceOrderTransactionsTx(tx, record.OrderID, txns); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveRecordTx(tx *sql.Tx, record *ProcessingRecord) error {
+	itemsJSON, _ := json.Marshal(record.Items)
+	splitsJSON, _ := json.Marshal(record.Splits)
 
 	attemptQuery := `
 	INSERT INTO processing_attempts
@@ -329,8 +358,8 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	)
 	`
 
-	// Read under the write lock the attempt insert took, so no other run can
-	// save the order between this read and the upsert.
+	// Read under the transaction's write lock (BEGIN IMMEDIATE), so no other
+	// run can save the order between this read and the upsert.
 	multiDelivery := record.MultiDeliveryData
 	var storedMultiDelivery sql.NullString
 	switch err := tx.QueryRow(`SELECT multi_delivery_data FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedMultiDelivery); {
@@ -371,7 +400,7 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		return err
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 type rowScanner interface {
@@ -637,6 +666,13 @@ func (s *Storage) ReplaceOrderTransactions(orderID string, txns []OrderTransacti
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if err := replaceOrderTransactionsTx(tx, orderID, txns); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceOrderTransactionsTx(tx *sql.Tx, orderID string, txns []OrderTransaction) error {
 	query, args := supersedeOrderTransactions, []any{orderID}
 	if !hasRefund(txns) {
 		query += ` AND role != ?`
@@ -652,7 +688,7 @@ func (s *Storage) ReplaceOrderTransactions(orderID string, txns []OrderTransacti
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // RetargetOrderTransaction records txn in place of oldTxnID, which Monarch

@@ -1341,6 +1341,13 @@ func (s failingSaves) SaveRecord(record *storage.ProcessingRecord) error {
 	return s.Repository.SaveRecord(record)
 }
 
+func (s failingSaves) SaveRecordWithTransactions(record *storage.ProcessingRecord, txns []storage.OrderTransaction) error {
+	if record.OrderID == s.orderID {
+		return errors.New("disk full")
+	}
+	return s.Repository.SaveRecordWithTransactions(record, txns)
+}
+
 func (f *claimFixture) syncWithErrors(opts Options, orders ...providers.Order) *Result {
 	f.t.Helper()
 	f.prov.orders, f.txSvc.calls = orders, nil
@@ -1417,7 +1424,11 @@ func (failingReplace) ReplaceOrderTransactions(string, []storage.OrderTransactio
 	return errors.New("disk full")
 }
 
-// If the new rows cannot be saved, the earlier ones still count in storage.
+func (failingReplace) SaveRecordWithTransactions(*storage.ProcessingRecord, []storage.OrderTransaction) error {
+	return errors.New("disk full")
+}
+
+// If the new rows cannot be saved, both the record and earlier rows stay as they were.
 func TestClaims_FailedRowsKeepEarlierTransactions(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("TX-1", 0, false)
@@ -1427,7 +1438,8 @@ func TestClaims_FailedRowsKeepEarlierTransactions(t *testing.T) {
 	claims := NewTransactionClaims()
 	res := f.syncWithErrors(Options{Force: true, Claims: claims}, f.order("A", 3))
 	assert.Equal(t, 1, res.ErrorCount)
-	assert.Contains(t, res.Errors[0].Error(), "save order transactions")
+	assert.Contains(t, res.Errors[0].Error(), "save processing record")
+	assert.Equal(t, "TX-1", f.owner("A"))
 	assert.True(t, claims.owners["TX-1"]["A"])
 	assert.True(t, claims.owners["TX-2"]["A"])
 }

@@ -273,17 +273,19 @@ func (o *Orchestrator) recordSuccessWithResult(
 				}
 			}
 		}
-		if err := o.storage.SaveRecord(record); err != nil {
-			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", err)
+		var saveErr error
+		if !dryRun && result != nil {
+			txns := o.orderTransactionsForResult(order, record, result)
+			saveErr = o.storage.SaveRecordWithTransactions(record, txns)
+		} else {
+			saveErr = o.storage.SaveRecord(record)
+		}
+		if saveErr != nil {
+			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", saveErr)
 			if o.claims != nil {
 				o.claims.unsaved[order.GetID()] = true
 			}
-			return fmt.Errorf("save processing record: %w", err) // what the order owns must agree with its record
-		}
-		if !dryRun {
-			if err := o.recordOrderTransactions(order, record, result); err != nil {
-				return err
-			}
+			return fmt.Errorf("save processing record: %w", saveErr) // what the order owns must agree with its record
 		}
 	}
 	return nil
@@ -301,10 +303,10 @@ func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storag
 	}
 }
 
-// recordOrderTransactions saves what the order owns now, in place of what an
-// earlier match recorded.
-func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *storage.ProcessingRecord, result *handlers.ProcessResult) error {
-	if o.storage == nil || result == nil {
+// orderTransactionsForResult builds the order_transactions rows representing
+// what the order owns now.
+func (o *Orchestrator) orderTransactionsForResult(order providers.Order, record *storage.ProcessingRecord, result *handlers.ProcessResult) []storage.OrderTransaction {
+	if result == nil {
 		return nil
 	}
 	var txns []storage.OrderTransaction
@@ -337,14 +339,7 @@ func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *st
 			add(refund.Transaction, storage.OrderTransactionRoleRefund, "", "", refund.Transaction.Notes)
 		}
 	}
-	if err := o.storage.ReplaceOrderTransactions(order.GetID(), txns); err != nil {
-		o.logger.Error("Failed to save order transactions", "order_id", order.GetID(), "error", err)
-		if o.claims != nil {
-			o.claims.unsaved[order.GetID()] = true
-		}
-		return fmt.Errorf("save order transactions: %w", err)
-	}
-	return nil
+	return txns
 }
 
 // extractFeesBreakdown extracts fee breakdown from provider-specific order data

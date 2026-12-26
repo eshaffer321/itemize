@@ -39,13 +39,14 @@ type MockRepository struct {
 	ProviderFetches    []ProviderFetchLog
 
 	// Error injection for testing error paths
-	SaveRecordErr      error
-	GetRecordErr       error
-	GetStatsErr        error
-	StartSyncRunErr    error
-	CompleteSyncRunErr error
-	LogAPICallErr      error
-	SaveLedgerErr      error
+	SaveRecordErr               error
+	ReplaceOrderTransactionsErr error
+	GetRecordErr                error
+	GetStatsErr                 error
+	StartSyncRunErr             error
+	CompleteSyncRunErr          error
+	LogAPICallErr               error
+	SaveLedgerErr               error
 }
 
 type mockSyncRun struct {
@@ -97,18 +98,38 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	if m.SaveRecordErr != nil {
 		return m.SaveRecordErr
 	}
+	m.applySaveRecord(record)
+	return nil
+}
+
+// SaveRecordWithTransactions atomically saves a record and replaces the
+// order's current order_transactions associations.
+func (m *MockRepository) SaveRecordWithTransactions(record *ProcessingRecord, txns []OrderTransaction) error {
+	m.SaveRecordCalled = true
+	m.LastSavedRecord = record
+	if m.SaveRecordErr != nil {
+		return m.SaveRecordErr
+	}
+	if m.ReplaceOrderTransactionsErr != nil {
+		return m.ReplaceOrderTransactionsErr
+	}
+	m.applySaveRecord(record)
+	m.applyReplaceOrderTransactions(record.OrderID, txns)
+	return nil
+}
+
+func (m *MockRepository) applySaveRecord(record *ProcessingRecord) {
 	// Deep copy to avoid test mutations
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
 	existing, ok := m.records[record.OrderID]
 	if ok && finishesOrder(existing) && !replacesSuccess(record) {
-		return nil
+		return
 	}
 	if ok {
 		copied.MultiDeliveryData = keptMultiDeliveryData(record, existing.MultiDeliveryData)
 	}
 	m.records[record.OrderID] = &copied
-	return nil
 }
 
 // ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
@@ -162,6 +183,14 @@ func (m *MockRepository) supersede(orderID string, match func(OrderTransaction) 
 
 // ReplaceOrderTransactions records what an order owns after it was matched (again).
 func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error {
+	if m.ReplaceOrderTransactionsErr != nil {
+		return m.ReplaceOrderTransactionsErr
+	}
+	m.applyReplaceOrderTransactions(orderID, txns)
+	return nil
+}
+
+func (m *MockRepository) applyReplaceOrderTransactions(orderID string, txns []OrderTransaction) {
 	keepRefunds := !hasRefund(txns)
 	m.supersede(orderID, func(txn OrderTransaction) bool {
 		return !keepRefunds || txn.Role != OrderTransactionRoleRefund
@@ -170,7 +199,6 @@ func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTr
 		txn.OrderID = orderID
 		m.orderTxns[orderID] = append(m.orderTxns[orderID], txn)
 	}
-	return nil
 }
 
 // RetargetOrderTransaction records txn in place of oldTxnID.
@@ -637,6 +665,7 @@ func (m *MockRepository) Reset() {
 	m.SaveLedgerCalled = false
 	m.LastSavedLedger = nil
 	m.SaveRecordErr = nil
+	m.ReplaceOrderTransactionsErr = nil
 	m.GetRecordErr = nil
 	m.StartSyncRunErr = nil
 	m.CompleteSyncRunErr = nil

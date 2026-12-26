@@ -31,6 +31,13 @@ func (s *replaceTxnsErrStore) ReplaceOrderTransactions(orderID string, txns []st
 	return s.MockRepository.ReplaceOrderTransactions(orderID, txns)
 }
 
+func (s *replaceTxnsErrStore) SaveRecordWithTransactions(record *storage.ProcessingRecord, txns []storage.OrderTransaction) error {
+	if s.replaceErr != nil {
+		return s.replaceErr
+	}
+	return s.MockRepository.SaveRecordWithTransactions(record, txns)
+}
+
 func TestLedgerSaveError_NormalOrderSaveRecordFailsAndRecovers(t *testing.T) {
 	testenv.Isolate(t)
 	f := newInterruptedSplit(t, "0.95", func(f *interruptedSplit) {
@@ -69,6 +76,13 @@ func (s *replaceTxnsErrRepo) ReplaceOrderTransactions(orderID string, txns []sto
 		return s.replaceErr
 	}
 	return s.Repository.ReplaceOrderTransactions(orderID, txns)
+}
+
+func (s *replaceTxnsErrRepo) SaveRecordWithTransactions(record *storage.ProcessingRecord, txns []storage.OrderTransaction) error {
+	if s.replaceErr != nil {
+		return s.replaceErr
+	}
+	return s.Repository.SaveRecordWithTransactions(record, txns)
 }
 
 func TestLedgerSaveError_RunRecoveryReplaceOrderTransactionsPreservesReport(t *testing.T) {
@@ -275,15 +289,19 @@ func TestLedgerSaveError_FinishRecoveredSplitReplaceOrderTransactionsFails(t *te
 	assert.NotContains(t, err.Error(), "save recovered order transactions")
 	assert.True(t, orch.claims.unsaved[order.GetID()])
 
-	// Snapshot retargeting and unmatched resolution must still finish after SaveRecord succeeded.
+	// Record, snapshot retargeting, and unmatched resolution must not commit when
+	// replacing order_transactions fails atomically.
+	rec, recErr := base.GetRecord(order.GetID())
+	require.NoError(t, recErr)
+	assert.Nil(t, rec)
 	snaps, snapErr := base.GetTransactionSnapshots(order.GetID())
 	require.NoError(t, snapErr)
 	require.Len(t, snaps, 1)
-	assert.Equal(t, "POSTED", snaps[0].TransactionID)
+	assert.Equal(t, "PENDING", snaps[0].TransactionID)
 	entry, unmatchedErr := base.GetUnmatchedOrder(order.GetID())
 	require.NoError(t, unmatchedErr)
 	require.NotNil(t, entry)
-	assert.Equal(t, storage.UnmatchedStateResolved, entry.State)
+	assert.Equal(t, storage.UnmatchedStateOpen, entry.State)
 }
 
 func TestLedgerSaveError_MixedOrderHandlerAndSaveFailureJoinErrors(t *testing.T) {

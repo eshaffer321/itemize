@@ -71,11 +71,17 @@ temp/
 
 # Database files
 *.db
+*.db-wal
+*.db-shm
 *.db.backup
 *.db.lock
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite.lock
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.sqlite3.lock
 
 # Redis dump
