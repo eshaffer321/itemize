@@ -35,6 +35,13 @@ type claimFixture struct {
 	date   time.Time
 }
 
+func newTestCategorizer(client categorizer.ChatClient, cache categorizer.Cache, model string) *categorizer.Categorizer {
+	if client == nil {
+		return categorizer.NewCategorizerWithBackend(nil, cache)
+	}
+	return categorizer.NewCategorizerWithBackend(categorizer.NewChatBackendWithProvider(client, "", model), cache)
+}
+
 func newClaimFixture(t *testing.T) *claimFixture {
 	t.Helper()
 	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
@@ -56,7 +63,7 @@ func newClaimFixture(t *testing.T) *claimFixture {
 	llm := &stubLLMChat{response: `{"categorizations":[{"item_name":"Drill","category_id":"cat-tools","category_name":"Tools","confidence":0.95}]}`}
 	f.orch = NewOrchestrator(f.prov, &clients.Clients{
 		Monarch:     f.client,
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, store, reconciliationTestLogger())
 	return f
 }
@@ -1417,7 +1424,7 @@ func TestClaims_RefundCreditOfThisRunIsKept(t *testing.T) {
 	f.orch.claims = NewTransactionClaims()
 	credit := &monarch.Transaction{ID: "CREDIT", Amount: 20}
 	f.orch.recordSuccessWithResult(f.order("A", 0), &monarch.Transaction{ID: "TX", Amount: -110}, nil, false,
-		&handlers.ProcessResult{Transaction: &monarch.Transaction{ID: "TX"}, Refunds: []handlers.RefundProcessResult{{Transaction: credit}}}, nil)
+		&handlers.ProcessResult{Transaction: &monarch.Transaction{ID: "TX"}, Refunds: []handlers.RefundProcessResult{{Transaction: credit}}})
 	f.orch.claims.settle(map[string]bool{"TX": true, "CREDIT": true}, true, true, "A")
 	f.orch.claims.settle(map[string]bool{"TX": true}, true, false, "A")
 	assert.True(t, f.orch.claims.owners["CREDIT"]["A"])

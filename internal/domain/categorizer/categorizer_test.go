@@ -14,6 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func newTestCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
+	if client == nil {
+		return NewCategorizerWithBackend(nil, cache)
+	}
+	return NewCategorizerWithBackend(NewChatBackendWithProvider(client, "", model), cache)
+}
+
 // MockChatClient for testing — implements categorizer.ChatClient.
 type MockChatClient struct {
 	mock.Mock
@@ -59,7 +66,7 @@ func TestCategorizer_CategorizeItems_Success(t *testing.T) {
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
 
-	categorizer := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	categorizer := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	// Test data
 	items := []Item{
@@ -138,7 +145,7 @@ func TestCategorizer_CategorizeItems_WithCache(t *testing.T) {
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
 
-	categorizer := NewCategorizer(mockClient, mockCache, "")
+	categorizer := newTestCategorizer(mockClient, mockCache, "")
 
 	// Test data
 	items := []Item{
@@ -181,7 +188,7 @@ func TestCategorizer_CategorizeItems_PartialCache(t *testing.T) {
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
 
-	categorizer := NewCategorizer(mockClient, mockCache, "gpt-5.4-nano")
+	categorizer := newTestCategorizer(mockClient, mockCache, "gpt-5.4-nano")
 
 	// Test data
 	items := []Item{
@@ -253,7 +260,7 @@ func TestCategorizer_CategorizeItems_EmptyItems(t *testing.T) {
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
 
-	categorizer := NewCategorizer(mockClient, mockCache, "")
+	categorizer := newTestCategorizer(mockClient, mockCache, "")
 
 	// Test with empty items
 	result, err := categorizer.CategorizeItems(ctx, []Item{}, []Category{{ID: "cat_1", Name: "Groceries"}})
@@ -273,7 +280,7 @@ func TestCategorizer_CategorizeItems_OpenAIError(t *testing.T) {
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
 
-	categorizer := NewCategorizer(mockClient, mockCache, "")
+	categorizer := newTestCategorizer(mockClient, mockCache, "")
 
 	items := []Item{
 		{Name: "Test Item", Price: 10.00},
@@ -301,7 +308,7 @@ func TestCategorizer_CategorizeItems_OpenAIError(t *testing.T) {
 }
 
 func TestCategorizer_BuildPrompt(t *testing.T) {
-	backend := NewChatBackend(new(MockChatClient), DefaultModel)
+	backend := NewChatBackendWithProvider(new(MockChatClient), "", DefaultModel)
 
 	items := []Item{
 		{Name: "Milk", Price: 3.99, Provider: "Costco"},
@@ -336,7 +343,7 @@ func TestCategorizer_BuildPrompt(t *testing.T) {
 }
 
 func TestChatBackend_BuildPrompt_IsNonPrescriptive(t *testing.T) {
-	backend := NewChatBackend(nil, "gpt-6-luna")
+	backend := NewChatBackendWithProvider(nil, "", "gpt-6-luna")
 
 	items := []Item{
 		{Name: "Paper Towels", Price: 12.99},
@@ -380,7 +387,7 @@ func TestCategorizer_NormalizeItemName(t *testing.T) {
 }
 
 func TestNewCategorizer_DefaultsModelWhenEmpty(t *testing.T) {
-	categorizer := NewCategorizer(new(MockChatClient), new(MockCache), "")
+	categorizer := newTestCategorizer(new(MockChatClient), new(MockCache), "")
 
 	assert.Equal(t, DefaultModel, categorizer.Model)
 }
@@ -390,7 +397,7 @@ func TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache(t *testin
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	items := []Item{
 		{Name: "iPhone Charger", Price: 19.99},     // index 0: cache miss
@@ -443,7 +450,7 @@ func TestCategorizer_CategorizeItems_IgnoresStaleCachedCategoryID(t *testing.T) 
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	items := []Item{
 		{Name: "Great Value Milk", Price: 3.99},
@@ -486,7 +493,7 @@ func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	items := []Item{
 		{Name: "Great Value Milk (1 Gal)", Price: 3.99},
@@ -534,7 +541,7 @@ func TestCategorizer_BuildPrompt_IncludesRetailerCategoryGroupAndHints(t *testin
 		require.NoError(t, err)
 		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
 	}}
-	cat := NewCategorizer(client, nil, "gpt-4o-mini")
+	cat := newTestCategorizer(client, nil, "gpt-4o-mini")
 	cat.SetPromptHints([]string{
 		"Put protein powder in Health & Wellness.",
 		"   ", // blank hint should be ignored
@@ -567,7 +574,7 @@ func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testi
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	items := []Item{
 		{Name: "Milk", Price: 3.99},
@@ -708,7 +715,7 @@ func TestCategorizer_CategorizeItems_ChunksLargeBatchesWithDefaultMaxBatchSize(t
 		}, nil
 	}}
 
-	cat := NewCategorizer(client, cache, "gpt-4o-mini")
+	cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 	res, err := cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	require.Len(t, res.Categorizations, 60)
@@ -731,15 +738,24 @@ func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *t
 		{ID: "cat_elec", Name: "Electronics"},
 	}
 
-	items := []Item{
-		{Name: "Dog Food", Price: 20},       // 0: rule -> Pets
-		{Name: "Cached Milk", Price: 4},     // 1: cache -> Groceries
-		{Name: "Uncached One", Price: 10},   // 2: LLM chunk 1
-		{Name: "Stale Item", Price: 12},     // 3: stale cache -> LLM chunk 1 (healed)
-		{Name: "Uncached Two", Price: 15},   // 4: LLM chunk 2
-		{Name: "Cached Bread", Price: 3},    // 5: cache -> Groceries
-		{Name: "Uncached Three", Price: 18}, // 6: LLM chunk 2
+	items := make([]Item, 0, DefaultMaxBatchSize+5)
+	items = append(items,
+		Item{Name: "Dog Food", Price: 20},     // 0: rule -> Pets
+		Item{Name: "Cached Milk", Price: 4},   // 1: cache -> Groceries
+		Item{Name: "Uncached One", Price: 10}, // 2: LLM chunk 1 [0]
+		Item{Name: "Stale Item", Price: 12},   // 3: stale cache -> LLM chunk 1 [1] (healed)
+	)
+	for i := 2; i < DefaultMaxBatchSize; i++ {
+		items = append(items, Item{Name: fmt.Sprintf("Filler %02d", i), Price: 1}) // chunk 1 [2..24]
 	}
+	cachedBreadIdx := len(items)
+	uncachedTwoIdx := cachedBreadIdx + 1
+	uncachedThreeIdx := cachedBreadIdx + 2
+	items = append(items,
+		Item{Name: "Cached Bread", Price: 3},    // cache -> Groceries
+		Item{Name: "Uncached Two", Price: 15},   // LLM chunk 2 [0]
+		Item{Name: "Uncached Three", Price: 18}, // LLM chunk 2 [1]
+	)
 
 	rules, err := CompileRules([]RuleSpec{{Exact: "dog food", Category: "Pets"}})
 	require.NoError(t, err)
@@ -761,9 +777,11 @@ func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *t
 			assert.Contains(t, prompt, "1. Uncached One")
 			assert.Contains(t, prompt, "2. Stale Item")
 			assert.NotContains(t, prompt, "Uncached Two")
-			resp.Categorizations = []ItemCategorization{
-				{ItemName: "Uncached One", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 0.9},
-				{ItemName: "Stale Item", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.88},
+			resp.Categorizations = make([]ItemCategorization, DefaultMaxBatchSize)
+			resp.Categorizations[0] = ItemCategorization{ItemName: "Uncached One", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 0.9}
+			resp.Categorizations[1] = ItemCategorization{ItemName: "Stale Item", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.88}
+			for i := 2; i < DefaultMaxBatchSize; i++ {
+				resp.Categorizations[i] = ItemCategorization{ItemName: fmt.Sprintf("Filler %02d", i), CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.9}
 			}
 		} else {
 			assert.Contains(t, prompt, "1. Uncached Two")
@@ -778,14 +796,13 @@ func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *t
 		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
 	}}
 
-	cat := NewCategorizer(client, cache, "gpt-4o-mini")
+	cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 	cat.SetRules(rules)
-	cat.SetMaxBatchSize(2)
 
 	res, err := cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	assert.Equal(t, 2, calls)
-	require.Len(t, res.Categorizations, 7)
+	require.Len(t, res.Categorizations, len(items))
 
 	assert.Equal(t, SourceRule, res.Categorizations[0].Source)
 	assert.Equal(t, "cat_pets", res.Categorizations[0].CategoryID)
@@ -799,17 +816,17 @@ func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *t
 	assert.Equal(t, SourceLLM, res.Categorizations[3].Source)
 	assert.Equal(t, "cat_groc", res.Categorizations[3].CategoryID)
 
-	assert.Equal(t, SourceLLM, res.Categorizations[4].Source)
-	assert.Equal(t, "cat_pets", res.Categorizations[4].CategoryID)
+	assert.Equal(t, SourceCache, res.Categorizations[cachedBreadIdx].Source)
+	assert.Equal(t, "cat_groc", res.Categorizations[cachedBreadIdx].CategoryID)
 
-	assert.Equal(t, SourceCache, res.Categorizations[5].Source)
-	assert.Equal(t, "cat_groc", res.Categorizations[5].CategoryID)
+	assert.Equal(t, SourceLLM, res.Categorizations[uncachedTwoIdx].Source)
+	assert.Equal(t, "cat_pets", res.Categorizations[uncachedTwoIdx].CategoryID)
 
-	assert.Equal(t, SourceLLM, res.Categorizations[6].Source)
-	assert.Equal(t, "cat_elec", res.Categorizations[6].CategoryID)
+	assert.Equal(t, SourceLLM, res.Categorizations[uncachedThreeIdx].Source)
+	assert.Equal(t, "cat_elec", res.Categorizations[uncachedThreeIdx].CategoryID)
 
 	assert.Equal(t, []string{"stale item=cat_groc"}, cache.staleCalls)
-	assert.Len(t, cache.setCalls, 3)
+	assert.Len(t, cache.setCalls, DefaultMaxBatchSize+1)
 }
 
 func TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk(t *testing.T) {
@@ -817,11 +834,9 @@ func TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk(t 
 		{ID: "cat_1", Name: "Groceries"},
 		{ID: "cat_2", Name: "Electronics"},
 	}
-	items := []Item{
-		{Name: "Item A", Price: 1},
-		{Name: "Item B", Price: 2},
-		{Name: "Item C", Price: 3},
-		{Name: "Item D", Price: 4},
+	items := make([]Item, DefaultMaxBatchSize+2)
+	for i := range items {
+		items[i] = Item{Name: fmt.Sprintf("Item %02d", i), Price: float64(i + 1)}
 	}
 
 	var calls int
@@ -829,15 +844,21 @@ func TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk(t 
 		calls++
 		var resp CategorizationResult
 		if calls == 1 {
-			// Chunk 1 returns only 1 entry for 2 items.
-			resp.Categorizations = []ItemCategorization{
-				{ItemName: "Item A", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+			// Chunk 1 returns 1 fewer entry than requested.
+			resp.Categorizations = make([]ItemCategorization, DefaultMaxBatchSize-1)
+			for i := range resp.Categorizations {
+				resp.Categorizations[i] = ItemCategorization{
+					ItemName:     items[i].Name,
+					CategoryID:   "cat_1",
+					CategoryName: "Groceries",
+					Confidence:   0.9,
+				}
 			}
 		} else {
 			// Chunk 2 returns 3 entries (1 extra hallucination) for 2 items.
 			resp.Categorizations = []ItemCategorization{
-				{ItemName: "Item C", CategoryID: "cat_2", CategoryName: "Electronics", Confidence: 0.95},
-				{ItemName: "Item D", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.85},
+				{ItemName: items[DefaultMaxBatchSize].Name, CategoryID: "cat_2", CategoryName: "Electronics", Confidence: 0.95},
+				{ItemName: items[DefaultMaxBatchSize+1].Name, CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.85},
 				{ItemName: "Hallucinated", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.99},
 			}
 		}
@@ -846,28 +867,35 @@ func TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk(t 
 		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
 	}}
 
-	cat := NewCategorizer(client, &recordingStaleCache{}, "gpt-4o-mini")
-	cat.SetMaxBatchSize(2)
+	cat := newTestCategorizer(client, &recordingStaleCache{}, "gpt-4o-mini")
 
 	res, err := cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
-	require.Len(t, res.Categorizations, 4)
+	require.Len(t, res.Categorizations, DefaultMaxBatchSize+2)
 
 	assert.Equal(t, "cat_1", res.Categorizations[0].CategoryID)
-	assert.Equal(t, "", res.Categorizations[1].CategoryID)
-	assert.Equal(t, "Item B", res.Categorizations[1].ItemName)
-	assert.Equal(t, "cat_2", res.Categorizations[2].CategoryID)
-	assert.Equal(t, "Item C", res.Categorizations[2].ItemName)
-	assert.Equal(t, "cat_1", res.Categorizations[3].CategoryID)
-	assert.Equal(t, "Item D", res.Categorizations[3].ItemName)
+	assert.Equal(t, "", res.Categorizations[DefaultMaxBatchSize-1].CategoryID)
+	assert.Equal(t, items[DefaultMaxBatchSize-1].Name, res.Categorizations[DefaultMaxBatchSize-1].ItemName)
+	assert.Equal(t, "cat_2", res.Categorizations[DefaultMaxBatchSize].CategoryID)
+	assert.Equal(t, items[DefaultMaxBatchSize].Name, res.Categorizations[DefaultMaxBatchSize].ItemName)
+	assert.Equal(t, "cat_1", res.Categorizations[DefaultMaxBatchSize+1].CategoryID)
+	assert.Equal(t, items[DefaultMaxBatchSize+1].Name, res.Categorizations[DefaultMaxBatchSize+1].ItemName)
 }
 
 func TestCategorizer_CategorizeItems_ChunkFailureAndCancellationSkipCacheWrites(t *testing.T) {
 	categories := []Category{{ID: "cat_1", Name: "Groceries"}}
-	items := []Item{
-		{Name: "Item 1", Price: 1},
-		{Name: "Item 2", Price: 2},
-		{Name: "Item 3", Price: 3},
+	items := make([]Item, DefaultMaxBatchSize+1)
+	for i := range items {
+		items[i] = Item{Name: fmt.Sprintf("Item %02d", i), Price: float64(i + 1)}
+	}
+	firstChunkResp := make([]ItemCategorization, DefaultMaxBatchSize)
+	for i := range firstChunkResp {
+		firstChunkResp[i] = ItemCategorization{
+			ItemName:     items[i].Name,
+			CategoryID:   "cat_1",
+			CategoryName: "Groceries",
+			Confidence:   0.9,
+		}
 	}
 
 	t.Run("error on second chunk leaves cache empty", func(t *testing.T) {
@@ -876,20 +904,14 @@ func TestCategorizer_CategorizeItems_ChunkFailureAndCancellationSkipCacheWrites(
 		client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
 			calls++
 			if calls == 1 {
-				raw, err := json.Marshal(CategorizationResult{
-					Categorizations: []ItemCategorization{
-						{ItemName: "Item 1", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
-						{ItemName: "Item 2", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
-					},
-				})
+				raw, err := json.Marshal(CategorizationResult{Categorizations: firstChunkResp})
 				require.NoError(t, err)
 				return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
 			}
 			return nil, errors.New("boom on chunk 2")
 		}}
 
-		cat := NewCategorizer(client, cache, "gpt-4o-mini")
-		cat.SetMaxBatchSize(2)
+		cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 
 		res, err := cat.CategorizeItems(context.Background(), items, categories)
 		require.Error(t, err)
@@ -906,18 +928,12 @@ func TestCategorizer_CategorizeItems_ChunkFailureAndCancellationSkipCacheWrites(
 		client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
 			calls++
 			cancel()
-			raw, err := json.Marshal(CategorizationResult{
-				Categorizations: []ItemCategorization{
-					{ItemName: "Item 1", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
-					{ItemName: "Item 2", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
-				},
-			})
+			raw, err := json.Marshal(CategorizationResult{Categorizations: firstChunkResp})
 			require.NoError(t, err)
 			return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
 		}}
 
-		cat := NewCategorizer(client, cache, "gpt-4o-mini")
-		cat.SetMaxBatchSize(2)
+		cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 
 		res, err := cat.CategorizeItems(ctx, items, categories)
 		require.ErrorIs(t, err, context.Canceled)
@@ -942,7 +958,7 @@ func TestCategorizer_CategorizeItems_NilOrEmptyResponseReturnsError(t *testing.T
 			client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
 				return tc.resp, nil
 			}}
-			cat := NewCategorizer(client, nil, "gpt-4o-mini")
+			cat := newTestCategorizer(client, nil, "gpt-4o-mini")
 			res, err := cat.CategorizeItems(context.Background(), items, categories)
 			require.Error(t, err)
 			assert.Nil(t, res)
@@ -957,14 +973,6 @@ type stubExampleCache struct {
 }
 
 func (s *stubExampleCache) ListExamples() []Example {
-	return s.examples
-}
-
-type stubExampleProvider struct {
-	examples []Example
-}
-
-func (s *stubExampleProvider) ListExamples() []Example {
 	return s.examples
 }
 
@@ -998,7 +1006,7 @@ func TestCategorizer_FewShotPromptInjection(t *testing.T) {
 		cache.On("GetEntry", "organic oat milk").Return(CachedEntry{}, false)
 		cache.On("SetEntry", "organic oat milk", "Organic Oat Milk", "cat_groc", "Groceries", "gpt-4o-mini", 0.94).Return()
 
-		cat := NewCategorizer(client, cache, "gpt-4o-mini")
+		cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 		cat.SetPromptHints([]string{"Always put plant milk in Groceries."})
 
 		_, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Organic Oat Milk", Price: 4.99}}, categories)
@@ -1012,25 +1020,26 @@ func TestCategorizer_FewShotPromptInjection(t *testing.T) {
 		assert.Contains(t, capturedPrompt, "Always put plant milk in Groceries.")
 	})
 
-	t.Run("SetExamples overrides ExampleProvider and SetMaxFewShotExamples(0) disables injection", func(t *testing.T) {
+	t.Run("SetMaxFewShotExamples(0) disables cache example injection", func(t *testing.T) {
 		var capturedPrompt string
 		client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
 			capturedPrompt = req.Messages[1].Content
 			return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(respJSON)}}}}, nil
 		}}
 
-		cat := NewCategorizer(client, nil, "gpt-4o-mini")
-		cat.SetExampleProvider(&stubExampleProvider{
-			examples: []Example{{ItemName: "Provider Example", CategoryID: "cat_pets", Source: SourceUser, HitCount: 2}},
-		})
-		cat.SetExamples([]Example{
-			{ItemName: "Static Override Example", CategoryID: "cat_groc", Source: SourceLearned, HitCount: 1},
-		})
+		cache := &stubExampleCache{
+			examples: []Example{
+				{ItemName: "Cache Example", CategoryID: "cat_groc", Source: SourceLearned, HitCount: 1},
+			},
+		}
+		cache.On("GetEntry", "organic oat milk").Return(CachedEntry{}, false)
+		cache.On("SetEntry", "organic oat milk", "Organic Oat Milk", "cat_groc", "Groceries", "gpt-4o-mini", 0.94).Return()
+
+		cat := newTestCategorizer(client, cache, "gpt-4o-mini")
 
 		_, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Organic Oat Milk", Price: 4.99}}, categories)
 		require.NoError(t, err)
-		assert.Contains(t, capturedPrompt, `"Static Override Example" -> Groceries (ID: cat_groc)`)
-		assert.NotContains(t, capturedPrompt, "Provider Example")
+		assert.Contains(t, capturedPrompt, `"Cache Example" -> Groceries (ID: cat_groc)`)
 
 		// Zero disables few-shot injection completely.
 		cat.SetMaxFewShotExamples(0)
@@ -1061,7 +1070,7 @@ func TestCategorizer_PreservesLowConfidenceForCachedLLMGuesses(t *testing.T) {
 	}}
 
 	cache := NewMemoryCache()
-	cat := NewCategorizer(client, cache, "gpt-6-luna")
+	cat := newTestCategorizer(client, cache, "gpt-6-luna")
 
 	// Run 1: LLM returns low confidence (0.52) and caches it.
 	res1, err := cat.CategorizeItems(context.Background(), items, categories)
@@ -1124,7 +1133,7 @@ func TestCategorizer_MemoryCacheHealsStaleConfirmedEntry(t *testing.T) {
 	assert.Equal(t, "deleted-cat", entryBefore.CategoryID)
 	assert.Equal(t, SourceUser, entryBefore.Source)
 
-	cat := NewCategorizer(client, cache, "gpt-6-luna")
+	cat := newTestCategorizer(client, cache, "gpt-6-luna")
 
 	res1, err := cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
@@ -1166,9 +1175,10 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 	}
 
 	t.Run("preserves empty Model for rules-only backend and skips examples when UsesExamples is false", func(t *testing.T) {
-		exProv := &stubExampleProvider{
+		exCache := &stubExampleCache{
 			examples: []Example{{ItemName: "Milk", CategoryID: "cat_groc", Source: SourceUser}},
 		}
+		exCache.On("GetEntry", "mystery").Return(CachedEntry{}, false)
 		backend := &stubBackend{
 			info: BackendInfo{
 				Provider:               "rules-only",
@@ -1188,9 +1198,7 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 			},
 		}
 
-		cache := NewMemoryCache()
-		cat := NewCategorizerWithBackend(backend, cache)
-		cat.SetExampleProvider(exProv)
+		cat := NewCategorizerWithBackend(backend, exCache)
 
 		assert.Equal(t, "", cat.Model)
 		assert.InDelta(t, 0.46, cat.ReviewThreshold(), 1e-9)
@@ -1210,7 +1218,8 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 		assert.Equal(t, SourceNone, res.Categorizations[0].Source)
 		assert.Equal(t, "", res.Categorizations[0].CategoryID)
 		assert.True(t, res.Categorizations[0].NeedsReview)
-		assert.Equal(t, 0, cache.Size(), "SourceNone items must never be cached")
+		exCache.AssertNotCalled(t, "SetEntry", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		exCache.AssertNotCalled(t, "ReplaceStaleEntry", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
 
 	t.Run("never caches NeedsReview or empty CategoryID items", func(t *testing.T) {
@@ -1258,8 +1267,8 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 	t.Run("nil backend errors only when uncached items remain", func(t *testing.T) {
 		cache := NewMemoryCache()
 		cache.store["milk"] = confirmedEntry("cat_groc")
-		cat := NewCategorizer(nil, cache, "")
-		assert.Equal(t, DefaultModel, cat.Model)
+		cat := NewCategorizerWithBackend(nil, cache)
+		assert.Equal(t, "", cat.Model)
 
 		res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Milk", Price: 2.0}}, categories)
 		require.NoError(t, err)
@@ -1381,7 +1390,7 @@ func TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries(t *testing.T) {
 			HasConfidence: false,
 		}
 
-		cat := NewCategorizer(nil, cache, "")
+		cat := newTestCategorizer(nil, cache, "")
 		res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "REGULAR GAS", Price: 48.87}}, categories)
 		require.NoError(t, err)
 		require.Len(t, res.Categorizations, 1)

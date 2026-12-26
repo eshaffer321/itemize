@@ -158,17 +158,6 @@ func TestValidateCharges_FullyPaidByGiftCard(t *testing.T) {
 	assert.Equal(t, 0.0, result.ExpectedSum)
 }
 
-func TestValidateChargesSimple(t *testing.T) {
-	// Test the convenience function
-	bankCharges := []float64{50.00, 50.00}
-	orderTotal := 100.00
-
-	result := ValidateChargesSimple(bankCharges, orderTotal)
-
-	assert.True(t, result.Valid)
-	assert.Equal(t, 100.00, result.BankChargesSum)
-}
-
 func TestValidateCharges_RoundingEdgeCases(t *testing.T) {
 	tests := []struct {
 		name        string

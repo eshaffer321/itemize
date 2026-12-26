@@ -9,7 +9,6 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -53,7 +52,7 @@ func TestOrchestrator_Run_PartialFetchErrors(t *testing.T) {
 		llm := &stubLLMChat{
 			response: `{"categorizations":[{"item_name":"Organic Milk","category_id":"cat-groc","category_name":"Groceries","confidence":0.95}]}`,
 		}
-		cat := categorizer.NewCategorizer(llm, nil, "test-model")
+		cat := newTestCategorizer(llm, nil, "test-model")
 		prov := &integProvider{name: "costco", display: "Costco", orders: orders, partialErrors: partial}
 		return NewOrchestrator(prov, &clients.Clients{Monarch: mClient, Categorizer: cat}, store, reconciliationTestLogger())
 	}

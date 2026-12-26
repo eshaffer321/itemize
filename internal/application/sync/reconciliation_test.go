@@ -96,7 +96,7 @@ func TestRecordSuccessWithResult_PendingTransactionIsProvisional(t *testing.T) {
 		MonarchNotes: "Auto Maintenance:\n- Air filter $25.75",
 	}
 
-	orch.recordSuccessWithResult(order, transaction, nil, false, result, nil)
+	orch.recordSuccessWithResult(order, transaction, nil, false, result)
 
 	record, err := store.GetRecord(order.GetID())
 	require.NoError(t, err)
@@ -688,7 +688,7 @@ func TestProcessOrder_ReconcilesLowConfidenceAndPreservesTags(t *testing.T) {
 				Confidence:   0.52,
 				Source:       categorizer.SourceLLM,
 			}},
-		}, nil)
+		})
 
 		client := &reconciliationTestClient{
 			detailsByID: map[string]*monarch.TransactionDetails{
@@ -905,7 +905,7 @@ func TestAttachItemCategorizationsAndRedirectedSplitTags(t *testing.T) {
 		&MockProvider{},
 		&clients.Clients{
 			Monarch:             &monarch.Client{},
-			Categorizer:         categorizer.NewCategorizer(nil, nil, ""),
+			Categorizer:         newTestCategorizer(nil, nil, ""),
 			ReviewLowConfidence: &reviewFalse,
 		},
 		store,
@@ -1007,7 +1007,7 @@ func TestReviewFindings_ReconciliationEdgeCases(t *testing.T) {
 				ItemName: "Weird Widget", CategoryID: "", CategoryName: "Bogus Category",
 				Confidence: 0.96, Source: categorizer.SourceLLM,
 			}},
-		}, nil)
+		})
 
 		client := &reconciliationTestClient{
 			detailsByID: map[string]*monarch.TransactionDetails{

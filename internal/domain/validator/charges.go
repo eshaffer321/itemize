@@ -117,12 +117,6 @@ func IsUnderchargeReason(reason string) bool {
 	return strings.Contains(r, legacyUnderchargeMarker)
 }
 
-// ValidateChargesSimple is a convenience function for orders without non-bank payments.
-// It validates that bank charges sum to the order total.
-func ValidateChargesSimple(bankCharges []float64, orderTotal float64) *ChargeValidation {
-	return ValidateCharges(bankCharges, orderTotal, 0)
-}
-
 // roundToCents rounds a float to 2 decimal places.
 func roundToCents(amount float64) float64 {
 	return math.Round(amount*100) / 100

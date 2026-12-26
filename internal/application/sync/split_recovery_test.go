@@ -10,7 +10,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/undo"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -145,7 +144,7 @@ func newInterruptedSplit(t *testing.T, confidence string, setup func(*interrupte
 	}}}
 	f.orch = NewOrchestrator(f.prov, &clients.Clients{
 		Monarch:     f.client,
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, f.store, reconciliationTestLogger())
 	if setup != nil {
 		setup(f)

@@ -32,16 +32,6 @@ func TestProvider_Name(t *testing.T) {
 	assert.Equal(t, "Amazon", provider.DisplayName())
 }
 
-func TestProvider_MerchantSearchTerms(t *testing.T) {
-	provider := NewProvider(nil, nil)
-	terms := provider.MerchantSearchTerms()
-
-	assert.Contains(t, terms, "Amazon")
-	assert.Contains(t, terms, "AMZN")
-	assert.Contains(t, terms, "AMZN Mktp US")
-	assert.Contains(t, terms, "Whole Foods")
-}
-
 func TestProvider_WithConfig(t *testing.T) {
 	fingerprint := &amazongo.BrowserFingerprint{UserAgent: "configured-browser"}
 	provider := NewProvider(nil, &ProviderConfig{
@@ -244,7 +234,7 @@ func TestProvider_FetchOrdersUsesAmazonGoClientAndTransactions(t *testing.T) {
 	charges, err := amazonOrder.GetFinalCharges()
 	require.NoError(t, err)
 	assert.Equal(t, []float64{44.91}, charges)
-	assert.Equal(t, []time.Time{txDate}, amazonOrder.GetTransactionDates())
+	assert.Equal(t, []time.Time{txDate}, amazonOrder.GetFinalChargeDates())
 	assert.True(t, client.cookiesSaved)
 }
 
@@ -874,7 +864,7 @@ func TestRefundedOrderDoesNotCountRefundRowsAsCharges(t *testing.T) {
 	nonBank, err := order.GetNonBankAmount()
 	require.NoError(t, err)
 	assert.InDelta(t, 11.15, nonBank, 0.001)
-	assert.Equal(t, []time.Time{charged, charged}, order.GetTransactionDates())
+	assert.Equal(t, []time.Time{charged}, order.GetFinalChargeDates())
 }
 
 func TestConvertGoOrderPreservesItemASINAsSKU(t *testing.T) {

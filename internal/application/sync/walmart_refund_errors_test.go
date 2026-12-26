@@ -125,7 +125,7 @@ func newWalmartRefundSyncEnv(
 	prov := &integProvider{name: "walmart", display: "Walmart", orders: orders}
 	orch := NewOrchestrator(prov, &clients.Clients{
 		Monarch:     mClient,
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, store, reconciliationTestLogger())
 	return orch, store, txSvc, mClient
 }
@@ -383,7 +383,7 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 			&integProvider{name: "walmart", display: "Walmart", orders: []providers.Order{order}},
 			&clients.Clients{
 				Monarch:     &monarch.Client{Transactions: txSvc},
-				Categorizer: categorizer.NewCategorizer(seqLLM, nil, "test-model"),
+				Categorizer: newTestCategorizer(seqLLM, nil, "test-model"),
 			},
 			store,
 			reconciliationTestLogger(),

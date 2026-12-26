@@ -325,7 +325,6 @@ func (r *reviewer) reviewBeforeConsolidation(
 	used map[string]bool,
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
-	kind ReviewKind,
 	dryRun bool,
 ) (*approvedSplit, *ProcessResult, error) {
 	if !r.reviewing() || len(matched) < 2 {
@@ -338,7 +337,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if err != nil {
 		return nil, nil, err
 	}
-	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, res, catCategories, kind, true, len(matched), dryRun)
+	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
 	if err != nil {
 		return nil, nil, err
 	}

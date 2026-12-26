@@ -52,7 +52,7 @@ func TestCategorizer_RulesTakePrecedenceOverCacheAndLLM(t *testing.T) {
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	rules, err := CompileRules([]RuleSpec{
 		{Contains: "dog food", Category: "Pets"},
@@ -127,7 +127,7 @@ func TestCategorizer_RuleWithUnknownMonarchCategoryFallsThrough(t *testing.T) {
 
 	mockClient := new(MockChatClient)
 	mockCache := new(MockCache)
-	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, mockCache, "gpt-4o-mini")
 
 	rules, err := CompileRules([]RuleSpec{
 		{Contains: "dog food", Category: "Nonexistent Category"},
@@ -173,7 +173,7 @@ func TestFindRuleAndNormalizeItemName(t *testing.T) {
 func TestCategorizer_HallucinatedCategoryZeroesConfidence(t *testing.T) {
 	ctx := context.Background()
 	mockClient := new(MockChatClient)
-	cat := NewCategorizer(mockClient, nil, "gpt-4o-mini")
+	cat := newTestCategorizer(mockClient, nil, "gpt-4o-mini")
 
 	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
 		Choices: []Choice{{Message: Message{

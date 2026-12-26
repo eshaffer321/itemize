@@ -100,7 +100,7 @@ func newUnfinishedMergeEnv(t *testing.T) *unfinishedMergeEnv {
 		`{"item_name":"Charger","category_id":"cat-elec","category_name":"Electronics","confidence":0.95}]}`}
 	orch := NewOrchestrator(&integProvider{name: "amazon", display: "Amazon"}, &clients.Clients{
 		Monarch:     mClient,
-		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
 	}, store, reconciliationTestLogger())
 	runID, err := store.StartSyncRun("Amazon", 14, false)
 	require.NoError(t, err)
@@ -357,7 +357,7 @@ func TestSaveRecord_KeepsUnfinishedMergeWithoutReadingIt(t *testing.T) {
 	for name, save := range map[string]func(){
 		"failure": func() { e.orch.recordError(e.order, "again", nil, nil) },
 		"pending": func() { e.orch.recordPending(e.order, "awaiting posting") },
-		"dry run": func() { e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, true, nil, nil) },
+		"dry run": func() { e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, true, nil) },
 	} {
 		save()
 		_, info := e.record(t)

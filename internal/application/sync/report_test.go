@@ -62,7 +62,7 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 			},
 		}
 
-		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		rep := buildOrderReportFromHandlerResult(order, res, catNames)
 		assert.Equal(t, OutcomeProcessed, rep.Outcome)
 		assert.Equal(t, 2, rep.MatchedTransactionCount)
 		require.Len(t, rep.Splits, 2)
@@ -94,7 +94,7 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 				{ItemName: "Mystery", CategoryID: "", Confidence: 0.0, Source: categorizer.SourceLLM},
 			},
 		}
-		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		rep := buildOrderReportFromHandlerResult(order, res, catNames)
 		assert.Equal(t, OutcomeProcessed, rep.Outcome)
 		require.Len(t, rep.Splits, 1)
 		assert.Equal(t, "Unknown", rep.Splits[0].CategoryName)
@@ -110,7 +110,7 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 				{ID: "tx-b", Amount: -60.00},
 			},
 		}
-		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		rep := buildOrderReportFromHandlerResult(order, res, catNames)
 		assert.Equal(t, OutcomeReconciled, rep.Outcome)
 		assert.Equal(t, 2, rep.MatchedTransactionCount)
 		assert.Equal(t, -100.00, rep.TransactionAmount)
@@ -136,7 +136,7 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 				},
 			},
 		}
-		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		rep := buildOrderReportFromHandlerResult(order, res, catNames)
 		assert.Equal(t, OutcomeProcessed, rep.Outcome)
 		require.Len(t, rep.Refunds, 1)
 		assert.Equal(t, OutcomeRefund, rep.Refunds[0].Outcome)
@@ -157,7 +157,7 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 			CategoryName: "Toys",
 			Refunds:      []handlers.RefundProcessResult{{Amount: -20.00, Transaction: tx, CategoryID: "cat_toys", CategoryName: "Toys"}},
 		}
-		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		rep := buildOrderReportFromHandlerResult(order, res, catNames)
 		assert.Equal(t, OutcomeRefund, rep.Outcome)
 		assert.Empty(t, rep.Refunds)
 	})

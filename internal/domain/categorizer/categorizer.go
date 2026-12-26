@@ -139,10 +139,6 @@ type Categorizer struct {
 	Model               string
 	promptHints         []string
 	rules               []Rule
-	maxBatchSize        int
-	examples            []Example
-	examplesSet         bool
-	exampleProvider     ExampleProvider
 	maxFewShotExamples  int
 	reviewThreshold     float64
 	allowExplicitReview *bool
@@ -160,29 +156,12 @@ func NewCategorizerWithBackend(backend Backend, cache Cache) *Categorizer {
 		backend:            backend,
 		cache:              cache,
 		Model:              model,
-		maxBatchSize:       0,
 		maxFewShotExamples: DefaultMaxFewShotExamples,
 	}
 }
 
-// NewCategorizer creates a Categorizer wrapping a ChatClient in ChatBackend.
-func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
-	if strings.TrimSpace(model) == "" {
-		model = DefaultModel
-	}
-	if client == nil {
-		return &Categorizer{
-			cache:              cache,
-			Model:              model,
-			maxBatchSize:       0,
-			maxFewShotExamples: DefaultMaxFewShotExamples,
-		}
-	}
-	return NewCategorizerWithBackend(NewChatBackend(client, model), cache)
-}
-
 // WithCache returns a shallow copy of c using cache while preserving its
-// backend, rules, prompt hints, examples, and review settings without mutating c.
+// backend, rules, prompt hints, and review settings without mutating c.
 func (c *Categorizer) WithCache(cache Cache) *Categorizer {
 	if c == nil {
 		return nil
@@ -191,25 +170,11 @@ func (c *Categorizer) WithCache(cache Cache) *Categorizer {
 	cp.cache = cache
 	cp.promptHints = slices.Clone(c.promptHints)
 	cp.rules = slices.Clone(c.rules)
-	cp.examples = slices.Clone(c.examples)
 	if c.allowExplicitReview != nil {
 		v := *c.allowExplicitReview
 		cp.allowExplicitReview = &v
 	}
 	return &cp
-}
-
-// SetExamples configures static few-shot examples (typically user/learned cache
-// entries) and overrides dynamic ExampleProvider lookups. Passing nil or an
-// empty slice clears static examples and disables provider fallback.
-func (c *Categorizer) SetExamples(examples []Example) {
-	c.examples = append([]Example(nil), examples...)
-	c.examplesSet = true
-}
-
-// SetExampleProvider configures a dynamic source of few-shot examples.
-func (c *Categorizer) SetExampleProvider(provider ExampleProvider) {
-	c.exampleProvider = provider
 }
 
 // SetMaxFewShotExamples bounds how many few-shot examples are injected into
@@ -229,16 +194,6 @@ func (c *Categorizer) SetMaxFewShotExamples(n int) {
 // MaxFewShotExamples returns the configured per-prompt few-shot example cap.
 func (c *Categorizer) MaxFewShotExamples() int {
 	return c.maxFewShotExamples
-}
-
-// SetMaxBatchSize sets the maximum number of uncached items sent per backend
-// request. Non-positive values reset to 0 so the backend chooses its optimal chunk size.
-func (c *Categorizer) SetMaxBatchSize(n int) {
-	if n <= 0 {
-		c.maxBatchSize = 0
-		return
-	}
-	c.maxBatchSize = n
 }
 
 // ResolveReviewThreshold returns the effective low-confidence review threshold:
@@ -408,7 +363,6 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		ExampleCandidates:   exampleCandidates,
 		MaxFewShotExamples:  c.maxFewShotExamples,
 		AllowExplicitReview: c.AllowExplicitReview(),
-		MaxBatchSize:        c.maxBatchSize,
 	})
 	if err != nil || resp == nil {
 		if len(legacyFallbacks) == len(uncachedIndices) {
@@ -596,12 +550,6 @@ func clampConfidence(conf float64) float64 {
 func (c *Categorizer) resolveExampleCandidates() []Example {
 	if c.maxFewShotExamples <= 0 {
 		return nil
-	}
-	if c.examplesSet {
-		return c.examples
-	}
-	if c.exampleProvider != nil {
-		return c.exampleProvider.ListExamples()
 	}
 	if ep, ok := c.cache.(ExampleProvider); ok {
 		return ep.ListExamples()

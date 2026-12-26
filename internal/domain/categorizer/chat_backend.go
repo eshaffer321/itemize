@@ -53,11 +53,6 @@ type ChatBackend struct {
 
 var _ Backend = (*ChatBackend)(nil)
 
-// NewChatBackend wraps client as a ChatBackend with default provider metadata.
-func NewChatBackend(client ChatClient, model string) *ChatBackend {
-	return NewChatBackendWithProvider(client, "", model)
-}
-
 // NewChatBackendWithProvider wraps client as a ChatBackend with an explicit provider name.
 func NewChatBackendWithProvider(client ChatClient, provider, model string) *ChatBackend {
 	trimmedModel := strings.TrimSpace(model)

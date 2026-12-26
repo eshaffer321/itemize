@@ -10,7 +10,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
-	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -131,59 +130,11 @@ func (h *SimpleHandler) ProcessOrder(
 	// Step 4: Apply to Monarch
 	if splitRes.Splits == nil {
 		// Single category - update transaction category
-		return h.applySingleCategory(ctx, order, transaction, splitRes.CategoryID, splitRes.CategoryName, splitRes.Notes, dryRun, result)
+		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, h.syncMeta, h.logger, dryRun, result)
 	}
 
 	// Multiple categories - apply splits
 	return h.applyMultiCategorySplits(ctx, order, transaction, splitRes.Splits, dryRun, result)
-}
-
-// applySingleCategory updates a transaction with a single category (no splits)
-func (h *SimpleHandler) applySingleCategory(
-	ctx context.Context,
-	order providers.Order,
-	transaction *monarch.Transaction,
-	categoryID string,
-	categoryName string,
-	notes string,
-	dryRun bool,
-	result *ProcessResult,
-) (*ProcessResult, error) {
-	h.logger.Debug("Single category detected - updating transaction category", "order_id", order.GetID())
-
-	// Populate audit trail fields
-	result.CategoryID = categoryID
-	result.MonarchNotes = notes
-	if categoryName == "" {
-		categoryName = splitter.ExtractSingleCategoryHeader(notes)
-	}
-	result.CategoryName = categoryName
-
-	if !dryRun {
-		needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
-		params := &monarch.UpdateTransactionParams{
-			Notes: &notes,
-		}
-		if categoryID != "" {
-			params.CategoryID = &categoryID
-		}
-		if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
-			return nil, fmt.Errorf("update transaction error: %w", err)
-		}
-		h.logger.Debug("Updated transaction category",
-			"order_id", order.GetID(),
-			"transaction_id", transaction.ID,
-			"category_id", categoryID,
-			"needs_review", needsReview)
-	} else {
-		h.logger.Debug("[DRY RUN] Would update transaction category",
-			"order_id", order.GetID(),
-			"category_id", categoryID)
-	}
-
-	result.Transaction = transaction
-	result.Processed = true
-	return result, nil
 }
 
 // applyMultiCategorySplits creates splits for a transaction with multiple categories

@@ -9,7 +9,7 @@ Walmart orders can show a single grand total (plus driver tip) in the order API 
 | Responsibility | Location |
 |---|---|
 | Purchase history group collapsing & order fetch | `internal/adapters/providers/walmart/provider.go` (`FetchOrders`, `collapseOrderSummaries`) |
-| Order total (+ tip), ledger caching, card charge & refund extraction | `internal/adapters/providers/walmart/order.go` (`GetTotal`, `GetFinalCharges`, `GetRefundCharges`, `GetRefundItems`, `IsMultiDelivery`) |
+| Order total (+ tip), ledger caching, card charge & refund extraction | `internal/adapters/providers/walmart/order.go` (`GetTotal`, `GetFinalCharges`, `GetRefundCharges`, `GetRefundItems`) |
 | Walmart routing, single-charge & ledger-amount handling, splits | `internal/application/sync/handlers/walmart.go` (`WalmartHandler.ProcessOrder`, `categorizeAndApplySplits`) |
 | Multi-delivery matching, aggregate fallback & unfinished-merge completion | `internal/application/sync/handlers/walmart_multi_delivery.go` (`processMultiDeliveryOrder`, `processMultiDeliveryAggregateFallback`, `finishRecordedMerge`) |
 | Per-charge & aggregate-subset matching | `internal/domain/matcher/multi.go` (`FindMultipleMatches`), `internal/domain/matcher/subset.go` (`FindSubsetByTotal`) |
