@@ -95,6 +95,12 @@ func (o *Orchestrator) handleResult(
 			} else {
 				o.logger.Info("Order awaiting Monarch transaction", "order_id", order.GetID(), "reason", result.SkipReason)
 			}
+			// Persist refund review choices before the dry-run gate and any
+			// ledger-save error return, matching persistCommittedResult: the
+			// refund credit was already categorized (and written on live runs).
+			for _, refund := range result.Refunds {
+				o.persistReview(refund.Review)
+			}
 			if !opts.DryRun {
 				alreadySynced := false
 				if o.storage != nil {
@@ -117,9 +123,6 @@ func (o *Orchestrator) handleResult(
 						report.Outcome = OutcomeError
 						report.Reason = wrapped.Error()
 						return false, false, &report, wrapped
-					}
-					for _, refund := range result.Refunds {
-						o.persistReview(refund.Review)
 					}
 				}
 			}
