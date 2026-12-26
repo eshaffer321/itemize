@@ -1,0 +1,1294 @@
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { ApiError, isUnauthorizedError } from "../../api";
+import { formatTimestamp } from "../../format";
+import {
+  type CacheEntryResponse,
+  type CacheListResponse,
+  type CacheSuggestRulesResponse,
+  ErrCodeMonarchAuthFailed,
+  type LearnRequest,
+  type LearnResponse,
+} from "../../types.generated";
+import {
+  clearCache,
+  deleteCacheKey,
+  deleteCachePattern,
+  listCache,
+  runLearn,
+  suggestRules,
+} from "./api";
+import "./cache.css";
+import { formatSuggestedRulesYaml } from "./yaml";
+
+type CacheTabId = "explorer" | "learn" | "rules";
+
+const TABS: readonly { id: CacheTabId; label: string }[] = [
+  { id: "explorer", label: "Cache Explorer" },
+  { id: "learn", label: "Learn from Monarch" },
+  { id: "rules", label: "Rule Suggestions" },
+];
+
+const PROVIDERS: readonly { value: string; label: string }[] = [
+  { value: "", label: "All providers" },
+  { value: "costco", label: "Costco" },
+  { value: "walmart", label: "Walmart" },
+  { value: "amazon", label: "Amazon" },
+  { value: "target", label: "Target" },
+  { value: "homedepot", label: "Home Depot" },
+];
+
+const DEFAULT_CACHE_LIMIT = 200;
+const MAX_CACHE_LIMIT = 1000;
+const DEFAULT_LEARN_DAYS = 30;
+const MAX_LEARN_DAYS = 365;
+const DEFAULT_SUGGEST_MIN_HITS = 2;
+const DEFAULT_SUGGEST_LIMIT = 25;
+const MAX_SUGGEST_LIMIT = 200;
+
+function parseBoundedInt(
+  raw: string,
+  min: number,
+  max: number | undefined,
+  label: string,
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error:
+        max !== undefined
+          ? `${label} must be a whole number between ${min} and ${max}.`
+          : `${label} must be a whole number of at least ${min}.`,
+    };
+  }
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+    return {
+      ok: false,
+      error:
+        max !== undefined
+          ? `${label} must be a whole number between ${min} and ${max}.`
+          : `${label} must be a whole number of at least ${min}.`,
+    };
+  }
+  return { ok: true, value };
+}
+
+function sourceBadgeClass(entry: CacheEntryResponse): string {
+  switch (entry.source.toLowerCase()) {
+    case "user":
+      return "badge-ok";
+    case "learned":
+      return "badge-muted";
+    default:
+      return entry.needs_review ? "badge-warn" : "badge-muted";
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+function formatErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function formatExamplesCell(examples: readonly string[]): string {
+  if (examples.length === 0) {
+    return "—";
+  }
+  const shown = examples.slice(0, 3).join(", ");
+  return examples.length > 3 ? `${shown} (+${examples.length - 3} more)` : shown;
+}
+
+export function CacheView() {
+  const [activeTab, setActiveTab] = createSignal<CacheTabId>("explorer");
+  const [authError, setAuthError] = createSignal<ApiError | null>(null);
+
+  // Cache Explorer state
+  const [searchDraft, setSearchDraft] = createSignal("");
+  const [limitDraft, setLimitDraft] = createSignal(String(DEFAULT_CACHE_LIMIT));
+  const [appliedQuery, setAppliedQuery] = createSignal("");
+  const [appliedLimit, setAppliedLimit] = createSignal(DEFAULT_CACHE_LIMIT);
+  const [cacheData, setCacheData] = createSignal<CacheListResponse | null>(null);
+  const [cacheLoading, setCacheLoading] = createSignal(false);
+  const [cacheError, setCacheError] = createSignal<string | null>(null);
+  const [cacheUnavailable, setCacheUnavailable] = createSignal<string | null>(null);
+  const [cacheNotice, setCacheNotice] = createSignal<string | null>(null);
+  const [cacheNoticeOk, setCacheNoticeOk] = createSignal(false);
+  const [deletingKey, setDeletingKey] = createSignal<string | null>(null);
+  const [patternDraft, setPatternDraft] = createSignal("");
+  const [confirmMode, setConfirmMode] = createSignal<
+    { kind: "none" } | { kind: "pattern"; pattern: string } | { kind: "clear" }
+  >({ kind: "none" });
+  const [bulkBusy, setBulkBusy] = createSignal(false);
+
+  // Learn from Monarch state
+  const [learnDaysDraft, setLearnDaysDraft] = createSignal(String(DEFAULT_LEARN_DAYS));
+  const [learnProvider, setLearnProvider] = createSignal("");
+  const [learnIncludeMulti, setLearnIncludeMulti] = createSignal(false);
+  const [learnLoading, setLearnLoading] = createSignal<"preview" | "apply" | null>(null);
+  const [learnError, setLearnError] = createSignal<string | null>(null);
+  const [learnMonarchAuthError, setLearnMonarchAuthError] = createSignal<string | null>(null);
+  const [learnUnavailable, setLearnUnavailable] = createSignal<string | null>(null);
+  const [learnPreview, setLearnPreview] = createSignal<LearnResponse | null>(null);
+  const [learnApplied, setLearnApplied] = createSignal<LearnResponse | null>(null);
+
+  // Rule Suggestions state
+  const [minHitsDraft, setMinHitsDraft] = createSignal(String(DEFAULT_SUGGEST_MIN_HITS));
+  const [suggestLimitDraft, setSuggestLimitDraft] = createSignal(String(DEFAULT_SUGGEST_LIMIT));
+  const [suggestData, setSuggestData] = createSignal<CacheSuggestRulesResponse | null>(null);
+  const [suggestLoading, setSuggestLoading] = createSignal(false);
+  const [suggestError, setSuggestError] = createSignal<string | null>(null);
+  const [suggestUnavailable, setSuggestUnavailable] = createSignal<string | null>(null);
+  const [copyStatus, setCopyStatus] = createSignal<{ ok: boolean; message: string } | null>(null);
+
+  let disposed = false;
+  let cacheDirty = false;
+  let suggestLoadedOnce = false;
+  let listSeq = 0;
+  let listController: AbortController | undefined;
+  let learnSeq = 0;
+  let learnController: AbortController | undefined;
+  let suggestSeq = 0;
+  let suggestController: AbortController | undefined;
+  const tabRefs = new Map<CacheTabId, HTMLButtonElement>();
+
+  // Propagate 401 unauthorized from any action to App's enclosing <Errored>.
+  const authGuard = createMemo(() => {
+    const err = authError();
+    if (err) {
+      throw err;
+    }
+    return null;
+  });
+
+  const yamlSnippet = createMemo(() => {
+    const data = suggestData();
+    return data ? formatSuggestedRulesYaml(data.suggestions) : "";
+  });
+
+  const activeLearnResult = createMemo(() => learnApplied() ?? learnPreview());
+
+  const skipCountEntries = createMemo(() => {
+    const result = activeLearnResult();
+    if (!result) {
+      return [] as Array<[string, number]>;
+    }
+    return Object.entries(result.summary.skip_counts ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  });
+
+  const confirmPattern = createMemo(() => {
+    const mode = confirmMode();
+    return mode.kind === "pattern" ? mode.pattern : null;
+  });
+
+  const canApplyLearn = createMemo(() => {
+    const preview = learnPreview();
+    return preview !== null && preview.proposals.length > 0 && learnLoading() === null;
+  });
+
+  function setNotice(message: string, ok: boolean) {
+    setCacheNotice(message);
+    setCacheNoticeOk(ok);
+  }
+
+  async function fetchCache(query: string, limit: number) {
+    listController?.abort();
+    const controller = new AbortController();
+    listController = controller;
+    const seq = ++listSeq;
+    setCacheLoading(true);
+    setCacheError(null);
+    setCacheUnavailable(null);
+    try {
+      const res = await listCache({ q: query, limit }, controller.signal);
+      if (disposed || seq !== listSeq) {
+        return;
+      }
+      setCacheData(res);
+      cacheDirty = false;
+    } catch (err) {
+      if (disposed || seq !== listSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setCacheData(null);
+        setCacheUnavailable(err.message);
+        return;
+      }
+      setCacheError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === listSeq) {
+        setCacheLoading(false);
+      }
+    }
+  }
+
+  async function fetchSuggestions(minHits: number, limit: number) {
+    suggestController?.abort();
+    const controller = new AbortController();
+    suggestController = controller;
+    const seq = ++suggestSeq;
+    setSuggestLoading(true);
+    setSuggestError(null);
+    setSuggestUnavailable(null);
+    setCopyStatus(null);
+    try {
+      const res = await suggestRules({ min_hits: minHits, limit }, controller.signal);
+      if (disposed || seq !== suggestSeq) {
+        return;
+      }
+      suggestLoadedOnce = true;
+      setSuggestData(res);
+    } catch (err) {
+      if (disposed || seq !== suggestSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setSuggestData(null);
+        setSuggestUnavailable(err.message);
+        return;
+      }
+      setSuggestError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === suggestSeq) {
+        setSuggestLoading(false);
+      }
+    }
+  }
+
+  function invalidateLearnState() {
+    learnController?.abort();
+    learnController = undefined;
+    learnSeq += 1;
+    setLearnLoading(null);
+    setLearnPreview(null);
+    setLearnApplied(null);
+    setLearnError(null);
+    setLearnMonarchAuthError(null);
+    setLearnUnavailable(null);
+  }
+
+  onSettled(() => {
+    void fetchCache("", DEFAULT_CACHE_LIMIT);
+    return () => {
+      disposed = true;
+      listController?.abort();
+      learnController?.abort();
+      suggestController?.abort();
+    };
+  });
+
+  function selectTab(tab: CacheTabId) {
+    setActiveTab(tab);
+    if (tab === "explorer" && cacheDirty) {
+      void fetchCache(appliedQuery(), appliedLimit());
+    }
+    if (tab === "rules" && !suggestLoadedOnce && !suggestLoading()) {
+      const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
+      const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
+      if (parsedMin.ok && parsedLimit.ok) {
+        void fetchSuggestions(parsedMin.value, parsedLimit.value);
+      }
+    }
+  }
+
+  function handleTabKeyDown(e: KeyboardEvent, currentIndex: number) {
+    let nextIndex = -1;
+    switch (e.key) {
+      case "ArrowRight":
+        nextIndex = (currentIndex + 1) % TABS.length;
+        break;
+      case "ArrowLeft":
+        nextIndex = (currentIndex - 1 + TABS.length) % TABS.length;
+        break;
+      case "Home":
+        nextIndex = 0;
+        break;
+      case "End":
+        nextIndex = TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+    const target = TABS[nextIndex];
+    if (!target) {
+      return;
+    }
+    e.preventDefault();
+    selectTab(target.id);
+    tabRefs.get(target.id)?.focus();
+  }
+
+  function handleCacheSearch(e: SubmitEvent) {
+    e.preventDefault();
+    const parsedLimit = parseBoundedInt(limitDraft(), 1, MAX_CACHE_LIMIT, "Limit");
+    if (!parsedLimit.ok) {
+      setCacheError(parsedLimit.error);
+      return;
+    }
+    const query = searchDraft().trim();
+    setAppliedQuery(query);
+    setAppliedLimit(parsedLimit.value);
+    setCacheNotice(null);
+    void fetchCache(query, parsedLimit.value);
+  }
+
+  async function handleDeleteKey(key: string) {
+    if (deletingKey() !== null || bulkBusy()) {
+      return;
+    }
+    setDeletingKey(key);
+    setCacheError(null);
+    setCacheNotice(null);
+    setConfirmMode({ kind: "none" });
+    try {
+      await deleteCacheKey(key);
+      if (disposed) {
+        return;
+      }
+      setNotice(`Deleted cache entry "${key}".`, true);
+      void fetchCache(appliedQuery(), appliedLimit());
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 404) {
+        setNotice(`Cache entry "${key}" was already removed; refreshing list.`, false);
+        void fetchCache(appliedQuery(), appliedLimit());
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setCacheUnavailable(err.message);
+        return;
+      }
+      setCacheError(formatErrorMessage(err));
+    } finally {
+      if (!disposed) {
+        setDeletingKey(null);
+      }
+    }
+  }
+
+  function handleRequestPatternDelete(e: SubmitEvent) {
+    e.preventDefault();
+    const pattern = patternDraft().trim();
+    if (!pattern) {
+      setCacheError("Enter a substring pattern to delete.");
+      return;
+    }
+    setCacheError(null);
+    setConfirmMode({ kind: "pattern", pattern });
+  }
+
+  async function handleConfirmPatternDelete(pattern: string) {
+    if (bulkBusy() || deletingKey() !== null) {
+      return;
+    }
+    setBulkBusy(true);
+    setCacheError(null);
+    setCacheNotice(null);
+    try {
+      const res = await deleteCachePattern(pattern);
+      if (disposed) {
+        return;
+      }
+      setConfirmMode({ kind: "none" });
+      setPatternDraft("");
+      setNotice(`Deleted ${res.deleted} cache entries matching "${pattern}".`, true);
+      void fetchCache(appliedQuery(), appliedLimit());
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setConfirmMode({ kind: "none" });
+        setCacheUnavailable(err.message);
+        return;
+      }
+      setCacheError(formatErrorMessage(err));
+    } finally {
+      if (!disposed) {
+        setBulkBusy(false);
+      }
+    }
+  }
+
+  async function handleConfirmClearAll() {
+    if (bulkBusy() || deletingKey() !== null) {
+      return;
+    }
+    setBulkBusy(true);
+    setCacheError(null);
+    setCacheNotice(null);
+    try {
+      const res = await clearCache();
+      if (disposed) {
+        return;
+      }
+      setConfirmMode({ kind: "none" });
+      setNotice(`Cleared ${res.cleared} cache entries.`, true);
+      void fetchCache(appliedQuery(), appliedLimit());
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setConfirmMode({ kind: "none" });
+        setCacheUnavailable(err.message);
+        return;
+      }
+      setCacheError(formatErrorMessage(err));
+    } finally {
+      if (!disposed) {
+        setBulkBusy(false);
+      }
+    }
+  }
+
+  async function handleLearnPreview(e: SubmitEvent) {
+    e.preventDefault();
+    if (learnLoading() !== null) {
+      return;
+    }
+    const parsedDays = parseBoundedInt(learnDaysDraft(), 1, MAX_LEARN_DAYS, "Days");
+    if (!parsedDays.ok) {
+      setLearnError(parsedDays.error);
+      return;
+    }
+    learnController?.abort();
+    const controller = new AbortController();
+    learnController = controller;
+    const seq = ++learnSeq;
+    setLearnLoading("preview");
+    setLearnPreview(null);
+    setLearnApplied(null);
+    setLearnError(null);
+    setLearnMonarchAuthError(null);
+    setLearnUnavailable(null);
+
+    const req: LearnRequest = {
+      days: parsedDays.value,
+      include_multi_item: learnIncludeMulti(),
+      dry_run: true,
+    };
+    const provider = learnProvider();
+    if (provider) {
+      req.provider = provider;
+    }
+
+    try {
+      const res = await runLearn(req, { signal: controller.signal });
+      if (disposed || seq !== learnSeq) {
+        return;
+      }
+      setLearnPreview(res);
+    } catch (err) {
+      if (disposed || seq !== learnSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+        setLearnMonarchAuthError(err.message);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setLearnUnavailable(err.message);
+        return;
+      }
+      setLearnError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === learnSeq) {
+        setLearnLoading(null);
+      }
+    }
+  }
+
+  async function handleLearnApply() {
+    const preview = learnPreview();
+    if (!preview || preview.proposals.length === 0 || learnLoading() !== null) {
+      return;
+    }
+    learnController?.abort();
+    const controller = new AbortController();
+    learnController = controller;
+    const seq = ++learnSeq;
+    setLearnLoading("apply");
+    setLearnError(null);
+    setLearnMonarchAuthError(null);
+    setLearnUnavailable(null);
+
+    const req: LearnRequest = {
+      days: preview.days,
+      include_multi_item: preview.include_multi_item,
+      dry_run: false,
+    };
+    if (preview.provider) {
+      req.provider = preview.provider;
+    }
+
+    try {
+      const res = await runLearn(req, { signal: controller.signal });
+      if (disposed || seq !== learnSeq) {
+        return;
+      }
+      setLearnPreview(null);
+      setLearnApplied(res);
+      cacheDirty = true;
+    } catch (err) {
+      if (disposed || seq !== learnSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+        setLearnMonarchAuthError(err.message);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setLearnUnavailable(err.message);
+        return;
+      }
+      setLearnError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === learnSeq) {
+        setLearnLoading(null);
+      }
+    }
+  }
+
+  function handleSuggestSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
+    if (!parsedMin.ok) {
+      setSuggestError(parsedMin.error);
+      return;
+    }
+    const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
+    if (!parsedLimit.ok) {
+      setSuggestError(parsedLimit.error);
+      return;
+    }
+    void fetchSuggestions(parsedMin.value, parsedLimit.value);
+  }
+
+  async function handleCopyYaml() {
+    const snippet = yamlSnippet();
+    if (!snippet) {
+      return;
+    }
+    try {
+      const clipboard = navigator.clipboard;
+      if (!clipboard || typeof clipboard.writeText !== "function") {
+        throw new Error("Clipboard API unavailable");
+      }
+      await clipboard.writeText(snippet);
+      if (disposed) {
+        return;
+      }
+      setCopyStatus({ ok: true, message: "Copied YAML snippet to clipboard." });
+    } catch {
+      if (disposed) {
+        return;
+      }
+      setCopyStatus({
+        ok: false,
+        message: "Could not copy automatically. Select the YAML snippet and copy it manually.",
+      });
+    }
+  }
+
+  return (
+    <div class="cache-view">
+      {authGuard()}
+
+      <div class="cache-header">
+        <h2>Cache &amp; Rules</h2>
+        <p class="cache-subtitle">
+          Inspect cached categorizations, learn overrides from Monarch, and generate deterministic
+          rules for <code>config.yaml</code>.
+        </p>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Cache tools">
+        <For each={TABS}>
+          {(tab, index) => (
+            <button
+              ref={(el) => {
+                tabRefs.set(tab.id, el);
+              }}
+              id={`cache-tab-${tab.id}`}
+              type="button"
+              role="tab"
+              class="tab"
+              aria-selected={activeTab() === tab.id ? "true" : "false"}
+              aria-controls={`cache-panel-${tab.id}`}
+              tabindex={activeTab() === tab.id ? 0 : -1}
+              onClick={() => selectTab(tab.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, index())}
+            >
+              {tab.label}
+            </button>
+          )}
+        </For>
+      </div>
+
+      <Show when={activeTab() === "explorer"}>
+        <section
+          id="cache-panel-explorer"
+          role="tabpanel"
+          aria-labelledby="cache-tab-explorer"
+          class="cache-panel"
+        >
+          <form class="filter-bar" onSubmit={handleCacheSearch} novalidate>
+            <div class="field cache-field-grow">
+              <label for="cache-search-input">Search</label>
+              <input
+                id="cache-search-input"
+                type="search"
+                class="input"
+                placeholder="Filter by item name or key"
+                value={searchDraft()}
+                onInput={(e) => setSearchDraft(e.currentTarget.value)}
+              />
+            </div>
+            <div class="field cache-field-narrow">
+              <label for="cache-limit-input">Limit</label>
+              <input
+                id="cache-limit-input"
+                type="number"
+                class="input tabular"
+                min={1}
+                max={MAX_CACHE_LIMIT}
+                value={limitDraft()}
+                onInput={(e) => setLimitDraft(e.currentTarget.value)}
+              />
+            </div>
+            <button type="submit" class="btn-primary" disabled={cacheLoading()}>
+              {cacheLoading() ? "Loading…" : "Search"}
+            </button>
+          </form>
+
+          <div class="cache-toolbar">
+            <form class="cache-pattern-form" onSubmit={handleRequestPatternDelete} novalidate>
+              <div class="field cache-field-grow">
+                <label for="cache-pattern-input">Delete by pattern</label>
+                <input
+                  id="cache-pattern-input"
+                  type="text"
+                  class="input"
+                  placeholder="Substring match (literal, case-insensitive)"
+                  value={patternDraft()}
+                  onInput={(e) => {
+                    setPatternDraft(e.currentTarget.value);
+                    if (confirmMode().kind === "pattern") {
+                      setConfirmMode({ kind: "none" });
+                    }
+                  }}
+                />
+              </div>
+              <button
+                type="submit"
+                class="btn-secondary"
+                disabled={bulkBusy() || deletingKey() !== null || !patternDraft().trim()}
+              >
+                Delete by pattern
+              </button>
+            </form>
+            <button
+              type="button"
+              class="btn-danger"
+              disabled={bulkBusy() || deletingKey() !== null}
+              onClick={() => {
+                setCacheError(null);
+                setConfirmMode({ kind: "clear" });
+              }}
+            >
+              Clear all
+            </button>
+          </div>
+
+          <Show when={confirmPattern()}>
+            {(pattern) => (
+              <section aria-label="Confirm pattern deletion" class="inline-confirm">
+                <span>
+                  Delete all cache entries containing <code>{pattern()}</code>?
+                </span>
+                <div class="cache-confirm-actions">
+                  <button
+                    type="button"
+                    class="btn-danger"
+                    disabled={bulkBusy()}
+                    onClick={() => void handleConfirmPatternDelete(pattern())}
+                  >
+                    {bulkBusy() ? "Deleting…" : "Confirm delete pattern"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    disabled={bulkBusy()}
+                    onClick={() => setConfirmMode({ kind: "none" })}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </section>
+            )}
+          </Show>
+
+          <Show when={confirmMode().kind === "clear"}>
+            <section aria-label="Confirm clearing cache" class="inline-confirm">
+              <span>Clear every cached item-to-category mapping? This cannot be undone.</span>
+              <div class="cache-confirm-actions">
+                <button
+                  type="button"
+                  class="btn-danger"
+                  disabled={bulkBusy()}
+                  onClick={() => void handleConfirmClearAll()}
+                >
+                  {bulkBusy() ? "Clearing…" : "Confirm clear all"}
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  disabled={bulkBusy()}
+                  onClick={() => setConfirmMode({ kind: "none" })}
+                >
+                  Cancel
+                </button>
+              </div>
+            </section>
+          </Show>
+
+          <Show when={cacheNotice()}>
+            {(msg) => (
+              <p role="status" class={cacheNoticeOk() ? "cache-status-ok" : "notice-banner"}>
+                {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={cacheUnavailable()}>
+            {(msg) => (
+              <p role="status" class="notice-banner">
+                Cache unavailable: {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={cacheError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={cacheLoading() && !cacheData()}>
+            <p class="loading-state">Loading cache entries…</p>
+          </Show>
+
+          <Show when={cacheData()}>
+            {(data) => (
+              <>
+                <div class="cache-count-bar">
+                  <span class="tabular">
+                    {data().count} {data().count === 1 ? "entry" : "entries"}
+                    <Show when={data().query}>
+                      {(q) => (
+                        <>
+                          {" "}
+                          matching <code>{q()}</code>
+                        </>
+                      )}
+                    </Show>
+                  </span>
+                </div>
+                <Show
+                  when={data().entries.length > 0}
+                  fallback={<p class="empty-state">No cached entries found.</p>}
+                >
+                  <div class="table-wrap">
+                    <table class="runs-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Key / Item</th>
+                          <th scope="col">Category</th>
+                          <th scope="col">Source</th>
+                          <th scope="col" class="num">
+                            Confidence
+                          </th>
+                          <th scope="col">Review</th>
+                          <th scope="col" class="num">
+                            Hits
+                          </th>
+                          <th scope="col">Model</th>
+                          <th scope="col">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={data().entries}>
+                          {(entry) => (
+                            <tr>
+                              <td>
+                                <div class="cache-item-cell">
+                                  <span class="cache-item-name">{entry.item_name}</span>
+                                  <code class="cache-key-code">{entry.cache_key}</code>
+                                </div>
+                              </td>
+                              <td>{entry.category_name || entry.category_id || "—"}</td>
+                              <td>
+                                <span class={["badge", sourceBadgeClass(entry)]}>
+                                  {entry.source}
+                                </span>
+                              </td>
+                              <td class="num tabular">
+                                {entry.confidence !== undefined ? entry.confidence.toFixed(2) : "—"}
+                              </td>
+                              <td>
+                                <Show
+                                  when={entry.needs_review}
+                                  fallback={<span class="badge badge-muted">OK</span>}
+                                >
+                                  <span class="badge badge-warn">Needs review</span>
+                                </Show>
+                              </td>
+                              <td class="num tabular">{entry.hit_count}</td>
+                              <td>{entry.model || "—"}</td>
+                              <td>
+                                <button
+                                  type="button"
+                                  class="btn-danger cache-btn-compact"
+                                  aria-label={`Delete ${entry.cache_key}`}
+                                  disabled={deletingKey() !== null || bulkBusy()}
+                                  onClick={() => void handleDeleteKey(entry.cache_key)}
+                                >
+                                  {deletingKey() === entry.cache_key ? "Deleting…" : "Delete"}
+                                </button>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </>
+            )}
+          </Show>
+        </section>
+      </Show>
+
+      <Show when={activeTab() === "learn"}>
+        <section
+          id="cache-panel-learn"
+          role="tabpanel"
+          aria-labelledby="cache-tab-learn"
+          class="cache-panel"
+        >
+          <p class="cache-subtitle">
+            Scan recent Monarch transactions for manual category changes. Preview first, then apply
+            approved proposals to the cache.
+          </p>
+
+          <form class="filter-bar" onSubmit={handleLearnPreview} novalidate>
+            <div class="field cache-field-narrow">
+              <label for="learn-days-input">Days</label>
+              <input
+                id="learn-days-input"
+                type="number"
+                class="input tabular"
+                min={1}
+                max={MAX_LEARN_DAYS}
+                value={learnDaysDraft()}
+                onInput={(e) => {
+                  setLearnDaysDraft(e.currentTarget.value);
+                  invalidateLearnState();
+                }}
+              />
+            </div>
+            <div class="field">
+              <label for="learn-provider-select">Provider</label>
+              <select
+                id="learn-provider-select"
+                class="select"
+                value={learnProvider()}
+                onChange={(e) => {
+                  setLearnProvider(e.currentTarget.value);
+                  invalidateLearnState();
+                }}
+              >
+                <For each={PROVIDERS}>
+                  {(opt) => <option value={opt.value}>{opt.label}</option>}
+                </For>
+              </select>
+            </div>
+            <label class="cache-checkbox" for="learn-multi-item-checkbox">
+              <input
+                id="learn-multi-item-checkbox"
+                type="checkbox"
+                checked={learnIncludeMulti()}
+                onChange={(e) => {
+                  setLearnIncludeMulti(e.currentTarget.checked);
+                  invalidateLearnState();
+                }}
+              />
+              Include multi-item orders
+            </label>
+            <div class="cache-actions-row">
+              <button type="submit" class="btn-primary" disabled={learnLoading() !== null}>
+                {learnLoading() === "preview" ? "Previewing…" : "Step 1: Preview"}
+              </button>
+              <button
+                type="button"
+                class="btn-secondary"
+                disabled={!canApplyLearn()}
+                onClick={() => void handleLearnApply()}
+              >
+                {learnLoading() === "apply" ? "Applying…" : "Step 2: Apply to Cache"}
+              </button>
+            </div>
+          </form>
+
+          <Show when={learnMonarchAuthError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                Monarch authentication failed: {msg()} Your local API token was kept; reconnect
+                Monarch and try again.
+              </p>
+            )}
+          </Show>
+
+          <Show when={learnUnavailable()}>
+            {(msg) => (
+              <p role="status" class="notice-banner">
+                Learn unavailable: {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={learnError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show
+            when={activeLearnResult()}
+            fallback={
+              <p class="empty-state">
+                Run Step 1: Preview to inspect proposed updates before writing to the cache.
+              </p>
+            }
+          >
+            {(result) => (
+              <div class="cache-panel">
+                <p role="status" class={result().dry_run ? "notice-banner" : "cache-status-ok"}>
+                  {result().dry_run
+                    ? `Preview ready for the last ${result().days} days${result().provider ? ` (${result().provider})` : ""}. No cache changes written yet.`
+                    : `Applied ${result().summary.applied} proposal(s) to the cache (${result().summary.preserved} preserved).`}
+                </p>
+
+                <dl class="counts-grid">
+                  <div class="count-item">
+                    <dt>Scanned</dt>
+                    <dd class="count-value">{result().summary.records_scanned}</dd>
+                  </div>
+                  <div class="count-item">
+                    <dt>Proposals</dt>
+                    <dd class="count-value">{result().summary.proposals}</dd>
+                  </div>
+                  <div class="count-item">
+                    <dt>Skipped</dt>
+                    <dd class={["count-value", { "count-warn": result().summary.skipped > 0 }]}>
+                      {result().summary.skipped}
+                    </dd>
+                  </div>
+                  <Show when={!result().dry_run}>
+                    <div class="count-item">
+                      <dt>Applied</dt>
+                      <dd class="count-value">{result().summary.applied}</dd>
+                    </div>
+                    <div class="count-item">
+                      <dt>Preserved</dt>
+                      <dd class="count-value">{result().summary.preserved}</dd>
+                    </div>
+                  </Show>
+                </dl>
+
+                <div class="cache-learn-section">
+                  <h3>Proposals</h3>
+                  <Show
+                    when={result().proposals.length > 0}
+                    fallback={<p class="empty-state">No category updates proposed.</p>}
+                  >
+                    <div class="table-wrap">
+                      <table class="runs-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Item</th>
+                            <th scope="col">Category change</th>
+                            <th scope="col">Provider</th>
+                            <th scope="col">Order</th>
+                            <th scope="col">Processed</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={result().proposals}>
+                            {(proposal) => (
+                              <tr>
+                                <td>
+                                  <div class="cache-item-cell">
+                                    <span class="cache-item-name">{proposal.item_name}</span>
+                                    <code class="cache-key-code">{proposal.cache_key}</code>
+                                  </div>
+                                </td>
+                                <td>
+                                  <span>
+                                    {proposal.old_category_name ||
+                                      proposal.old_category_id ||
+                                      "(uncached)"}
+                                  </span>
+                                  <span class="cache-arrow" aria-hidden="true">
+                                    →
+                                  </span>
+                                  <strong>
+                                    {proposal.new_category_name || proposal.new_category_id || "—"}
+                                  </strong>
+                                </td>
+                                <td>{proposal.provider}</td>
+                                <td class="cache-mono">{proposal.order_id}</td>
+                                <td class="tabular">
+                                  {proposal.processed_at
+                                    ? formatTimestamp(proposal.processed_at)
+                                    : "—"}
+                                </td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="cache-learn-section">
+                  <h3>Skips</h3>
+                  <Show when={skipCountEntries().length > 0}>
+                    <div class="cache-skip-badges">
+                      <For each={skipCountEntries()}>
+                        {([reason, count]) => (
+                          <span class="badge badge-muted tabular">
+                            {reason}: {count}
+                          </span>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show
+                    when={result().skips.length > 0}
+                    fallback={<p class="empty-state">No skipped records.</p>}
+                  >
+                    <div class="table-wrap">
+                      <table class="runs-table">
+                        <thead>
+                          <tr>
+                            <th scope="col">Order</th>
+                            <th scope="col">Provider</th>
+                            <th scope="col">Item</th>
+                            <th scope="col">Reason</th>
+                            <th scope="col">Detail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={result().skips}>
+                            {(skip) => (
+                              <tr>
+                                <td class="cache-mono">{skip.order_id}</td>
+                                <td>{skip.provider || "—"}</td>
+                                <td>{skip.item_name || "—"}</td>
+                                <td>
+                                  <span class="badge badge-warn">{skip.reason}</span>
+                                </td>
+                                <td>{skip.detail || "—"}</td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
+                    </div>
+                  </Show>
+                </div>
+              </div>
+            )}
+          </Show>
+        </section>
+      </Show>
+
+      <Show when={activeTab() === "rules"}>
+        <section
+          id="cache-panel-rules"
+          role="tabpanel"
+          aria-labelledby="cache-tab-rules"
+          class="cache-panel"
+        >
+          <form class="filter-bar" onSubmit={handleSuggestSubmit} novalidate>
+            <div class="field cache-field-narrow">
+              <label for="rules-min-hits-input">Min hits</label>
+              <input
+                id="rules-min-hits-input"
+                type="number"
+                class="input tabular"
+                min={1}
+                value={minHitsDraft()}
+                onInput={(e) => setMinHitsDraft(e.currentTarget.value)}
+              />
+            </div>
+            <div class="field cache-field-narrow">
+              <label for="rules-limit-input">Limit</label>
+              <input
+                id="rules-limit-input"
+                type="number"
+                class="input tabular"
+                min={1}
+                max={MAX_SUGGEST_LIMIT}
+                value={suggestLimitDraft()}
+                onInput={(e) => setSuggestLimitDraft(e.currentTarget.value)}
+              />
+            </div>
+            <button type="submit" class="btn-primary" disabled={suggestLoading()}>
+              {suggestLoading() ? "Loading…" : "Refresh suggestions"}
+            </button>
+          </form>
+
+          <Show when={suggestUnavailable()}>
+            {(msg) => (
+              <p role="status" class="notice-banner">
+                Rule suggestions unavailable: {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={suggestError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={suggestLoading() && !suggestData()}>
+            <p class="loading-state">Loading rule suggestions…</p>
+          </Show>
+
+          <Show when={suggestData()}>
+            {(data) => (
+              <Show
+                when={data().suggestions.length > 0}
+                fallback={
+                  <p class="empty-state">
+                    No new rule suggestions found from user or learned cache entries.
+                  </p>
+                }
+              >
+                <div class="table-wrap">
+                  <table class="runs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Type</th>
+                        <th scope="col">Pattern</th>
+                        <th scope="col">Category</th>
+                        <th scope="col" class="num">
+                          Hits
+                        </th>
+                        <th scope="col" class="num">
+                          Matches
+                        </th>
+                        <th scope="col">Sources</th>
+                        <th scope="col">Examples</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={data().suggestions}>
+                        {(rule) => (
+                          <tr>
+                            <td>
+                              <span class={["badge", rule.contains ? "badge-muted" : "badge-ok"]}>
+                                {rule.contains ? "contains" : "exact"}
+                              </span>
+                            </td>
+                            <td>
+                              <code class="cache-mono">{rule.contains ?? rule.exact ?? ""}</code>
+                            </td>
+                            <td>{rule.category}</td>
+                            <td class="num tabular">{rule.total_hits}</td>
+                            <td class="num tabular">{rule.match_count}</td>
+                            <td>{rule.sources.join(", ") || "—"}</td>
+                            <td>{formatExamplesCell(rule.examples)}</td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="card cache-yaml-card">
+                  <div class="cache-yaml-head">
+                    <h3>
+                      <code>config.yaml</code> snippet
+                    </h3>
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      onClick={() => void handleCopyYaml()}
+                    >
+                      Copy YAML
+                    </button>
+                  </div>
+                  <Show when={copyStatus()}>
+                    {(status) => (
+                      <p role="status" class={status().ok ? "cache-status-ok" : "notice-banner"}>
+                        {status().message}
+                      </p>
+                    )}
+                  </Show>
+                  <pre class="cache-yaml-pre">
+                    <code>{yamlSnippet()}</code>
+                  </pre>
+                </div>
+              </Show>
+            )}
+          </Show>
+        </section>
+      </Show>
+    </div>
+  );
+}

@@ -1,0 +1,190 @@
+.cache-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1.5rem;
+}
+
+.cache-header {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.cache-header h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.cache-subtitle {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.cache-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+}
+
+.cache-field-grow {
+  flex: 1 1 14rem;
+}
+
+.cache-field-narrow {
+  width: 6.5rem;
+}
+
+.cache-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.15rem;
+  font-size: 0.88rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.cache-checkbox input {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+
+.cache-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  padding: 0.85rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+
+.cache-pattern-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.65rem;
+  flex: 1 1 18rem;
+}
+
+.cache-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.cache-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.cache-item-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+}
+
+.cache-item-name {
+  font-weight: 550;
+}
+
+.cache-key-code {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
+.cache-count-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.84rem;
+  color: var(--text-muted);
+}
+
+.cache-learn-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.cache-learn-section h3 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 650;
+}
+
+.cache-skip-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.cache-arrow {
+  color: var(--text-muted);
+  padding: 0 0.35rem;
+}
+
+.cache-yaml-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.cache-yaml-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.cache-yaml-head h3 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 650;
+}
+
+.cache-yaml-pre {
+  margin: 0;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.cache-status-ok {
+  margin: 0;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 0.4rem;
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: 0.88rem;
+}
+
+.cache-btn-compact {
+  padding: 0.28rem 0.6rem;
+  font-size: 0.8rem;
+}
+
+.cache-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  word-break: break-word;
+}
