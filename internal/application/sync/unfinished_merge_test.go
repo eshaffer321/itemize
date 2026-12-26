@@ -415,7 +415,9 @@ func TestUnfinishedMerge_RecordedChargesHeldFromOtherOrders(t *testing.T) {
 
 	require.NoError(t, errs["112-OTHER"])
 	assert.NotContains(t, e.txSvc.calls, "update:t20")
-	assert.False(t, e.store.IsProcessed("112-OTHER"))
+	isProcessed, err := e.store.IsProcessed("112-OTHER")
+	require.NoError(t, err)
+	assert.False(t, isProcessed)
 }
 
 // Regression (#217, review): skipping the merged order in review releases the
@@ -438,7 +440,9 @@ func TestUnfinishedMerge_HeldThroughReviewSkip(t *testing.T) {
 	require.NoError(t, errs["112-OTHER"])
 	assert.NotContains(t, e.txSvc.calls, "update:t20")
 	assert.Contains(t, e.txSvc.txns, "t20", "skipped, so not deleted either")
-	assert.False(t, e.store.IsProcessed("112-OTHER"))
+	isProcessed, err := e.store.IsProcessed("112-OTHER")
+	require.NoError(t, err)
+	assert.False(t, isProcessed)
 }
 
 // Regression (#217, review): a -force run that merges a synced order's charges

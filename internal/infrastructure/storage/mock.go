@@ -41,6 +41,7 @@ type MockRepository struct {
 	// Error injection for testing error paths
 	SaveRecordErr      error
 	GetRecordErr       error
+	IsProcessedErr     error
 	GetStatsErr        error
 	StartSyncRunErr    error
 	CompleteSyncRunErr error
@@ -208,13 +209,16 @@ func (m *MockRepository) GetRecord(orderID string) (*ProcessingRecord, error) {
 }
 
 // IsProcessed checks if an order exists with success status and not dry-run
-func (m *MockRepository) IsProcessed(orderID string) bool {
+func (m *MockRepository) IsProcessed(orderID string) (bool, error) {
 	m.IsProcessedCalled = true
+	if m.IsProcessedErr != nil {
+		return false, m.IsProcessedErr
+	}
 	record, ok := m.records[orderID]
 	if !ok {
-		return false
+		return false, nil
 	}
-	return record.Status == "success" && !record.DryRun
+	return record.Status == "success" && !record.DryRun, nil
 }
 
 // TransactionClaims returns every transaction that a synced order currently owns.
@@ -638,6 +642,7 @@ func (m *MockRepository) Reset() {
 	m.LastSavedLedger = nil
 	m.SaveRecordErr = nil
 	m.GetRecordErr = nil
+	m.IsProcessedErr = nil
 	m.StartSyncRunErr = nil
 	m.CompleteSyncRunErr = nil
 	m.LogAPICallErr = nil

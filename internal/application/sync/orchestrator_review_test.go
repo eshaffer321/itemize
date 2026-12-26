@@ -169,7 +169,9 @@ func TestOrchestratorReview_EditSaveTrue_PersistsOverrideAndPendingRepairKeepsEd
 	assert.Equal(t, "posted-1", rc.updatedTransactionID)
 	require.NotNil(t, rc.updatedParams)
 	assert.Equal(t, "elec", *rc.updatedParams.CategoryID, "pending->posted repair must preserve the user edit")
-	assert.True(t, store.IsProcessed(order.id))
+	isProcessed, err := store.IsProcessed(order.id)
+	require.NoError(t, err)
+	assert.True(t, isProcessed)
 }
 
 func TestOrchestratorReview_EditSaveFalse_EvictsRejectedLLMGuess(t *testing.T) {
@@ -262,7 +264,9 @@ func TestOrchestratorReview_Skip_LeavesUnprocessedRollsBackLLMAndReleasesTxn(t *
 	assert.False(t, p1)
 	assert.True(t, s1)
 	assert.Equal(t, OutcomeSkippedByUser, rep1.Outcome)
-	assert.False(t, store.IsProcessed("ORD-SKIP-1"))
+	isProcessed, err := store.IsProcessed("ORD-SKIP-1")
+	require.NoError(t, err)
+	assert.False(t, isProcessed)
 	rec1, _ := store.GetRecord("ORD-SKIP-1")
 	assert.Nil(t, rec1, "skipped order must not record an error or success row")
 	cachedAfterSkip, _ := store.PeekCachedCategory("widget")
@@ -276,7 +280,9 @@ func TestOrchestratorReview_Skip_LeavesUnprocessedRollsBackLLMAndReleasesTxn(t *
 	require.NoError(t, err2)
 	assert.True(t, p2)
 	assert.False(t, s2)
-	assert.True(t, store.IsProcessed("ORD-APPROVE-2"))
+	isProcessed, err = store.IsProcessed("ORD-APPROVE-2")
+	require.NoError(t, err)
+	assert.True(t, isProcessed)
 }
 
 func TestOrchestratorReview_WriteFailureDoesNotPersistOverride(t *testing.T) {

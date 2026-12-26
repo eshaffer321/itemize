@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -807,4 +808,106 @@ func TestConvertOrderItemsAndSplitsPreserveSKU(t *testing.T) {
 	require.Len(t, splits, 1)
 	require.Len(t, splits[0].Items, 1)
 	assert.Equal(t, "1553261", splits[0].Items[0].SKU)
+}
+
+type isProcessedOnlyRepo struct {
+	*storage.MockRepository
+	processed bool
+	err       error
+}
+
+func (r *isProcessedOnlyRepo) GetRecord(string) (*storage.ProcessingRecord, error) {
+	r.GetRecordCalled = true
+	return nil, nil
+}
+
+func (r *isProcessedOnlyRepo) IsProcessed(string) (bool, error) {
+	r.IsProcessedCalled = true
+	return r.processed, r.err
+}
+
+func TestProcessOrderWithReport_IsProcessedErrorFailsClosed(t *testing.T) {
+	testenv.Isolate(t)
+
+	dedupErr := errors.New("sqlite busy")
+	orderDate := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name        string
+		processed   bool
+		err         error
+		wantSkipped bool
+		wantOutcome OrderOutcome
+		wantReason  string
+	}{
+		{
+			name:        "returns error and skips Monarch write when IsProcessed fails",
+			processed:   false,
+			err:         dedupErr,
+			wantSkipped: false,
+			wantOutcome: OutcomeError,
+			wantReason:  "check processing status: sqlite busy",
+		},
+		{
+			name:        "skips already processed order when IsProcessed returns true without error",
+			processed:   true,
+			err:         nil,
+			wantSkipped: true,
+			wantOutcome: OutcomeSkippedProcessed,
+			wantReason:  "already processed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &isProcessedOnlyRepo{
+				MockRepository: storage.NewMockRepository(),
+				processed:      tc.processed,
+				err:            tc.err,
+			}
+			hm := &stubHandlerMonarch{}
+			orch := newReviewTestOrchestrator(store, &stubLLMChat{
+				response: `{"categorizations":[{"item_name":"Coffee","category_id":"groc","category_name":"Groceries","confidence":0.95}]}`,
+			}, hm, nil)
+
+			order := &mockSimpleOrder{
+				id:           "ORD-ISPROC-1",
+				date:         orderDate,
+				total:        20.00,
+				subtotal:     20.00,
+				providerName: "Costco",
+				items:        []providers.OrderItem{&mockOrderItem{name: "Coffee", price: 20.00, quantity: 1}},
+			}
+			txns := []*monarch.Transaction{
+				{ID: "txn-1", Amount: -20.00, Date: toMonarchDate(orderDate)},
+			}
+			used := make(map[string]bool)
+
+			processed, skipped, report, err := orch.processOrderWithReport(
+				context.Background(),
+				order,
+				txns,
+				used,
+				reviewTestCatList,
+				reviewTestMonarchCats,
+				Options{},
+			)
+
+			assert.True(t, store.GetRecordCalled)
+			assert.True(t, store.IsProcessedCalled)
+			assert.False(t, processed)
+			assert.Equal(t, tc.wantSkipped, skipped)
+			require.NotNil(t, report)
+			assert.Equal(t, tc.wantOutcome, report.Outcome)
+			assert.Equal(t, tc.wantReason, report.Reason)
+			assert.Empty(t, hm.updatedTxnID)
+			assert.False(t, used["txn-1"])
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				assert.Contains(t, err.Error(), "check processing status")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }

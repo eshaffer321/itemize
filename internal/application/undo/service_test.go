@@ -141,7 +141,9 @@ func TestService_SingleCategoryUndo(t *testing.T) {
 	assert.False(t, plan.Actions[0].NeedUnsplit)
 	assert.True(t, plan.Actions[0].SetTags)
 	assert.Empty(t, fm.calls, "Plan must make zero Monarch writes")
-	assert.True(t, store.IsProcessed("ORD-SINGLE"), "Plan must not mutate local storage")
+	processed, err := store.IsProcessed("ORD-SINGLE")
+	require.NoError(t, err)
+	assert.True(t, processed, "Plan must not mutate local storage")
 
 	res, err := svc.Apply(ctx, plan)
 	require.NoError(t, err)
@@ -165,7 +167,9 @@ func TestService_SingleCategoryUndo(t *testing.T) {
 	assert.NotNil(t, fm.tagUpdateCalls[0].tags, "empty tag slice must be non-nil []string{}")
 	assert.Empty(t, fm.tagUpdateCalls[0].tags)
 
-	assert.False(t, store.IsProcessed("ORD-SINGLE"))
+	processed, err = store.IsProcessed("ORD-SINGLE")
+	require.NoError(t, err)
+	assert.False(t, processed)
 }
 
 func TestService_SplitUndoUnsplitsBeforeUpdateAndLeavesUntouchedOwnerAlone(t *testing.T) {
@@ -231,7 +235,9 @@ func TestService_SplitUndoUnsplitsBeforeUpdateAndLeavesUntouchedOwnerAlone(t *te
 	assert.Empty(t, fm.splitUpdateCalls[0].splits)
 	assert.Nil(t, fm.updateCalls[0].params.OwnerUserID, "must leave owner untouched when !OwnerModified")
 	assert.Equal(t, []string{"tag-keep"}, fm.tagUpdateCalls[0].tags)
-	assert.False(t, store.IsProcessed("ORD-SPLIT"))
+	processed, err := store.IsProcessed("ORD-SPLIT")
+	require.NoError(t, err)
+	assert.False(t, processed)
 }
 
 func TestService_LastAndProviderSelection(t *testing.T) {
@@ -343,7 +349,9 @@ func TestService_ConsolidatedDeletedAndMissingAndLegacyCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, resSplit.TransactionsUnsplit)
 		assert.Equal(t, []string{"update_splits:TXN-LS"}, fm.calls)
-		assert.False(t, store.IsProcessed("ORD-LEG-SPLIT"))
+		processed, err := store.IsProcessed("ORD-LEG-SPLIT")
+		require.NoError(t, err)
+		assert.False(t, processed)
 
 		fm.calls = nil
 		planSingle, err := svc.Plan(ctx, Options{OrderID: "ORD-LEG-SINGLE"})
@@ -355,7 +363,9 @@ func TestService_ConsolidatedDeletedAndMissingAndLegacyCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, resSingle.TransactionsRestored)
 		assert.Empty(t, fm.calls)
-		assert.False(t, store.IsProcessed("ORD-LEG-SINGLE"))
+		processed, err = store.IsProcessed("ORD-LEG-SINGLE")
+		require.NoError(t, err)
+		assert.False(t, processed)
 	})
 
 	t.Run("missing Monarch transaction resets local state with warning", func(t *testing.T) {
@@ -382,7 +392,9 @@ func TestService_ConsolidatedDeletedAndMissingAndLegacyCases(t *testing.T) {
 		assert.Equal(t, 0, res.TransactionsRestored)
 		assert.True(t, res.LocalStateReset)
 		assert.NotEmpty(t, res.Warnings)
-		assert.False(t, store.IsProcessed("ORD-MISS"))
+		processed, err := store.IsProcessed("ORD-MISS")
+		require.NoError(t, err)
+		assert.False(t, processed)
 	})
 }
 
@@ -433,7 +445,9 @@ func TestService_ErrorsAndFailurePreservesState(t *testing.T) {
 	require.NoError(t, err)
 	_, err = svc.Apply(ctx, plan)
 	require.Error(t, err)
-	assert.True(t, store.IsProcessed("ORD-OK"), "Monarch failure must not mark order reverted")
+	processed, err := store.IsProcessed("ORD-OK")
+	require.NoError(t, err)
+	assert.True(t, processed, "Monarch failure must not mark order reverted")
 	snaps, err := store.GetTransactionSnapshots("ORD-OK")
 	require.NoError(t, err)
 	assert.Len(t, snaps, 1, "snapshot must stay active for retry after Monarch error")
@@ -555,13 +569,17 @@ func TestService_EdgeCasesAndApplyFailures(t *testing.T) {
 		require.NoError(t, err)
 		_, err = svc.Apply(ctx, plan)
 		require.Error(t, err)
-		assert.True(t, store.IsProcessed("ORD-ERR-SP"))
+		processed, err := store.IsProcessed("ORD-ERR-SP")
+		require.NoError(t, err)
+		assert.True(t, processed)
 
 		fm.updateSplitEr = nil
 		fm.setTagsErr = errors.New("tags error")
 		_, err = svc.Apply(ctx, plan)
 		require.Error(t, err)
-		assert.True(t, store.IsProcessed("ORD-ERR-SP"))
+		processed, err = store.IsProcessed("ORD-ERR-SP")
+		require.NoError(t, err)
+		assert.True(t, processed)
 	})
 
 	t.Run("consolidated primary preserves migrated user tags from deleted extras", func(t *testing.T) {

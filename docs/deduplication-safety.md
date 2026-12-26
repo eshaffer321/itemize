@@ -11,24 +11,32 @@ The system has **TWO independent layers** of deduplication protection:
 **Location:** `IsProcessed` in `internal/infrastructure/storage/sqlite.go`
 
 ```go
-func (s *Storage) IsProcessed(orderID string) bool {
+func (s *Storage) IsProcessed(orderID string) (bool, error) {
 	var count int
 	query := `SELECT COUNT(*) FROM processing_records WHERE order_id = ? AND dry_run = 0 AND status = 'success'`
-	err := s.db.QueryRow(query, orderID).Scan(&count)
-	return err == nil && count > 0
+	if err := s.db.QueryRow(query, orderID).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 ```
 
 **What it does:**
 - Tracks successfully processed live orders in SQLite (`dry_run = 0` and `status = 'success'`)
 - Ignores `dry-run`, `pending`, and `failed` attempts so simulations and failures remain retryable
+- Returns SQL read errors so callers fail closed instead of treating a failed lookup as "not processed"
 - Can be bypassed with the `-force` flag (except for contested orders whose transaction ownership is ambiguous)
 
-**Used at:** `processOrderWithReport` in `internal/application/sync/orchestrator.go`
+**Used at:** `processOrderWithReport` in `internal/application/sync/orchestrator.go` (and `processAmazonReturns` in `internal/application/sync/amazon_returns.go`, which taints any same-amount refund group when a member's lookup errors)
 ```go
 if (!opts.Force || contested) && o.storage != nil {
 	// Reconcile stored pending/posted transaction state first...
-	if o.storage.IsProcessed(order.GetID()) {
+	processed, err := o.storage.IsProcessed(order.GetID())
+	if err != nil {
+		// Fail closed with OutcomeError
+		return false, false, &r, fmt.Errorf("check processing status: %w", err)
+	}
+	if processed {
 		o.logger.Debug("Skipping already processed order", "order_id", order.GetID())
 		return false, true, &r, nil
 	}
@@ -98,7 +106,7 @@ the same category and notes; it does not create splits.
 
 2. **Database Check (Layer 1) - FAILS**
    ```go
-   o.storage.IsProcessed(order.GetID()) // Returns FALSE (no DB record)
+   o.storage.IsProcessed(order.GetID()) // Returns (false, nil) (no DB record)
    ```
    - ❌ Layer 1 protection is gone
    - System proceeds to next step

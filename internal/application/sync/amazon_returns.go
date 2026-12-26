@@ -54,6 +54,7 @@ func (o *Orchestrator) processAmazonReturns(
 	}
 	groupsByKey := make(map[string]*refundGroup)
 	groups := make([]*refundGroup, 0)
+	taintedKeys := make(map[string]bool)
 	for _, record := range returns {
 		if opts.OrderID != "" && record.OrderID != opts.OrderID && record.RMAID != opts.OrderID {
 			continue
@@ -62,12 +63,33 @@ func (o *Orchestrator) processAmazonReturns(
 			continue
 		}
 		refund := amazonprovider.NewRefundOrder(record)
-		if !opts.Force && o.storage != nil && o.storage.IsProcessed(refund.GetID()) {
-			o.logger.Debug("Skipping already processed Amazon refund", "refund_id", refund.GetID())
-			continue
-		}
 		// Group by the credit the bank feed shows, not the Return Center total.
 		key := fmt.Sprintf("%s|%.2f", record.RefundIssuedAt.Format("2006-01-02"), record.BankRefundAmount())
+		if !opts.Force && o.storage != nil {
+			processed, err := o.storage.IsProcessed(refund.GetID())
+			if err != nil {
+				// Do not call o.recordError here: avoid writing to SQLite or appending
+				// a spurious processing_attempts row (status='failed') on a dedup read
+				// error, including in -dry-run.
+				result.ErrorCount++
+				wrapped := fmt.Errorf("amazon refund %s (order %s, $%.2f): check processing status: %w", record.RMAID, record.OrderID, record.BankRefundAmount(), err)
+				result.Errors = append(result.Errors, wrapped)
+				o.logger.Error("Amazon refund deduplication check failed", "order_id", record.OrderID, "rma_id", record.RMAID, "error", err)
+				o.recordOrderReport(result, opts, OrderReport{
+					OrderID:    record.OrderID,
+					OrderDate:  refund.GetDate(),
+					OrderTotal: record.BankRefundAmount(),
+					Outcome:    OutcomeError,
+					Reason:     fmt.Sprintf("check processing status: %v", err),
+				})
+				taintedKeys[key] = true
+				continue
+			}
+			if processed {
+				o.logger.Debug("Skipping already processed Amazon refund", "refund_id", refund.GetID())
+				continue
+			}
+		}
 		group := groupsByKey[key]
 		if group == nil {
 			group = &refundGroup{key: key}
@@ -80,6 +102,22 @@ func (o *Orchestrator) processAmazonReturns(
 	for _, group := range groups {
 		if o.quit {
 			return
+		}
+		if taintedKeys[group.key] {
+			const skipReason = "same-amount refund group incomplete after dedup read error"
+			for _, record := range group.records {
+				refund := amazonprovider.NewRefundOrder(record)
+				result.RefundSkippedCount++
+				o.logger.Warn("Amazon refund left untouched", "order_id", record.OrderID, "rma_id", record.RMAID, "group", group.key, "reason", skipReason)
+				o.recordOrderReport(result, opts, OrderReport{
+					OrderID:    record.OrderID,
+					OrderDate:  refund.GetDate(),
+					OrderTotal: record.BankRefundAmount(),
+					Outcome:    OutcomeSkipped,
+					Reason:     skipReason,
+				})
+			}
+			continue
 		}
 		if len(group.records) > 1 {
 			o.processAmazonRefundGroup(ctx, group.key, group.records, transactions, claims, catCategories, monarchCategories, opts, result)
