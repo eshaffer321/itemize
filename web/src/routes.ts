@@ -1,5 +1,7 @@
 import type { Component } from "solid-js";
 import { HealthView } from "./HealthView";
+import { OrderDetailView } from "./views/orders/OrderDetailView";
+import { OrdersView } from "./views/orders/OrdersView";
 import { SyncView } from "./views/sync/SyncView";
 import { UnmatchedView } from "./views/unmatched/UnmatchedView";
 
@@ -29,5 +31,17 @@ export const routes: readonly RouteEntry[] = [
     label: "Unmatched",
     nav: true,
     component: UnmatchedView,
+  },
+  {
+    path: "/orders",
+    label: "Orders",
+    nav: true,
+    component: OrdersView,
+  },
+  {
+    path: "/orders/:id",
+    label: "Order detail",
+    nav: false,
+    component: OrderDetailView,
   },
 ];

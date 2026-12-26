@@ -1,0 +1,1241 @@
+import { render } from "@solidjs/web";
+import { flush } from "solid-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { App } from "../../App";
+import { clearStoredToken, getStoredToken, setStoredToken } from "../../api";
+import { navigate } from "../../router";
+import {
+  type DoctorResponse,
+  ErrCodeMonarchAuthFailed,
+  ErrCodeNotFound,
+  ErrCodeOrderAlreadyReverted,
+  ErrCodeOrderNotRevertible,
+  ErrCodeServiceUnavailable,
+  ErrCodeUnauthorized,
+  ErrCodeUndoConflict,
+  type ItemSearchResponse,
+  type ItemSearchResultResponse,
+  type LedgerListResponse,
+  type OrderDetailResponse,
+  type OrderListResponse,
+  type OrderResponse,
+  type StatsResponse,
+  type StatusResponse,
+  type UndoPlanResponse,
+  type UndoResponse,
+  type UndoSnapshotsResponse,
+} from "../../types.generated";
+
+let dispose: (() => void) | undefined;
+
+const ENCODED_SAMPLE_ORDER_ID = "homedepot-refund:WN123456";
+const ENCODED_SAMPLE_ORDER_PATH = "homedepot-refund%3AWN123456";
+
+const sampleStats: StatsResponse = {
+  window_days: 30,
+  total_processed: 12,
+  success_count: 9,
+  provisional_count: 1,
+  failed_count: 1,
+  pending_count: 0,
+  reverted_count: 1,
+  skipped_count: 0,
+  other_count: 0,
+  dry_run_count: 0,
+  total_amount: 420.5,
+  average_order_amount: 35.04,
+  total_splits: 18,
+  provider_stats: [
+    {
+      provider: "homedepot",
+      count: 2,
+      success_count: 2,
+      provisional_count: 0,
+      total_amount: 120.0,
+    },
+  ],
+};
+
+const sampleWalmartOrder: OrderResponse = {
+  order_id: "WM-1001",
+  provider: "walmart",
+  order_date: "2026-12-18",
+  processed_at: "2026-12-18T14:30:00Z",
+  order_total: 64.12,
+  order_subtotal: 60.0,
+  order_tax: 4.12,
+  transaction_amount: 64.12,
+  status: "provisional",
+  item_count: 5,
+  split_count: 2,
+  dry_run: true,
+};
+
+const sampleCostcoOrder: OrderResponse = {
+  order_id: "COSTCO-2002",
+  provider: "costco",
+  order_date: "2026-12-01",
+  processed_at: "2026-12-02T09:15:00Z",
+  order_total: 150.0,
+  order_subtotal: 140.0,
+  order_tax: 10.0,
+  transaction_amount: 150.0,
+  status: "reverted",
+  item_count: 3,
+  split_count: 2,
+  dry_run: false,
+};
+
+const sampleOrdersPage1: OrderListResponse = {
+  orders: [
+    {
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      provider: "homedepot",
+      transaction_id: "txn-hd-1",
+      order_date: "2026-12-20",
+      processed_at: "2026-12-21T10:00:00Z",
+      order_total: -45.67,
+      order_subtotal: -42.0,
+      order_tax: -3.67,
+      transaction_amount: -45.67,
+      status: "success",
+      item_count: 2,
+      split_count: 1,
+      dry_run: false,
+      category_name: "Home Improvement",
+    },
+    sampleWalmartOrder,
+  ],
+  total_count: 30,
+  limit: 25,
+  offset: 0,
+};
+
+const sampleOrdersPage2: OrderListResponse = {
+  orders: [sampleCostcoOrder],
+  total_count: 30,
+  limit: 25,
+  offset: 25,
+};
+
+const sampleDrillItem: ItemSearchResultResponse = {
+  order_id: ENCODED_SAMPLE_ORDER_ID,
+  provider: "homedepot",
+  order_date: "2026-12-20",
+  item_name: "Cordless Drill Bit Set",
+  item_price: 29.99,
+  sku: "HD-9988",
+  category: "Tools",
+};
+
+const sampleItemSearch: ItemSearchResponse = {
+  query: "drill",
+  count: 1,
+  items: [sampleDrillItem],
+};
+
+const sampleOrderDetail: OrderDetailResponse = {
+  order_id: ENCODED_SAMPLE_ORDER_ID,
+  provider: "homedepot",
+  transaction_id: "txn-hd-1",
+  order_date: "2026-12-20",
+  processed_at: "2026-12-21T10:00:00Z",
+  order_total: 108.5,
+  order_subtotal: 100.0,
+  order_tax: 8.5,
+  order_tip: 0,
+  transaction_amount: 108.5,
+  status: "success",
+  item_count: 2,
+  split_count: 2,
+  dry_run: false,
+  category_id: "cat-home",
+  category_name: "Home Improvement",
+  monarch_notes: "Synced by itemize",
+  multi_delivery_data: {
+    is_multi_delivery: true,
+    charge_count: 2,
+    original_transaction_ids: ["txn-a", "txn-b"],
+    consolidated_transaction_id: "txn-hd-1",
+    unfinished_merge: false,
+    merged_total: 108.5,
+  },
+  items: [
+    {
+      name: "Cordless Drill Bit Set",
+      quantity: 1,
+      unit_price: 40.0,
+      total_price: 40.0,
+      sku: "HD-9988",
+      category: "Tools",
+      category_id: "cat-tools",
+      source: "llm",
+      confidence: 0.86,
+      needs_review: true,
+      cache_source: "miss",
+    },
+    {
+      name: "LED Bulbs",
+      quantity: 2,
+      unit_price: 30.0,
+      total_price: 60.0,
+      category: "Home Improvement",
+      source: "cache",
+      confidence: 0.99,
+      needs_review: false,
+    },
+  ],
+  splits: [
+    {
+      category_id: "cat-tools",
+      category_name: "Tools",
+      amount: 43.4,
+      notes: "Drill bits",
+      items: [{ name: "Cordless Drill Bit Set", quantity: 1, unit_price: 40, total_price: 40 }],
+    },
+    {
+      category_id: "cat-home",
+      category_name: "Home Improvement",
+      amount: 65.1,
+      notes: "Lighting",
+    },
+  ],
+  transactions: [
+    {
+      id: 1,
+      run_id: 7,
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      transaction_id: "txn-hd-1",
+      role: "primary",
+      amount: 108.5,
+      category_name: "Home Improvement",
+      notes: "Current split parent",
+      observed_at: "2026-12-21T10:00:00Z",
+    },
+    {
+      id: 2,
+      run_id: 5,
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      transaction_id: "txn-old",
+      role: "original",
+      amount: 108.5,
+      superseded_at: "2026-12-21T09:59:00Z",
+    },
+  ],
+  attempts: [
+    {
+      id: 11,
+      run_id: 7,
+      created_at: "2026-12-21T10:00:00Z",
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      provider: "homedepot",
+      order_date: "2026-12-20",
+      processed_at: "2026-12-21T10:00:00Z",
+      order_total: 108.5,
+      order_subtotal: 100.0,
+      order_tax: 8.5,
+      transaction_amount: 108.5,
+      status: "success",
+      item_count: 2,
+      split_count: 2,
+      dry_run: false,
+      transaction_id: "txn-hd-1",
+    },
+    {
+      id: 10,
+      run_id: 6,
+      created_at: "2026-12-20T18:00:00Z",
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      provider: "homedepot",
+      order_date: "2026-12-20",
+      processed_at: "2026-12-20T18:00:00Z",
+      order_total: 108.5,
+      order_subtotal: 100.0,
+      order_tax: 8.5,
+      transaction_amount: 108.5,
+      status: "failed",
+      error_message: "temporary timeout",
+      item_count: 2,
+      split_count: 0,
+      dry_run: false,
+    },
+  ],
+};
+
+const sampleLedgers: LedgerListResponse = {
+  ledgers: [
+    {
+      id: 55,
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      sync_run_id: 7,
+      provider: "homedepot",
+      fetched_at: "2026-12-21T09:58:00Z",
+      ledger_state: "charged",
+      ledger_version: 2,
+      total_charged: 108.5,
+      charge_count: 1,
+      payment_method_types: "credit_card",
+      has_refunds: true,
+      is_valid: true,
+      validation_notes: "Matched order total",
+      charges: [
+        {
+          id: 91,
+          charge_sequence: 1,
+          charge_amount: 108.5,
+          charge_type: "sale",
+          charged_at: "2026-12-20T12:00:00Z",
+          payment_method: "credit_card",
+          card_type: "Visa",
+          card_last_four: "4242",
+        },
+      ],
+    },
+  ],
+  total_count: 1,
+  limit: 1,
+  offset: 0,
+};
+
+const sampleSnapshots: UndoSnapshotsResponse = {
+  order_id: ENCODED_SAMPLE_ORDER_ID,
+  snapshot_order_id: ENCODED_SAMPLE_ORDER_ID,
+  related_order_ids: ["homedepot-related-1"],
+  provider: "homedepot",
+  status: "success",
+  revertible: true,
+  has_snapshots: true,
+  snapshots: [
+    {
+      id: 1,
+      transaction_id: "txn-hd-1",
+      role: "primary",
+      was_split: false,
+      was_consolidated: true,
+      original_amount: -108.5,
+      original_date: "2026-12-20",
+      original_merchant_name: "Home Depot",
+      original_category_name: "Shopping",
+      original_notes: "",
+      original_needs_review: true,
+      original_tag_ids: ["tag-1"],
+      owner_modified: false,
+      captured_at: "2026-12-21T09:59:30Z",
+    },
+  ],
+};
+
+const sampleUndoPlan: UndoPlanResponse = {
+  order_id: ENCODED_SAMPLE_ORDER_ID,
+  snapshot_order_id: ENCODED_SAMPLE_ORDER_ID,
+  provider: "homedepot",
+  status: "success",
+  order_date: "2026-12-20",
+  processed_at: "2026-12-21T10:00:00Z",
+  order_total: 108.5,
+  has_snapshots: true,
+  warnings: ["Review consolidated charge manually"],
+  actions: [
+    {
+      kind: "restore",
+      role: "primary",
+      transaction_id: "txn-hd-1",
+      merchant_name: "Home Depot",
+      amount: -108.5,
+      date: "2026-12-20",
+      need_unsplit: true,
+      current_split_count: 2,
+      changes: [
+        { field: "category", before: "Split", after: "Shopping" },
+        { field: "notes", before: "Synced by itemize", after: "" },
+      ],
+      warnings: ["Unsplit removes 2 child splits"],
+    },
+  ],
+};
+
+const sampleUndoApplied: UndoResponse = {
+  dry_run: false,
+  order_id: ENCODED_SAMPLE_ORDER_ID,
+  transactions_restored: 1,
+  transactions_unsplit: 1,
+  local_state_reset: true,
+  warnings: ["Completed with note"],
+  plan: sampleUndoPlan,
+};
+
+function jsonResponse(body: unknown, status = 200, statusText = "OK"): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    statusText,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function mountApp(initialPath: string): HTMLDivElement {
+  navigate(initialPath, { replace: true });
+  flush();
+  const container = document.createElement("div");
+  document.body.append(container);
+  dispose = render(() => <App />, container);
+  flush();
+  return container;
+}
+
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  clearStoredToken();
+  globalThis.sessionStorage?.clear();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  navigate("/", { replace: true });
+  flush();
+});
+
+describe("OrdersView", () => {
+  it("renders stats strip, filtered paginated orders, and encoded detail links", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/stats") {
+          return Promise.resolve(jsonResponse(sampleStats));
+        }
+        if (url.includes("offset=25")) {
+          return Promise.resolve(jsonResponse(sampleOrdersPage2));
+        }
+        if (url.includes("provider=walmart") && url.includes("search=WM-1001")) {
+          return Promise.resolve(
+            jsonResponse({
+              orders: [sampleWalmartOrder],
+              total_count: 1,
+              limit: 25,
+              offset: 0,
+            } satisfies OrderListResponse),
+          );
+        }
+        if (url.startsWith("/api/orders?")) {
+          return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Last 30d");
+      expect(container.textContent).toContain("$420.50");
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+      expect(container.textContent).toContain("Showing 1–2 of 30 orders");
+    });
+
+    const ordersNav = container.querySelector('nav[aria-label="Primary"] a[href="/orders"]');
+    expect(ordersNav?.getAttribute("aria-current")).toBe("page");
+
+    const encodedLink = container.querySelector(`a[href="/orders/${ENCODED_SAMPLE_ORDER_PATH}"]`);
+    expect(encodedLink?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+
+    // Pagination forward -> offset 25.
+    const nextBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Next",
+    );
+    expect(nextBtn).toBeDefined();
+    nextBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("COSTCO-2002");
+      expect(container.textContent).toContain("Showing 26–26 of 30 orders");
+    });
+
+    // Apply provider filter + search -> resets offset to 0.
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "walmart";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    const searchInput = container.querySelector("#orders-search") as HTMLInputElement;
+    searchInput.value = "WM-1001";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    const form = searchInput.closest("form") as HTMLFormElement;
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Showing 1–1 of 1 orders");
+      expect(container.textContent).toContain("WM-1001");
+      expect(container.textContent).not.toContain("COSTCO-2002");
+    });
+
+    const matchingUrl = requestedUrls.find(
+      (u) => u.includes("provider=walmart") && u.includes("search=WM-1001"),
+    );
+    expect(matchingUrl).toContain("offset=0");
+
+    // Reset restores defaults.
+    const resetBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Reset",
+    );
+    resetBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+      expect(container.textContent).toContain("Showing 1–2 of 30 orders");
+    });
+  });
+
+  it("toggles Item Search mode, validates blank queries, and links matched items", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
+      if (url.startsWith("/api/orders?")) return Promise.resolve(jsonResponse(sampleOrdersPage1));
+      if (url === "/api/items/search?q=drill&limit=50") {
+        return Promise.resolve(jsonResponse(sampleItemSearch));
+      }
+      if (url === "/api/items/search?q=missing&limit=50") {
+        return Promise.resolve(
+          jsonResponse({ items: [], query: "missing", count: 0 } satisfies ItemSearchResponse),
+        );
+      }
+      throw new Error(`unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+
+    const itemTab = container.querySelector("#item-search-tab") as HTMLButtonElement;
+    itemTab.click();
+    flush();
+
+    const searchInput = container.querySelector("#item-search-input") as HTMLInputElement;
+    const form = searchInput.closest("form") as HTMLFormElement;
+
+    // Blank submit must validate client-side without hitting fetch.
+    const callsBeforeBlank = fetchMock.mock.calls.length;
+    searchInput.value = "   ";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Enter an item name or SKU to search.",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(callsBeforeBlank);
+
+    // Valid search renders item row linking straight to percent-encoded order URL.
+    searchInput.value = "drill";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Cordless Drill Bit Set");
+      expect(container.textContent).toContain("HD-9988");
+      expect(container.textContent).toContain("$29.99");
+      const link = container.querySelector(`a[href="/orders/${ENCODED_SAMPLE_ORDER_PATH}"]`);
+      expect(link?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+    });
+
+    // Empty result renders clear empty state.
+    searchInput.value = "missing";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("No items matched “missing”.");
+    });
+  });
+
+  it("preserves stored API token on 502 and 503, retries cleanly, and opens TokenPrompt on 401", async () => {
+    setStoredToken("valid-tab-token");
+    let ordersCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/stats") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "stats offline" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url.startsWith("/api/orders?")) {
+          ordersCall += 1;
+          if (ordersCall === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeMonarchAuthFailed, message: "upstream expired" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          if (ordersCall === 2) {
+            return Promise.resolve(jsonResponse(sampleOrdersPage1));
+          }
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "invalid token" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Stats unavailable: stats offline");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("upstream expired");
+    });
+    expect(getStoredToken()).toBe("valid-tab-token");
+
+    // Retry recovers and unmounts alert banner.
+    const retryBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Retry",
+    );
+    retryBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+
+    // 401 unauthorized clears token and opens TokenPrompt.
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "costco";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#token-prompt-heading")?.textContent).toBe(
+        "API token required",
+      );
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("discards stale filter and item-search responses resolved out of order", async () => {
+    const walmartRes = deferred<Response>();
+    const costcoRes = deferred<Response>();
+    const alphaRes = deferred<Response>();
+    const betaRes = deferred<Response>();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
+        if (url.includes("provider=walmart")) return walmartRes.promise;
+        if (url.includes("provider=costco")) return costcoRes.promise;
+        if (url.startsWith("/api/orders?")) {
+          return Promise.resolve(
+            jsonResponse({ orders: [], total_count: 0, limit: 25, offset: 0 }),
+          );
+        }
+        if (url.includes("q=alpha")) return alphaRes.promise;
+        if (url.includes("q=beta")) return betaRes.promise;
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("No orders have been processed yet.");
+    });
+
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "walmart";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    providerSelect.value = "costco";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    costcoRes.resolve(
+      jsonResponse({
+        orders: [sampleCostcoOrder],
+        total_count: 1,
+        limit: 25,
+        offset: 0,
+      } satisfies OrderListResponse),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("COSTCO-2002");
+    });
+
+    walmartRes.resolve(
+      jsonResponse({
+        orders: [sampleWalmartOrder],
+        total_count: 1,
+        limit: 25,
+        offset: 0,
+      } satisfies OrderListResponse),
+    );
+    await Promise.resolve();
+    flush();
+    expect(container.textContent).toContain("COSTCO-2002");
+    expect(container.textContent).not.toContain("WM-1001");
+
+    // Item search stale guard.
+    (container.querySelector("#item-search-tab") as HTMLButtonElement).click();
+    flush();
+
+    const input = container.querySelector("#item-search-input") as HTMLInputElement;
+    const form = input.closest("form") as HTMLFormElement;
+    input.value = "alpha";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    input.value = "beta";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    betaRes.resolve(
+      jsonResponse({
+        query: "beta",
+        count: 1,
+        items: [{ ...sampleDrillItem, item_name: "Beta Wrench", order_id: "BETA-1" }],
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Beta Wrench");
+    });
+
+    alphaRes.resolve(
+      jsonResponse({
+        query: "alpha",
+        count: 1,
+        items: [{ ...sampleDrillItem, item_name: "Alpha Hammer", order_id: "ALPHA-1" }],
+      }),
+    );
+    await Promise.resolve();
+    flush();
+    expect(container.textContent).toContain("Beta Wrench");
+    expect(container.textContent).not.toContain("Alpha Hammer");
+  });
+});
+
+describe("HealthView attention order links", () => {
+  it("renders clickable percent-encoded links for pending, provisional, and failed orders", async () => {
+    const statusWithOrders: StatusResponse = {
+      days: 30,
+      last_runs: [],
+      pending_orders: [
+        {
+          order_id: ENCODED_SAMPLE_ORDER_ID,
+          provider: "homedepot",
+          order_date: "2026-12-20",
+          processed_at: "2026-12-21T10:00:00Z",
+          order_total: 12.34,
+          status: "pending",
+          reason: "awaiting bank feed",
+        },
+      ],
+      provisional_orders: [],
+      failed_orders: [
+        {
+          order_id: "WM-FAIL-1",
+          provider: "walmart",
+          order_date: "2026-12-19",
+          processed_at: "2026-12-20T10:00:00Z",
+          order_total: 25.0,
+          status: "failed",
+          reason: "split mismatch",
+        },
+      ],
+      counts: {
+        pending: 1,
+        provisional: 0,
+        failed: 1,
+        unmatched_open: 0,
+        unmatched_stale: 0,
+      },
+      subsystems: {
+        storage_ok: true,
+        monarch_configured: true,
+        llm_configured: true,
+        sync_available: true,
+      },
+    };
+    const doctor: DoctorResponse = {
+      offline: true,
+      timeout: "10s",
+      healthy: true,
+      checks: [],
+      summary: { ok: 0, warn: 0, failed: 0, skipped: 0 },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/status") return Promise.resolve(jsonResponse(statusWithOrders));
+        if (url === "/api/doctor") return Promise.resolve(jsonResponse(doctor));
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/");
+
+    await vi.waitFor(() => {
+      flush();
+      const hdLink = container.querySelector(`a[href="/orders/${ENCODED_SAMPLE_ORDER_PATH}"]`);
+      const wmLink = container.querySelector('a[href="/orders/WM-FAIL-1"]');
+      expect(hdLink?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+      expect(wmLink?.textContent).toBe("WM-FAIL-1");
+      expect(container.textContent).toContain("awaiting bank feed");
+      expect(container.textContent).toContain("split mismatch");
+    });
+  });
+});
+
+describe("OrderDetailView and Two-Step Undo Workbench", () => {
+  it("loads percent-encoded order detail, ledgers, and offline-only snapshots on mount", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+      expect(container.textContent).toContain("Multi-delivery consolidation");
+      expect(container.textContent).toContain("Cordless Drill Bit Set");
+      expect(container.textContent).toContain("86%");
+      expect(container.textContent).toContain("Needs review");
+      expect(container.textContent).toContain("Tools");
+      expect(container.textContent).toContain("txn-hd-1");
+      expect(container.textContent).toContain("Superseded");
+      expect(container.textContent).toContain("temporary timeout");
+      expect(container.textContent).toContain("Version 2");
+      expect(container.textContent).toContain("Visa •••• 4242");
+      expect(container.textContent).toContain("Has refunds");
+      expect(container.textContent).toContain("Revertible");
+      expect(container.textContent).toContain("homedepot-related-1");
+    });
+
+    expect(requestedUrls).toEqual([
+      `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`,
+      `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`,
+      `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`,
+    ]);
+    expect(requestedUrls.some((u) => u.includes("/api/undo/plan") || u === "/api/undo")).toBe(
+      false,
+    );
+
+    // Apply Undo must NOT be shown before Preview Undo succeeds.
+    expect(
+      Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "Apply Undo"),
+    ).toBeUndefined();
+  });
+
+  it("executes safe two-step Preview -> Cancel -> Preview -> Confirm Undo flow", async () => {
+    let snapshotsCalls = 0;
+    const undoCalls: Array<{ url: string; method?: string; body?: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleOrderDetail,
+              status: snapshotsCalls > 0 ? "reverted" : "success",
+            }),
+          );
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          snapshotsCalls += 1;
+          return Promise.resolve(
+            jsonResponse(
+              snapshotsCalls === 1
+                ? sampleSnapshots
+                : { ...sampleSnapshots, status: "reverted", revertible: false },
+            ),
+          );
+        }
+        if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+          undoCalls.push({ url, method: init?.method });
+          return Promise.resolve(jsonResponse(sampleUndoPlan));
+        }
+        if (url === "/api/undo") {
+          undoCalls.push({ url, method: init?.method, body: String(init?.body ?? "") });
+          return Promise.resolve(jsonResponse(sampleUndoApplied));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Two-step Undo Workbench");
+      expect(container.textContent).toContain("Revertible");
+    });
+
+    // Step 1: Preview Undo.
+    const previewBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Preview Undo",
+    );
+    previewBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Undo preview");
+      expect(container.textContent).toContain("Review consolidated charge manually");
+      expect(container.textContent).toContain("Unsplit removes 2 child splits");
+      expect(container.textContent).toContain("Shopping");
+      expect(container.textContent).toContain("(empty)");
+    });
+
+    // Open inline confirm, then cancel.
+    const applyBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Apply Undo",
+    );
+    expect(applyBtn).toBeDefined();
+    applyBtn?.click();
+    flush();
+
+    expect(container.querySelector('[role="alertdialog"]')).not.toBeNull();
+    const cancelBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Cancel",
+    );
+    cancelBtn?.click();
+    flush();
+
+    expect(container.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(undoCalls.some((c) => c.url === "/api/undo")).toBe(false);
+
+    // Step 2: Apply -> Confirm Undo.
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Apply Undo")
+      ?.click();
+    flush();
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Confirm Undo")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Undo applied for");
+      expect(container.textContent).toContain("restored 1 transaction, unsplit 1");
+      expect(container.textContent).toContain("Completed with note");
+      expect(container.textContent).toContain("Not revertible");
+    });
+
+    const postCall = undoCalls.find((c) => c.url === "/api/undo");
+    expect(postCall?.method).toBe("POST");
+    expect(JSON.parse(postCall?.body ?? "{}")).toEqual({
+      order_id: ENCODED_SAMPLE_ORDER_ID,
+      dry_run: false,
+    });
+  });
+
+  it("handles order 404 and disables preview when order is not revertible", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/MISSING-1") {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeNotFound, message: "order not found" }, 404, "Not Found"),
+          );
+        }
+        if (url === "/api/orders/MISSING-1/ledgers") {
+          return Promise.resolve(
+            jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }),
+          );
+        }
+        if (url === "/api/undo/snapshots/MISSING-1") {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeNotFound, message: "order not found" }, 404, "Not Found"),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders/MISSING-1");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#order-missing-heading")?.textContent).toBe(
+        "Order not found",
+      );
+    });
+
+    dispose?.();
+    document.body.replaceChildren();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/REV-1") {
+          return Promise.resolve(
+            jsonResponse({ ...sampleOrderDetail, order_id: "REV-1", status: "reverted" }),
+          );
+        }
+        if (url === "/api/orders/REV-1/ledgers") {
+          return Promise.resolve(
+            jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }),
+          );
+        }
+        if (url === "/api/undo/snapshots/REV-1") {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleSnapshots,
+              order_id: "REV-1",
+              status: "reverted",
+              revertible: false,
+              has_snapshots: false,
+              snapshots: [],
+            }),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const revContainer = mountApp("/orders/REV-1");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(revContainer.textContent).toContain("Not revertible");
+      expect(revContainer.textContent).toContain(
+        "This order cannot be reverted (status: reverted).",
+      );
+      const previewBtn = Array.from(revContainer.querySelectorAll("button")).find(
+        (b) => b.textContent === "Preview Undo",
+      ) as HTMLButtonElement;
+      expect(previewBtn.disabled).toBe(true);
+    });
+  });
+
+  it.each([
+    {
+      name: "409 undo_conflict preserves plan and token",
+      status: 409,
+      code: ErrCodeUndoConflict,
+      message: "another undo in progress",
+      wantText: "Undo conflict: another undo in progress",
+      wantPlanCleared: false,
+    },
+    {
+      name: "409 order_not_revertible clears plan",
+      status: 409,
+      code: ErrCodeOrderNotRevertible,
+      message: "status dry-run is not revertible",
+      wantText: "Order not revertible: status dry-run is not revertible",
+      wantPlanCleared: true,
+    },
+    {
+      name: "409 order_already_reverted clears plan",
+      status: 409,
+      code: ErrCodeOrderAlreadyReverted,
+      message: "already reverted",
+      wantText: "Order already reverted: already reverted",
+      wantPlanCleared: true,
+    },
+    {
+      name: "404 clears plan",
+      status: 404,
+      code: ErrCodeNotFound,
+      message: "order vanished",
+      wantText: "Order or undo snapshot not found: order vanished",
+      wantPlanCleared: true,
+    },
+    {
+      name: "502 monarch_auth_failed preserves token and plan",
+      status: 502,
+      code: ErrCodeMonarchAuthFailed,
+      message: "cookie expired",
+      wantText: "Monarch authentication failed: cookie expired. Local API token preserved.",
+      wantPlanCleared: false,
+    },
+    {
+      name: "503 preserves token and plan",
+      status: 503,
+      code: ErrCodeServiceUnavailable,
+      message: "monarch unconfigured",
+      wantText: "Undo service unavailable: monarch unconfigured",
+      wantPlanCleared: false,
+    },
+  ])(
+    "handles Apply Undo error: $name",
+    async ({ status, code, message, wantText, wantPlanCleared }) => {
+      setStoredToken("keep-this-token");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleOrderDetail));
+          }
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+            return Promise.resolve(jsonResponse(sampleLedgers));
+          }
+          if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleSnapshots));
+          }
+          if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleUndoPlan));
+          }
+          if (url === "/api/undo") {
+            return Promise.resolve(jsonResponse({ code, message }, status, "Error"));
+          }
+          throw new Error(`unexpected fetch URL: ${url}`);
+        }),
+      );
+
+      const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("Revertible");
+      });
+
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Preview Undo")
+        ?.click();
+      flush();
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("Undo preview");
+      });
+
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Apply Undo")
+        ?.click();
+      flush();
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Confirm Undo")
+        ?.click();
+      flush();
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.querySelector('[role="alert"]')?.textContent).toContain(wantText);
+      });
+      expect(getStoredToken()).toBe("keep-this-token");
+      if (wantPlanCleared) {
+        expect(container.textContent).not.toContain("Undo preview");
+      } else {
+        expect(container.textContent).toContain("Undo preview");
+      }
+    },
+  );
+
+  it("ignores in-flight undo preview resolution after navigating away", async () => {
+    const planDeferred = deferred<Response>();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return planDeferred.promise;
+        }
+        if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
+        if (url.startsWith("/api/orders?")) return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Revertible");
+    });
+
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Preview Undo")
+      ?.click();
+    flush();
+
+    navigate("/orders");
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("Orders");
+    });
+
+    planDeferred.resolve(jsonResponse(sampleUndoPlan));
+    await Promise.resolve();
+    flush();
+
+    expect(container.textContent).not.toContain("Undo preview");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+});
