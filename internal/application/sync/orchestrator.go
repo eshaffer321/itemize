@@ -98,6 +98,17 @@ func (o *Orchestrator) handleResult(
 			if !opts.DryRun {
 				o.recordUnmatched(order, opts.Account, opts.Force, result, now)
 				o.recordPending(order, result.SkipReason)
+				if len(result.Refunds) > 0 {
+					if saveErr := o.recordOrderTransactions(order, &storage.ProcessingRecord{}, result); saveErr != nil {
+						wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+					for _, refund := range result.Refunds {
+						o.persistReview(refund.Review)
+					}
+				}
 			}
 			return false, true, &report, nil
 		}
@@ -270,6 +281,26 @@ func (o *Orchestrator) processOrderWithReport(
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
+		if !opts.Force && o.storage != nil && stored != nil && stored.Status == "pending" && !stored.DryRun {
+			orderTxns, txErr := o.storage.GetOrderTransactions(order.GetID())
+			if txErr != nil {
+				r := OrderReport{
+					OrderID:    order.GetID(),
+					OrderDate:  order.GetDate(),
+					OrderTotal: order.GetTotal(),
+					Outcome:    OutcomeError,
+					Reason:     fmt.Sprintf("load order transactions: %v", txErr),
+				}
+				return false, false, &r, fmt.Errorf("load order transactions: %w", txErr)
+			}
+			processedRefunds := make(map[string]bool)
+			for _, ot := range orderTxns {
+				if ot.SupersededAt == "" && ot.Role == storage.OrderTransactionRoleRefund && ot.TransactionID != "" {
+					processedRefunds[ot.TransactionID] = true
+				}
+			}
+			ctx = handlers.WithProcessedRefundIDs(ctx, processedRefunds)
+		}
 		o.logger.Debug("Using Walmart handler for order", "order_id", order.GetID())
 		result, err := o.walmartHandler.ProcessOrder(ctx, walmartOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
 		return o.handleHandlerResult(order, result, err, monarchCategories, opts)

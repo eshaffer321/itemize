@@ -15,6 +15,19 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+type walmartContextKey string
+
+const requireSnapshotContextKey walmartContextKey = "walmart_require_snapshot"
+
+func withRequireSnapshot(ctx context.Context, require bool) context.Context {
+	return context.WithValue(ctx, requireSnapshotContextKey, require)
+}
+
+func requireSnapshotFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(requireSnapshotContextKey).(bool)
+	return v
+}
+
 // WalmartOrder extends providers.Order with Walmart-specific methods
 type WalmartOrder interface {
 	providers.Order
@@ -125,6 +138,13 @@ func (h *WalmartHandler) ProcessOrder(
 					"refunds", refundCharges)
 				return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 			}
+			h.logger.Info("Order paid entirely with gift cards/points — no bank transaction to match",
+				"order_id", order.GetID(),
+				"order_total", order.GetTotal())
+			return &ProcessResult{
+				Skipped:    true,
+				SkipReason: "paid entirely with gift cards/points",
+			}, nil
 		}
 		// For other ledger errors, fall through to regular matching using order total
 		h.logger.Warn("Failed to get ledger charges, falling back to order total",
@@ -178,7 +198,7 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 
-	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, result.Processed, dryRun)
 	if len(refundResults) > 0 {
 		result.Refunds = refundResults
 	}
@@ -202,13 +222,6 @@ func (h *WalmartHandler) ProcessOrder(
 			return result, nil
 		}
 		return h.handleMixedOrderRefundError(order, result, refundErr)
-	}
-	if result.Skipped && len(refundResults) > 0 {
-		result.Skipped = false
-		result.SkipReason = ""
-		result.Processed = true
-		copyPrimaryRefundToResult(result, refundResults[0])
-		result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 	}
 	return result, nil
 }
@@ -352,7 +365,7 @@ func (h *WalmartHandler) applySingleTransaction(
 	if skip := skipIfAlreadySplit(h.logger, order.GetID(), used, tx); skip != nil {
 		return skip, nil
 	}
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(withRequireSnapshot(ctx, true), ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun)
 	if err == nil && IsUserSkip(res) {
 		releaseTransactions(used, tx)
 	}
@@ -386,15 +399,17 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	result.Categorizations = splitRes.Categorizations
 	result.MatchedTransactionCount = 1
 
-	// Apply to Monarch
+	// Apply to Monarch using a per-call copy so shared syncMeta is never mutated.
+	writeMeta := h.syncMeta
+	writeMeta.RequireSnapshot = requireSnapshotFrom(ctx)
 	if splitRes.Splits == nil {
-		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, h.syncMeta, h.logger, dryRun, result)
+		return applySingleCategoryUpdate(ctx, h.monarch, order, transaction, splitRes, writeMeta, h.logger, dryRun, result)
 	}
 
 	// Multiple categories - apply splits
 	if !dryRun {
-		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, writeMeta)
+		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, writeMeta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update splits error: %w", err)
 		}
 		h.logger.Debug("Applied splits",

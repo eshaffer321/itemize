@@ -98,7 +98,9 @@ func (o *Orchestrator) processAmazonReturns(
 			wrapped := fmt.Errorf("amazon refund %s (order %s, $%.2f): %w", record.RMAID, record.OrderID, record.RefundAmount, err)
 			result.Errors = append(result.Errors, wrapped)
 			o.logger.Error("Amazon refund processing failed", "order_id", record.OrderID, "rma_id", record.RMAID, "error", err)
-			o.recordError(refund, err.Error(), nil, nil)
+			if !opts.DryRun {
+				o.recordError(refund, err.Error(), nil, nil)
+			}
 			o.recordOrderReport(result, opts, OrderReport{
 				OrderID:    record.OrderID,
 				OrderDate:  refund.GetDate(),
@@ -182,11 +184,27 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	defer func() {
 		o.warnLeftBehind(opts.DryRun, claims.settle(used, err == nil && skipReason == "" && len(processed) == len(records), false, memberIDs...), memberIDs...)
 	}()
+	var groupMetaJSON string
+	if !opts.DryRun {
+		if rawMeta, marshalErr := json.Marshal(map[string]any{
+			"refund_group_id":  "amazon-refund-group:" + groupKey,
+			"member_order_ids": memberIDs,
+		}); marshalErr == nil {
+			groupMetaJSON = string(rawMeta)
+		}
+	}
 	if err != nil {
 		result.ErrorCount++
 		wrapped := fmt.Errorf("amazon refund group %s: %w", groupKey, err)
 		result.Errors = append(result.Errors, wrapped)
 		o.logger.Error("Amazon refund group processing failed", "group", groupKey, "error", err)
+		if !opts.DryRun && len(processed) > 0 {
+			o.persistReview(processed[0].Review)
+			metaResult := &handlers.ProcessResult{MatchDiagnosticsJSON: groupMetaJSON}
+			for _, refund := range refunds {
+				o.recordError(refund, err.Error(), metaResult, nil)
+			}
+		}
 		o.recordOrderReport(result, opts, OrderReport{
 			OrderID:   groupKey,
 			Outcome:   OutcomeError,
@@ -234,15 +252,6 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	groupItems := make([]string, 0, len(records))
 	var groupSplits []SplitReport
 	catNames := categoryNameLookup(monarchCategories)
-	var groupMetaJSON string
-	if !opts.DryRun {
-		if rawMeta, err := json.Marshal(map[string]any{
-			"refund_group_id":  "amazon-refund-group:" + groupKey,
-			"member_order_ids": memberIDs,
-		}); err == nil {
-			groupMetaJSON = string(rawMeta)
-		}
-	}
 	threshold := o.reviewThreshold()
 	if result != nil && result.ReviewThreshold > 0 {
 		threshold = result.ReviewThreshold

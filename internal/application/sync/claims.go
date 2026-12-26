@@ -280,7 +280,9 @@ func (o *Orchestrator) prepareClaims(
 
 	synced := make(map[string]bool, len(claims.stored))
 	for _, s := range claims.stored {
-		synced[s.OrderID] = true
+		if s.Status == "success" || s.Status == provisionalStatus {
+			synced[s.OrderID] = true
+		}
 	}
 	unmatchedOrders, err := o.storage.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	if err != nil {

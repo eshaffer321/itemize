@@ -612,6 +612,154 @@ func TestRun_WalmartMixedOrder_ForceRematchAndClaimsOnRefundFailure(t *testing.T
 	assert.True(t, claims.owners["TXN-NEW"]["WM-FORCE-PARTIAL"], "inferred resolution must stay settled when claims.processed is true")
 }
 
+func TestRun_WalmartMixedOrder_UnpostedPurchaseWithPostedRefund_TwoRuns(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	cases := []struct {
+		name           string
+		orderID        string
+		charges        []float64
+		run1Txns       map[string]*monarch.Transaction
+		postRun2Txns   map[string]*monarch.Transaction
+		wantPurchaseID string
+	}{
+		{
+			name:    "single unposted purchase then posted",
+			orderID: "WM-MIXED-C2-SINGLE",
+			charges: []float64{50.00, -15.00},
+			run1Txns: map[string]*monarch.Transaction{
+				"TXN-REF": {
+					ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+					Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+					Merchant: &monarch.Merchant{Name: "Walmart"},
+				},
+			},
+			postRun2Txns: map[string]*monarch.Transaction{
+				"TXN-PURCH": {
+					ID: "TXN-PURCH", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+					Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+					Merchant: &monarch.Merchant{Name: "Walmart"},
+				},
+			},
+			wantPurchaseID: "TXN-PURCH",
+		},
+		{
+			name:    "partial multi-delivery charges then remaining charge posts",
+			orderID: "WM-MIXED-C2-PARTIAL",
+			charges: []float64{30.00, 20.00, -15.00},
+			run1Txns: map[string]*monarch.Transaction{
+				"TXN-PART-1": {
+					ID: "TXN-PART-1", Date: monarch.Date{Time: orderDate}, Amount: -30.00,
+					Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+					Merchant: &monarch.Merchant{Name: "Walmart"},
+				},
+				"TXN-REF": {
+					ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+					Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+					Merchant: &monarch.Merchant{Name: "Walmart"},
+				},
+			},
+			postRun2Txns: map[string]*monarch.Transaction{
+				"TXN-PART-2": {
+					ID: "TXN-PART-2", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: -20.00,
+					Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+					Merchant: &monarch.Merchant{Name: "Walmart"},
+				},
+			},
+			wantPurchaseID: "TXN-PART-1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			order := newTestWalmartOrder(
+				tc.orderID,
+				orderDate,
+				50.00,
+				tc.charges,
+				[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+				[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+			)
+			orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, tc.run1Txns, nil, nil, llmResp)
+			orch.now = func() time.Time { return now }
+
+			// Run 1: only refund (and optionally partial purchase charge) is posted.
+			res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+			require.NoError(t, err)
+			assert.Equal(t, 0, res1.ErrorCount)
+			assert.Equal(t, 0, res1.ProcessedCount)
+			assert.Equal(t, 1, res1.SkippedCount)
+			assert.False(t, store.IsProcessed(tc.orderID), "parent order must NOT be finalized before purchase posts")
+
+			rec1, err := store.GetRecord(tc.orderID)
+			require.NoError(t, err)
+			require.NotNil(t, rec1)
+			assert.Equal(t, "pending", rec1.Status)
+
+			unmatched1, err := store.GetUnmatchedOrder(tc.orderID)
+			require.NoError(t, err)
+			require.NotNil(t, unmatched1)
+			assert.Equal(t, storage.UnmatchedStateOpen, unmatched1.State)
+
+			assert.Equal(t, "cat-home", txSvc.txns["TXN-REF"].Category.ID)
+			refUpdatesRun1 := 0
+			for _, call := range txSvc.calls {
+				if call == "update:TXN-REF" {
+					refUpdatesRun1++
+				}
+			}
+			assert.Equal(t, 1, refUpdatesRun1)
+
+			// Run 2: remaining purchase charge(s) post; an unrelated same-amount refund order also runs first.
+			otherRefund := newTestWalmartOrder(
+				tc.orderID+"-OTHER-REF",
+				orderDate.AddDate(0, 0, 1),
+				15.00,
+				[]float64{-15.00},
+				nil,
+				[]walmartclient.OrderItem{walmartFixtureItem("i9", "Kettle", 15.00, "ret-9")},
+			)
+			for id, txn := range tc.postRun2Txns {
+				txSvc.txns[id] = txn
+			}
+			orch.provider.(*integProvider).orders = []providers.Order{otherRefund, order}
+			txSvc.calls = nil
+
+			res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+			require.NoError(t, err)
+			assert.Equal(t, 0, res2.ErrorCount)
+			assert.Equal(t, 1, res2.ProcessedCount)
+			assert.True(t, store.IsProcessed(tc.orderID))
+			assert.False(t, store.IsProcessed(otherRefund.GetID()), "other order must not steal the already-claimed refund")
+
+			for _, call := range txSvc.calls {
+				assert.NotEqual(t, "update:TXN-REF", call, "already-processed refund must not be written a second time")
+			}
+			assert.Equal(t, "cat-home", txSvc.txns[tc.wantPurchaseID].Category.ID)
+
+			unmatched2, err := store.GetUnmatchedOrder(tc.orderID)
+			require.NoError(t, err)
+			require.NotNil(t, unmatched2)
+			assert.Equal(t, storage.UnmatchedStateResolved, unmatched2.State)
+
+			orderTxns, err := store.GetOrderTransactions(tc.orderID)
+			require.NoError(t, err)
+			gotRoles := map[string]string{}
+			for _, ot := range orderTxns {
+				if ot.SupersededAt == "" {
+					gotRoles[ot.TransactionID] = ot.Role
+				}
+			}
+			assert.Equal(t, "matched", gotRoles[tc.wantPurchaseID])
+			assert.Equal(t, storage.OrderTransactionRoleRefund, gotRoles["TXN-REF"])
+		})
+	}
+}
+
 type sequenceLLMChat struct {
 	fn func() (string, error)
 }

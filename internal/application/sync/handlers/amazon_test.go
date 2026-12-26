@@ -142,6 +142,7 @@ type mockMonarch struct {
 	updateCalled       bool
 	updateSplitsCalled bool
 	updateErr          error
+	errByTxnID         map[string]error
 	updateSplitsErr    error
 	getSplitsErr       error
 	setTagsErr         error
@@ -159,6 +160,9 @@ func (m *mockMonarch) UpdateTransaction(ctx context.Context, id string, params *
 	m.updatedParams = params
 	m.updatedIDs = append(m.updatedIDs, id)
 	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
+	if err := m.errByTxnID[id]; err != nil {
+		return err
+	}
 	return m.updateErr
 }
 
@@ -2029,4 +2033,179 @@ func TestNewAmazonHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
 	assert.Equal(t, "no matching transaction found", res.SkipReason)
 	assert.Nil(t, res.Transaction)
 	assert.Equal(t, 42.10, res.ExpectedAmount)
+}
+
+func TestAmazonHandler_ProcessRefundGroup_PartialFailureRetry(t *testing.T) {
+	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
+	first := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+		OrderID: "112-1111111-2222222", RMAID: "Dretry1", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+		Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUPONE", Name: "Cup One", Price: 13.59}},
+	})
+	second := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+		OrderID: "112-1111111-2222222", RMAID: "Dretry2", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+		Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUPTWO", Name: "Cup Two", Price: 13.59}},
+	})
+	tempCat := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	kidCat := &monarch.TransactionCategory{ID: "kid-needs", Name: "Kid Needs"}
+	tx1 := &monarch.Transaction{ID: "refund-1", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat}
+	tx2 := &monarch.Transaction{ID: "refund-2", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat}
+	sp := &mockSplitter{
+		categoryIDByOrder: map[string]string{first.GetID(): "kid-needs", second.GetID(): "kid-needs"},
+		notesByOrder: map[string]string{
+			first.GetID():  "Kid Needs:\n- Cup One",
+			second.GetID(): "Kid Needs:\n- Cup Two",
+		},
+	}
+	mc := &mockMonarch{errByTxnID: map[string]error{"refund-2": errors.New("monarch 502")}}
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, sp, mc, nil)
+
+	res1, skip1, err1 := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{first, second}, []*monarch.Transaction{tx1, tx2}, map[string]bool{}, nil, nil, false)
+	require.Error(t, err1)
+	assert.Empty(t, skip1)
+	require.Len(t, res1, 1)
+
+	// Reflect Monarch state after credit 1 succeeded and credit 2 failed.
+	tx1.Category = kidCat
+	tx1.Notes = res1[0].MonarchNotes
+	mc.errByTxnID = nil
+	mc.updatedIDs = nil
+
+	res2, skip2, err2 := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{first, second}, []*monarch.Transaction{tx1, tx2}, map[string]bool{}, nil, nil, false)
+	require.NoError(t, err2)
+	assert.Empty(t, skip2)
+	require.Len(t, res2, 2)
+	assert.Equal(t, []string{"refund-2"}, mc.updatedIDs, "already-applied credit 1 must not be rewritten")
+}
+
+func TestAmazonHandler_RequireSnapshotPerWrite(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	snapErr := errors.New("snapshot db full")
+	items := []providers.OrderItem{&mockItem{name: "Book", price: 25.00}}
+
+	t.Run("single transaction stops write when snapshot fails without mutating syncMeta", func(t *testing.T) {
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{categoryID: "cat-books", notes: "Books"}, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &mockAmazonOrder{id: "AMZ-SNAP-1", date: orderDate, total: 25.00, items: items, bankCharges: []float64{25.00}}
+		txns := []*monarch.Transaction{{ID: "tx-1", Amount: -25.00, Date: toMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, res)
+		assert.False(t, mc.updateCalled)
+		assert.False(t, handler.syncMeta.RequireSnapshot, "handler must not mutate shared syncMeta")
+	})
+
+	t.Run("single transaction split stops write when snapshot fails", func(t *testing.T) {
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{
+			splits: []*monarch.TransactionSplit{{Amount: 15.00, CategoryID: "cat-a"}, {Amount: 10.00, CategoryID: "cat-b"}},
+		}, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &mockAmazonOrder{id: "AMZ-SNAP-SPLIT", date: orderDate, total: 25.00, items: items, bankCharges: []float64{25.00}}
+		txns := []*monarch.Transaction{{ID: "tx-1", Amount: -25.00, Date: toMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, res)
+		assert.False(t, mc.updateSplitsCalled)
+	})
+
+	t.Run("consolidated multi-charge order proceeds when snapshot fails", func(t *testing.T) {
+		mc := &mockMonarch{}
+		cons := &mockConsolidator{result: &ConsolidationResult{ConsolidatedTransaction: &monarch.Transaction{ID: "tx-merged", Amount: -50.00}}}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), cons, &mockSplitter{categoryID: "cat-books", notes: "Books"}, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &mockAmazonOrder{id: "AMZ-SNAP-MULTI", date: orderDate, total: 50.00, items: items, bankCharges: []float64{30.00, 20.00}}
+		txns := []*monarch.Transaction{
+			{ID: "tx-1", Amount: -30.00, Date: toMonarchDate(orderDate)},
+			{ID: "tx-2", Amount: -20.00, Date: toMonarchDate(orderDate)},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed)
+		assert.True(t, mc.updateCalled)
+	})
+
+	t.Run("resumed merge proceeds when snapshot fails", func(t *testing.T) {
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{categoryID: "cat-books", notes: "Books"}, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &mockAmazonOrder{id: "AMZ-SNAP-RESUMED", date: orderDate, total: 50.00, items: items, bankCharges: []float64{30.00, 20.00}}
+		mergedTx := &monarch.Transaction{ID: "tx-merged", Amount: -50.00, Date: toMonarchDate(orderDate), Notes: MergeNote([]float64{30.00, 20.00})}
+		ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "tx-merged", Total: 50.00}, map[string]*monarch.Transaction{"tx-merged": mergedTx})
+
+		res, err := handler.ProcessOrder(ctx, order, []*monarch.Transaction{mergedTx}, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed)
+		assert.True(t, mc.updateCalled)
+	})
+
+	t.Run("ProcessRefund stops write when snapshot fails", func(t *testing.T) {
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{categoryID: "cat-books", notes: "Books"}, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		refund := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			RMAID: "DsnapRma", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &orderDate,
+			Items: []amazonprovider.ReturnedItem{{ASIN: "B0BOOK", Name: "Book", Price: 14.41}},
+		})
+		txns := []*monarch.Transaction{{ID: "ref-1", Amount: 14.41, Date: toMonarchDate(orderDate), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}}}
+
+		res, err := handler.ProcessRefund(context.Background(), refund, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, res)
+		assert.False(t, mc.updateCalled)
+	})
+
+	t.Run("ProcessRefundGroup requires snapshot on first credit only", func(t *testing.T) {
+		makeRefund := func(rma, name string) *amazonprovider.RefundOrder {
+			return amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+				OrderID: "112-1111111-2222222", RMAID: rma, RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &orderDate,
+				Items: []amazonprovider.ReturnedItem{{ASIN: "B0" + rma, Name: name, Price: 14.41}},
+			})
+		}
+		refunds := []*amazonprovider.RefundOrder{makeRefund("R1", "Cup 1"), makeRefund("R2", "Cup 2")}
+		txns := []*monarch.Transaction{
+			{ID: "ref-1", Amount: 14.41, Date: toMonarchDate(orderDate), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}},
+			{ID: "ref-2", Amount: 14.41, Date: toMonarchDate(orderDate), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}},
+		}
+		mcFail := &mockMonarch{}
+		hFail := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{categoryID: "cat-home", notes: "Home"}, mcFail, nil)
+		hFail.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		res1, _, err1 := hFail.ProcessRefundGroup(context.Background(), refunds, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err1, snapErr)
+		assert.Empty(t, res1)
+		assert.False(t, mcFail.updateCalled)
+
+		mc2 := &mockMonarch{}
+		snapCalls := 0
+		h2 := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{categoryID: "cat-home", notes: "Home"}, mc2, nil)
+		h2.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error {
+				snapCalls++
+				if snapCalls == 2 {
+					return snapErr
+				}
+				return nil
+			},
+		})
+		res2, skip2, err2 := h2.ProcessRefundGroup(context.Background(), refunds, txns, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err2)
+		assert.Empty(t, skip2)
+		require.Len(t, res2, 2)
+		assert.Equal(t, []string{"ref-1", "ref-2"}, mc2.updatedIDs)
+	})
 }

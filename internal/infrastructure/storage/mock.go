@@ -221,7 +221,7 @@ func (m *MockRepository) IsProcessed(orderID string) bool {
 func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 	var claims []TransactionClaim
 	for orderID, record := range m.records {
-		if record.DryRun || (record.Status != "success" && record.Status != "provisional") {
+		if record.DryRun || (record.Status != "success" && record.Status != "provisional" && record.Status != "pending") {
 			continue
 		}
 		claim := TransactionClaim{OrderID: orderID, Provider: record.Provider, Status: record.Status}
@@ -233,8 +233,13 @@ func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 				claims = append(claims, claim)
 			}
 		}
-		add(record.TransactionID, "")
+		if record.Status != "pending" {
+			add(record.TransactionID, "")
+		}
 		for _, txn := range m.orderTxns[orderID] {
+			if record.Status == "pending" && txn.Role != OrderTransactionRoleRefund {
+				continue
+			}
 			leftover := record.TransactionID != "" && (txn.Role == "matched" || txn.Role == "posted_replacement")
 			if run, ok := m.syncRuns[txn.RunID]; txn.SupersededAt == "" && !leftover && (!ok || !run.dryRun) {
 				add(txn.TransactionID, txn.Role)

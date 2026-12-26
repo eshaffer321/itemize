@@ -841,7 +841,8 @@ func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 		FROM order_transactions ot
 		JOIN processing_records pr ON pr.order_id = ot.order_id
 		LEFT JOIN sync_runs sr ON sr.id = ot.run_id
-		WHERE pr.dry_run = 0 AND pr.status IN ('success', 'provisional')
+		WHERE pr.dry_run = 0
+		  AND (pr.status IN ('success', 'provisional') OR (pr.status = 'pending' AND ot.role = 'refund'))
 		  AND ot.superseded_at IS NULL AND COALESCE(sr.dry_run, 0) = 0
 		  AND ot.transaction_id NOT IN ('', COALESCE(pr.transaction_id, ''))
 		  AND (COALESCE(pr.transaction_id, '') = '' OR ot.role NOT IN ('matched', 'posted_replacement'))

@@ -58,6 +58,11 @@ func TestTransactionClaims(t *testing.T) {
 				row(dryRun, "multi", "preview", "matched"),
 			}))
 			save("pending", "provisional", "p1")
+			save("pending-mixed", "pending", "")
+			require.NoError(t, repo.ReplaceOrderTransactions("pending-mixed", []OrderTransaction{
+				row(realRun, "pending-mixed", "pm-ref", OrderTransactionRoleRefund),
+				row(realRun, "pending-mixed", "pm-match", "matched"),
+			}))
 			save("failed", "failed", "f1")
 			require.NoError(t, repo.ReplaceOrderTransactions("failed", []OrderTransaction{
 				row(realRun, "failed", "f2", "matched"),
@@ -65,6 +70,7 @@ func TestTransactionClaims(t *testing.T) {
 			save("preview", "dry-run", "d1")
 			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
 			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
+			assert.Equal(t, []string{"pm-ref/refund"}, claimedBy(t, repo, "pending-mixed"))
 			assert.Empty(t, claimedBy(t, repo, "failed"))
 			assert.Empty(t, claimedBy(t, repo, "preview"))
 

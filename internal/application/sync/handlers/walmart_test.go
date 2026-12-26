@@ -1823,3 +1823,186 @@ func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
 		assert.True(t, res.Processed)
 	})
 }
+
+func TestWalmartHandler_ProcessOrder_GiftCardOnly_PermanentSkip(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unwrapped sentinel", err: walmartprovider.ErrNoPositiveCharges},
+		{name: "wrapped sentinel", err: fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", walmartprovider.ErrNoPositiveCharges)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+			monarchClient := &walmartTestMonarch{}
+			handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
+
+			orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+			order := &walmartTestOrder{
+				id:         "ORDER-GIFT-CARD",
+				date:       orderDate,
+				total:      25.00,
+				subtotal:   25.00,
+				items:      []providers.OrderItem{&walmartTestItem{name: "Dish Soap", price: 25.00, quantity: 1}},
+				chargesErr: tt.err,
+			}
+			// An unrelated bank debit of the exact same amount must never be claimed.
+			txns := []*monarch.Transaction{
+				{ID: "unrelated-txn", Amount: -25.00, Date: walmartToMonarchDate(orderDate)},
+			}
+			usedTxnIDs := make(map[string]bool)
+
+			result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, false)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.Processed)
+			assert.True(t, result.Skipped)
+			assert.Equal(t, "paid entirely with gift cards/points", result.SkipReason)
+			assert.Empty(t, usedTxnIDs)
+			assert.Zero(t, monarchClient.updateCount)
+			assert.Empty(t, splitter.calls)
+		})
+	}
+}
+
+func TestWalmartHandler_ProcessOrder_RequireSnapshotPerWrite(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	snapErr := errors.New("snapshot db full")
+	items := []providers.OrderItem{&walmartTestItem{name: "Soap", price: 20.00, quantity: 1}}
+
+	t.Run("single charge stops write when snapshot fails without mutating syncMeta", func(t *testing.T) {
+		mc := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, nil, mc)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+
+		order := &walmartTestOrder{
+			id: "WM-SNAP-SINGLE", date: orderDate, total: 20.00, subtotal: 20.00,
+			items: items, charges: []float64{20.00},
+		}
+		txns := []*monarch.Transaction{{ID: "tx-single", Amount: -20.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, res)
+		assert.Zero(t, mc.updateCount)
+		assert.False(t, handler.syncMeta.RequireSnapshot, "handler must not mutate shared syncMeta")
+	})
+
+	t.Run("refund-only single credit stops write when snapshot fails", func(t *testing.T) {
+		mcFail := &walmartTestMonarch{}
+		hFail := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, nil, mcFail)
+		hFail.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &walmartTestOrder{
+			id: "WM-SNAP-REF1", date: orderDate, total: 10.00, subtotal: 10.00,
+			items: items, chargesErr: walmartprovider.ErrNoPositiveCharges,
+			refundCharges: []float64{10.00},
+			refundItems:   items,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "ref-1", Amount: 10.00, Date: walmartToMonarchDate(orderDate)},
+		}
+		res, err := hFail.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, res)
+		assert.Zero(t, mcFail.updateCount)
+	})
+
+	t.Run("processRefundCharges requires snapshot on first credit only", func(t *testing.T) {
+		order := &walmartTestOrder{
+			id: "WM-SNAP-REF2", date: orderDate, total: 20.00, subtotal: 20.00,
+			items: items, chargesErr: walmartprovider.ErrNoPositiveCharges,
+			refundCharges: []float64{10.00, 10.00},
+			refundItems:   items,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "ref-1", Amount: 10.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "ref-2", Amount: 10.00, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		// First credit snapshot fails -> nothing written.
+		mcFail := &walmartTestMonarch{}
+		hFail := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, nil, mcFail)
+		hFail.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		_, _, err := hFail.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false)
+		require.ErrorIs(t, err, snapErr)
+		assert.Zero(t, mcFail.updateCount)
+
+		// First credit succeeds, second credit snapshot fails -> second credit still writes.
+		mc2 := &walmartTestMonarch{}
+		h2 := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, nil, mc2)
+		snapCalls := 0
+		h2.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error {
+				snapCalls++
+				if snapCalls == 2 {
+					return snapErr
+				}
+				return nil
+			},
+		})
+		refunds, _, err2 := h2.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false)
+		require.NoError(t, err2)
+		require.Len(t, refunds, 2)
+		assert.Equal(t, 2, mc2.updateCount)
+	})
+
+	t.Run("mixed order refund proceeds when snapshot fails after purchase wrote", func(t *testing.T) {
+		mc := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, nil, mc)
+		snapCalls := 0
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error {
+				snapCalls++
+				if snapCalls == 2 {
+					return snapErr
+				}
+				return nil
+			},
+		})
+		order := &walmartTestOrder{
+			id: "WM-SNAP-MIXED", date: orderDate, total: 50.00, subtotal: 50.00,
+			items: items, charges: []float64{50.00}, refundCharges: []float64{10.00}, refundItems: items,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "tx-p", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "tx-r", Amount: 10.00, Date: walmartToMonarchDate(orderDate)},
+		}
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed)
+		assert.Equal(t, 2, mc.updateCount)
+	})
+
+	t.Run("multi-delivery order proceeds when snapshot fails after consolidation", func(t *testing.T) {
+		mc := &walmartTestMonarch{}
+		cons := &walmartTestConsolidator{
+			result: &ConsolidationResult{
+				ConsolidatedTransaction: &monarch.Transaction{ID: "tx-merged", Amount: -100.00},
+			},
+		}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat-home", notes: "Home"}, cons, mc)
+		handler.SetSyncMetadata(SyncMetadataConfig{
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
+		})
+		order := &walmartTestOrder{
+			id: "WM-SNAP-MULTI", date: orderDate, total: 100.00, subtotal: 100.00,
+			items: items, charges: []float64{60.00, 40.00},
+		}
+		txns := []*monarch.Transaction{
+			{ID: "tx-1", Amount: -60.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "tx-2", Amount: -40.00, Date: walmartToMonarchDate(orderDate)},
+		}
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed)
+		assert.Equal(t, 1, mc.updateCount)
+	})
+}
