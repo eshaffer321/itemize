@@ -642,14 +642,13 @@ func checkLLMRecord(
 	ctx context.Context,
 	rec credentials.Record,
 	logger *slog.Logger,
-	probeOpts localprobe.Options,
 ) (doctor.LLMStatus, error) {
 	res, err := clients.ResolveRecordBackend(rec, logger)
 	if err != nil {
 		return doctor.LLMStatus{FixHint: res.FixHint}, err
 	}
 	status := llmStatusFromResolution(res)
-	return checkOnlineLLMHealth(ctx, res, status, probeOpts, true)
+	return checkOnlineLLMHealth(ctx, res, status, localprobe.Options{}, true)
 }
 
 func checkOnlineLLMHealth(

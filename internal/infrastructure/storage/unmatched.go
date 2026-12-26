@@ -279,11 +279,7 @@ func (s *Storage) ListUnmatchedOrders(filter UnmatchedFilter) ([]UnmatchedOrder,
 	return out, rows.Err()
 }
 
-type unmatchedScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanUnmatchedOrder(sc unmatchedScanner) (*UnmatchedOrder, error) {
+func scanUnmatchedOrder(sc rowScanner) (*UnmatchedOrder, error) {
 	var (
 		entry        UnmatchedOrder
 		stateStr     string

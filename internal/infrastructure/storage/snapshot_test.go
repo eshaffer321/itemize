@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -19,7 +18,6 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			new: func(t *testing.T) Repository {
 				t.Helper()
 				tmpDB := createTempDB(t)
-				t.Cleanup(func() { _ = os.Remove(tmpDB) })
 				s, err := NewStorage(tmpDB)
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = s.Close() })
@@ -421,7 +419,6 @@ func TestSaveTransactionSnapshot_KeptBaselineBecomesConsolidated(t *testing.T) {
 
 func TestSnapshotRepository_SQLiteNullLegacyColumnsAndMalformedJSON(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer func() { _ = os.Remove(tmpDB) }()
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)

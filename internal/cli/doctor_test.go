@@ -1082,7 +1082,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "AIza-bad",
 			BaseURL:  gemSrv.URL + "/v1beta/openai",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Equal(t, "Bearer AIza-bad", seenKey.Load())
 
@@ -1091,7 +1091,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "AIza-good",
 			BaseURL:  gemSrv.URL + "/v1beta/openai",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "gemini", status.Provider)
 		assert.Equal(t, "Bearer AIza-good", seenKey.Load())
@@ -1119,7 +1119,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1",
 			Model:    "llama3.2",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Empty(t, status.Warnings)
 
@@ -1128,7 +1128,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1",
 			Model:    "missing-model",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found on Ollama")
 		assert.Contains(t, status.FixHint, "llama3.2:latest")
@@ -1152,7 +1152,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1",
 			Model:    "llama3.2",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no models pulled")
 
@@ -1163,7 +1163,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1",
 			Model:    "nomic-embed-text",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not support chat completion")
 		assert.Contains(t, status.FixHint, "llama3.2:latest")
@@ -1214,7 +1214,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "qwen2.5:latest",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "qwen2.5:latest", status.Model)
 		assert.Equal(t, int32(1), tagsHits.Load())
@@ -1225,7 +1225,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "qwen2.5",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found")
 
@@ -1236,7 +1236,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "qwen2.5",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no models pulled")
 
@@ -1247,7 +1247,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "qwen2.5",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "could not verify model")
 		assert.Contains(t, err.Error(), "unexpected HTTP status 404")
@@ -1265,7 +1265,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "llama3.2",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found on Ollama")
 
@@ -1280,7 +1280,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "nomic-embed-text",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not support chat completion")
 		assert.GreaterOrEqual(t, showHits.Load(), int32(1))
@@ -1291,7 +1291,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "llama3.2",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "llama3.2", status.Model)
 
@@ -1329,7 +1329,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/v1?token=secret",
 			Model:    "qwen",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "qwen", status.Model)
 	})
@@ -1354,7 +1354,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Kind:     credentials.KindLocal,
 			BaseURL:  srv.URL + "/tenant%2Fa/v1",
 			Model:    "llama3.2",
-		}, nil, localprobe.Options{})
+		}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "llama3.2", status.Model)
 	})

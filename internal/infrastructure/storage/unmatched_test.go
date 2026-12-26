@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -347,7 +346,6 @@ func runUnmatchedRepositorySuite(t *testing.T, newRepo func(t *testing.T) Reposi
 func TestUnmatchedOrders_SQLite(t *testing.T) {
 	runUnmatchedRepositorySuite(t, func(t *testing.T) Repository {
 		tmpDB := createTempDB(t)
-		t.Cleanup(func() { _ = os.Remove(tmpDB) })
 		store, err := NewStorage(tmpDB)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = store.Close() })

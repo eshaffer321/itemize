@@ -135,7 +135,6 @@ func TestMockRepository_Reset(t *testing.T) {
 
 func TestStorage_SaveAndGetRecord_WithItems(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -226,7 +225,6 @@ func TestStorage_SaveAndGetRecord_WithItems(t *testing.T) {
 
 func TestStorage_SaveRecord_EmptyItems(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -256,7 +254,6 @@ func TestStorage_SaveRecord_EmptyItems(t *testing.T) {
 
 func TestStorage_SaveRecord_UpdateExisting(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -294,7 +291,6 @@ func TestStorage_SaveRecord_UpdateExisting(t *testing.T) {
 
 func TestStorage_SaveRecord_DoesNotDowngradeSuccessWithFailure(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -342,7 +338,6 @@ func TestStorage_SaveRecord_DoesNotDowngradeSuccessWithFailure(t *testing.T) {
 
 func TestStorage_SaveRecord_AppendsAttemptHistory(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -374,7 +369,6 @@ func TestStorage_SaveRecord_AppendsAttemptHistory(t *testing.T) {
 
 func TestStorage_OrderTransactions_MultipleRowsPerOrder(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -406,7 +400,6 @@ func TestStorage_OrderTransactions_MultipleRowsPerOrder(t *testing.T) {
 
 func TestStorage_ProviderFetchLog_RoundTrip(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -451,7 +444,6 @@ func TestStorage_ProviderFetchLog_RoundTrip(t *testing.T) {
 
 func TestStorage_IsProcessed(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -489,7 +481,6 @@ func TestStorage_IsProcessed(t *testing.T) {
 
 func TestStorage_SaveRecord_AllowsSuccessToBecomeProvisional(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -527,7 +518,6 @@ func TestStorage_SaveRecord_AllowsSuccessToBecomeProvisional(t *testing.T) {
 
 func TestStorage_ListOrders(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -607,7 +597,6 @@ func TestStorage_ListOrders(t *testing.T) {
 
 func TestStorage_SearchItems(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -689,7 +678,6 @@ func TestStorage_SearchItems(t *testing.T) {
 
 func TestStorage_ListSyncRuns(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -881,7 +869,6 @@ func TestMockRepository_ListSyncRuns_Parity(t *testing.T) {
 
 func TestStorage_GetSyncRun(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -999,7 +986,6 @@ func TestMockRepository_GetSyncRun(t *testing.T) {
 
 func TestStorage_GetRecord_WithNullValues(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1038,7 +1024,6 @@ func TestStorage_GetRecord_WithNullValues(t *testing.T) {
 
 func TestStorage_ListOrders_WithNullValues(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1108,7 +1093,6 @@ func TestStorage_ListOrders_WithNullValues(t *testing.T) {
 
 func TestStorage_SearchItems_WithNullItemsJSON(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1140,7 +1124,6 @@ func TestStorage_SearchItems_WithNullItemsJSON(t *testing.T) {
 
 func TestStorage_SearchItems_AdversarialJSONAndWildcards(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1264,7 +1247,6 @@ func TestMockRepository_SearchItems_WhitespaceQuery(t *testing.T) {
 
 func TestStorage_GetRecord_NonExistent(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1283,7 +1265,6 @@ func TestStorage_GetRecord_NonExistent(t *testing.T) {
 
 func TestStorage_SaveRecord_AuditColumns(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1319,7 +1300,6 @@ func TestStorage_SaveRecord_AuditColumns(t *testing.T) {
 
 func TestStorage_SaveRecord_AuditColumns_NullableFields(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1351,7 +1331,6 @@ func TestStorage_SaveRecord_AuditColumns_NullableFields(t *testing.T) {
 
 func TestStorage_ListOrders_AuditColumns(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -1406,7 +1385,6 @@ func TestStorage_ListOrders_AuditColumns(t *testing.T) {
 
 func TestStorage_AuditColumns_UpdateExisting(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
