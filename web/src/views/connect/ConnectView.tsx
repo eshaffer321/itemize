@@ -369,13 +369,14 @@ export function ConnectView() {
 
   // Shared inline disconnect confirm key: "target:<name>" or "cred:<provider>"
   const [confirmDisconnectKey, setConfirmDisconnectKey] = createSignal<string | null>(null);
-  const [disconnectBusyKey, setDisconnectBusyKey] = createSignal<string | null>(null);
+  const [disconnectBusy, setDisconnectBusy] = createSignal<Record<string, boolean>>({});
   const [credFeedback, setCredFeedback] = createSignal<ActionFeedback | null>(null);
 
   // Local LLM discovery & selection (explicit user action only)
   const [localServers, setLocalServers] = createSignal<LocalServerResponse[] | null>(null);
   const [discovering, setDiscovering] = createSignal(false);
   const [localFeedback, setLocalFeedback] = createSignal<ActionFeedback | null>(null);
+  const [localSelectionWarnings, setLocalSelectionWarnings] = createSignal<string[]>([]);
   const [selectedLocalModels, setSelectedLocalModels] = createSignal<Record<string, string>>({});
   const [selectingLocalKey, setSelectingLocalKey] = createSignal<string | null>(null);
 
@@ -523,15 +524,61 @@ export function ConnectView() {
     return st.credentials.find((c) => c.provider.toLowerCase() === lower);
   }
 
-  function resolveSelectedAccount(target: ConnectTargetResponse): string {
+  const effectiveWarnings = createMemo<string[]>(() => {
+    const base = authStatus()?.effective_backend.warnings ?? [];
+    const transient = localSelectionWarnings();
+    if (transient.length === 0) {
+      return base;
+    }
+    const seen = new Set(base);
+    return [...base, ...transient.filter((w) => !seen.has(w))];
+  });
+
+  function resolveAccountChoice(target: ConnectTargetResponse): string {
     if (!target.supports_accounts) {
       return "";
     }
-    const choice = accountChoices()[target.name] ?? "";
+    const choice = (accountChoices()[target.name] ?? "").trim();
+    if (!choice || choice === CUSTOM_ACCOUNT_OPTION) {
+      return choice;
+    }
+    return collectKnownAccounts(target, providerList()).includes(choice) ? choice : "";
+  }
+
+  function resolveSelectedAccount(target: ConnectTargetResponse): string {
+    const choice = resolveAccountChoice(target);
     if (choice === CUSTOM_ACCOUNT_OPTION) {
       return (customAccounts()[target.name] ?? "").trim();
     }
-    return choice.trim();
+    return choice;
+  }
+
+  function validateSelectedAccount(
+    target: ConnectTargetResponse,
+  ): { ok: true; account: string } | { ok: false; message: string } {
+    const choice = resolveAccountChoice(target);
+    if (choice === CUSTOM_ACCOUNT_OPTION) {
+      const custom = (customAccounts()[target.name] ?? "").trim();
+      if (!custom) {
+        return { ok: false, message: "Enter an account name or choose Default account." };
+      }
+      return { ok: true, account: custom };
+    }
+    return { ok: true, account: choice };
+  }
+
+  function setDisconnectBusyFlag(key: string, busy: boolean) {
+    setDisconnectBusy((prev) => {
+      if (busy) {
+        return prev[key] ? prev : { ...prev, [key]: true };
+      }
+      if (!(key in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   }
 
   function setConnectBusyFlag(target: string, busy: boolean) {
@@ -941,10 +988,15 @@ export function ConnectView() {
   }
 
   async function handleStartConnect(target: ConnectTargetResponse, mode: "browser" | "paste") {
-    if (connectBusy()[target.name]) {
+    if (connectBusy()[target.name] || disconnectBusy()[`target:${target.name}`]) {
       return;
     }
-    const account = resolveSelectedAccount(target);
+    const acctCheck = validateSelectedAccount(target);
+    if (!acctCheck.ok) {
+      setConnectTargetFeedback(target.name, { kind: "error", message: acctCheck.message });
+      return;
+    }
+    const account = acctCheck.account;
     let paste: string | undefined;
     if (mode === "paste") {
       const raw = (pasteDrafts()[target.name] ?? "").trim();
@@ -1012,7 +1064,7 @@ export function ConnectView() {
   }
 
   async function handleCancelConnect(targetName: string, flowId: string) {
-    if (connectBusy()[targetName]) {
+    if (connectBusy()[targetName] || disconnectBusy()[`target:${targetName}`]) {
       return;
     }
     const actionSeq = nextConnectActionSeq(targetName);
@@ -1082,10 +1134,16 @@ export function ConnectView() {
 
   async function handleDisconnectTarget(target: ConnectTargetResponse) {
     const key = `target:${target.name}`;
-    if (disconnectBusyKey() === key || connectBusy()[target.name]) {
+    if (disconnectBusy()[key] || connectBusy()[target.name]) {
       return;
     }
-    const account = resolveSelectedAccount(target);
+    const acctCheck = validateSelectedAccount(target);
+    if (!acctCheck.ok) {
+      setConfirmDisconnectKey((cur) => (cur === key ? null : cur));
+      setConnectTargetFeedback(target.name, { kind: "error", message: acctCheck.message });
+      return;
+    }
+    const account = acctCheck.account;
     const activeFlow = connectFlows()[target.name];
     const hasLiveFlow =
       activeFlow !== undefined &&
@@ -1101,13 +1159,19 @@ export function ConnectView() {
 
     const actionSeq = nextConnectActionSeq(target.name);
     setConnectTargetFeedback(target.name, undefined);
-    setDisconnectBusyKey(key);
+    setDisconnectBusyFlag(key, true);
     try {
       await disconnectTarget(target.name, account || undefined);
       if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
-      setConfirmDisconnectKey(null);
+      setConfirmDisconnectKey((cur) => (cur === key ? null : cur));
+      setAccountChoices((prev) => {
+        if (!(target.name in prev) || prev[target.name] === "") {
+          return prev;
+        }
+        return { ...prev, [target.name]: "" };
+      });
       if (!activeFlow || account === (activeFlow.account ?? "")) {
         stopConnectPoll(target.name);
         removeConnectFlow(target.name);
@@ -1129,13 +1193,13 @@ export function ConnectView() {
       }
     } finally {
       if (!disposed) {
-        setDisconnectBusyKey((cur) => (cur === key ? null : cur));
+        setDisconnectBusyFlag(key, false);
       }
     }
   }
 
   async function handleStartAuth(provider: string) {
-    if (authBusy()[provider]) {
+    if (authBusy()[provider] || disconnectBusy()[`cred:${provider}`]) {
       return;
     }
     const actionSeq = nextAuthActionSeq(provider);
@@ -1193,7 +1257,7 @@ export function ConnectView() {
   }
 
   async function handleCancelAuth(provider: string, flowId: string) {
-    if (authBusy()[provider]) {
+    if (authBusy()[provider] || disconnectBusy()[`cred:${provider}`]) {
       return;
     }
     const actionSeq = nextAuthActionSeq(provider);
@@ -1256,20 +1320,20 @@ export function ConnectView() {
 
   async function handleDisconnectAuth(provider: string) {
     const key = `cred:${provider}`;
-    if (disconnectBusyKey() === key || authBusy()[provider]) {
+    if (disconnectBusy()[key] || authBusy()[provider]) {
       return;
     }
     const actionSeq = nextAuthActionSeq(provider);
     setCredFeedback(null);
     setAuthProviderFeedback(provider, undefined);
-    setDisconnectBusyKey(key);
+    setDisconnectBusyFlag(key, true);
     try {
       await disconnectAuth(provider);
       if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       stopAuthPoll(provider);
-      setConfirmDisconnectKey(null);
+      setConfirmDisconnectKey((cur) => (cur === key ? null : cur));
       removeAuthFlow(provider);
       await refreshAuthStatus();
     } catch (err) {
@@ -1288,7 +1352,7 @@ export function ConnectView() {
       }
     } finally {
       if (!disposed) {
-        setDisconnectBusyKey((cur) => (cur === key ? null : cur));
+        setDisconnectBusyFlag(key, false);
       }
     }
   }
@@ -1364,6 +1428,8 @@ export function ConnectView() {
       if (disposed) {
         return;
       }
+      // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
+      setLocalSelectionWarnings(res.effective_backend.warnings ?? []);
       setAuthStatusOverride((prev) => {
         const base = prev ?? initialAuthStatus();
         if (base.kind !== "ok") {
@@ -1467,9 +1533,10 @@ export function ConnectView() {
                 const busy = () => Boolean(connectBusy()[target.name]);
                 const feedback = () => connectFeedback()[target.name];
                 const confirmKey = () => `target:${target.name}`;
+                const disconnecting = () => Boolean(disconnectBusy()[confirmKey()]);
                 const selectedAcct = () => resolveSelectedAccount(target);
                 const pasteValue = () => pasteDrafts()[target.name] ?? "";
-                const accountChoice = () => accountChoices()[target.name] ?? "";
+                const accountChoice = () => resolveAccountChoice(target);
                 const crossAccountLocked = () =>
                   flowActive() && selectedAcct() !== (flow()?.account ?? "");
 
@@ -1524,10 +1591,11 @@ export function ConnectView() {
                         <select
                           id={`connect-account-${target.name}`}
                           class="select"
-                          disabled={busy() || flowActive()}
+                          disabled={busy() || disconnecting() || flowActive()}
                           value={accountChoice()}
                           onChange={(e) => {
                             const val = e.currentTarget.value;
+                            setConfirmDisconnectKey((cur) => (cur === confirmKey() ? null : cur));
                             setAccountChoices((prev) => ({ ...prev, [target.name]: val }));
                           }}
                         >
@@ -1544,7 +1612,7 @@ export function ConnectView() {
                             aria-label={`${target.display_name} custom account`}
                             placeholder="e.g. partner"
                             autocomplete="off"
-                            disabled={busy() || flowActive()}
+                            disabled={busy() || disconnecting() || flowActive()}
                             value={customAccounts()[target.name] ?? ""}
                             onInput={(e) => {
                               const val = e.currentTarget.value;
@@ -1559,7 +1627,7 @@ export function ConnectView() {
                       <button
                         type="button"
                         class="btn-primary"
-                        disabled={busy() || flowActive()}
+                        disabled={busy() || disconnecting() || flowActive()}
                         onClick={() => void handleStartConnect(target, "browser")}
                       >
                         Connect
@@ -1570,10 +1638,19 @@ export function ConnectView() {
                         <button
                           type="button"
                           class="btn-secondary"
-                          disabled={
-                            busy() || disconnectBusyKey() === confirmKey() || crossAccountLocked()
-                          }
-                          onClick={() => setConfirmDisconnectKey(confirmKey())}
+                          disabled={busy() || disconnecting() || crossAccountLocked()}
+                          onClick={() => {
+                            const acctCheck = validateSelectedAccount(target);
+                            if (!acctCheck.ok) {
+                              setConnectTargetFeedback(target.name, {
+                                kind: "error",
+                                message: acctCheck.message,
+                              });
+                              return;
+                            }
+                            setConnectTargetFeedback(target.name, undefined);
+                            setConfirmDisconnectKey(confirmKey());
+                          }}
                         >
                           Disconnect
                         </button>
@@ -1590,9 +1667,7 @@ export function ConnectView() {
                           <button
                             type="button"
                             class="btn-danger"
-                            disabled={
-                              busy() || disconnectBusyKey() === confirmKey() || crossAccountLocked()
-                            }
+                            disabled={busy() || disconnecting() || crossAccountLocked()}
                             onClick={() => void handleDisconnectTarget(target)}
                           >
                             Confirm disconnect
@@ -1600,7 +1675,7 @@ export function ConnectView() {
                           <button
                             type="button"
                             class="btn-secondary"
-                            disabled={disconnectBusyKey() === confirmKey()}
+                            disabled={disconnecting()}
                             onClick={() => setConfirmDisconnectKey(null)}
                           >
                             Keep connected
@@ -1630,7 +1705,7 @@ export function ConnectView() {
                           <button
                             type="button"
                             class="btn-secondary"
-                            disabled={busy() || flowActive()}
+                            disabled={busy() || disconnecting() || flowActive()}
                             onClick={() => void handleStartConnect(target, "paste")}
                           >
                             Submit paste
@@ -1660,7 +1735,7 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={busy()}
+                                  disabled={busy() || disconnecting()}
                                   onClick={() => handleRetryConnectPoll(target.name, f().flow_id)}
                                 >
                                   Retry status
@@ -1668,7 +1743,7 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={busy()}
+                                  disabled={busy() || disconnecting()}
                                   onClick={() => handleDismissConnectFlow(target.name)}
                                 >
                                   Dismiss
@@ -1678,7 +1753,7 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={busy() || f().state === "committing"}
+                                  disabled={busy() || disconnecting() || f().state === "committing"}
                                   onClick={() => void handleCancelConnect(target.name, f().flow_id)}
                                 >
                                   Cancel
@@ -1858,16 +1933,9 @@ export function ConnectView() {
                     <dd>{st().storage}</dd>
                   </div>
                 </dl>
-                <Show
-                  when={
-                    st().effective_backend.warnings &&
-                    (st().effective_backend.warnings?.length ?? 0) > 0
-                  }
-                >
+                <Show when={effectiveWarnings().length > 0}>
                   <ul class="connect-warnings">
-                    <For each={st().effective_backend.warnings ?? []}>
-                      {(warning) => <li>{warning}</li>}
-                    </For>
+                    <For each={effectiveWarnings()}>{(warning) => <li>{warning}</li>}</For>
                   </ul>
                 </Show>
                 <Show when={st().effective_backend.error}>
@@ -1906,6 +1974,7 @@ export function ConnectView() {
                           return f !== undefined && !isAuthTerminal(f.status) && !pollStopped();
                         };
                         const busy = () => Boolean(authBusy()[provider]);
+                        const disconnecting = () => Boolean(disconnectBusy()[`cred:${provider}`]);
                         const feedback = () => authFeedback()[provider];
 
                         return (
@@ -1934,7 +2003,7 @@ export function ConnectView() {
                               <button
                                 type="button"
                                 class="btn-primary"
-                                disabled={busy() || flowActive()}
+                                disabled={busy() || disconnecting() || flowActive()}
                                 onClick={() => void handleStartAuth(provider)}
                               >
                                 Connect {providerLabel(provider)}
@@ -1953,7 +2022,7 @@ export function ConnectView() {
                                         <button
                                           type="button"
                                           class="btn-secondary"
-                                          disabled={busy()}
+                                          disabled={busy() || disconnecting()}
                                           onClick={() => handleRetryAuthPoll(provider, f().flow_id)}
                                         >
                                           Retry status
@@ -1961,7 +2030,7 @@ export function ConnectView() {
                                         <button
                                           type="button"
                                           class="btn-secondary"
-                                          disabled={busy()}
+                                          disabled={busy() || disconnecting()}
                                           onClick={() => handleDismissAuthFlow(provider)}
                                         >
                                           Dismiss
@@ -1971,7 +2040,7 @@ export function ConnectView() {
                                         <button
                                           type="button"
                                           class="btn-secondary"
-                                          disabled={busy()}
+                                          disabled={busy() || disconnecting()}
                                           onClick={() =>
                                             void handleCancelAuth(provider, f().flow_id)
                                           }
@@ -2055,6 +2124,7 @@ export function ConnectView() {
                     <For each={st().credentials}>
                       {(cred) => {
                         const confirmKey = () => `cred:${cred.provider}`;
+                        const disconnecting = () => Boolean(disconnectBusy()[confirmKey()]);
                         return (
                           <li class="connect-cred-row">
                             <div class="connect-cred-main">
@@ -2085,10 +2155,7 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={
-                                    Boolean(authBusy()[cred.provider]) ||
-                                    disconnectBusyKey() === confirmKey()
-                                  }
+                                  disabled={Boolean(authBusy()[cred.provider]) || disconnecting()}
                                   onClick={() => setConfirmDisconnectKey(confirmKey())}
                                 >
                                   Disconnect
@@ -2107,10 +2174,7 @@ export function ConnectView() {
                                   <button
                                     type="button"
                                     class="btn-danger"
-                                    disabled={
-                                      Boolean(authBusy()[cred.provider]) ||
-                                      disconnectBusyKey() === confirmKey()
-                                    }
+                                    disabled={Boolean(authBusy()[cred.provider]) || disconnecting()}
                                     onClick={() => void handleDisconnectAuth(cred.provider)}
                                   >
                                     Confirm disconnect
@@ -2118,7 +2182,7 @@ export function ConnectView() {
                                   <button
                                     type="button"
                                     class="btn-secondary"
-                                    disabled={disconnectBusyKey() === confirmKey()}
+                                    disabled={disconnecting()}
                                     onClick={() => setConfirmDisconnectKey(null)}
                                   >
                                     Keep credentials

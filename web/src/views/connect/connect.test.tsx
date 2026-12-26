@@ -1239,11 +1239,13 @@ describe("ConnectView", () => {
       expect(findButton(monarchCard, "Dismiss")).toBeDefined();
     });
 
-    // Retry status resumes polling immediately and clears Dismiss; a later 500 lets Dismiss clear the flow.
+    // Retry status resumes polling immediately and clears alert + Dismiss; a later 500 lets Dismiss clear the flow.
     findButton(monarchCard, "Retry status")?.click();
     await vi.waitFor(() => {
       flush();
       expect(monarchPollCalls).toBe(2);
+      expect(monarchCard.querySelector('[role="alert"]')).toBeNull();
+      expect(monarchCard.textContent).not.toContain("poll backend error");
       expect(findButton(monarchCard, "Connect")?.disabled).toBe(true);
       expect(findButton(monarchCard, "Dismiss")).toBeUndefined();
     });
@@ -1251,10 +1253,15 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(monarchPollCalls).toBe(3);
+      expect(monarchCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "poll backend error",
+      );
       expect(findButton(monarchCard, "Dismiss")).toBeDefined();
     });
     findButton(monarchCard, "Dismiss")?.click();
     flush();
+    expect(monarchCard.querySelector('[role="alert"]')).toBeNull();
+    expect(monarchCard.textContent).not.toContain("poll backend error");
     expect(findButton(monarchCard, "Cancel")).toBeUndefined();
     expect(findButton(monarchCard, "Connect")?.disabled).toBe(false);
 
@@ -1616,6 +1623,802 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+  });
+
+  it("blocks Connect, Submit paste, and Disconnect when Other account is blank or whitespace", async () => {
+    const fetchMock = mockDefaultFetch((url) => {
+      if (url === "/api/connect/targets") {
+        return Promise.resolve(
+          jsonResponse({
+            targets: sampleTargets.targets.map((t) =>
+              t.name === "costco" ? { ...t, status: { connected: true, source: "keyring" } } : t,
+            ),
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+    });
+
+    const initialCallCount = fetchMock.mock.calls.length;
+    const costcoCard = findCard(container, "Costco");
+    const select = costcoCard.querySelector("select");
+    expect(select).not.toBeNull();
+    if (!select) return;
+    select.value = "__custom__";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    const customInput = costcoCard.querySelector<HTMLInputElement>('input[type="text"]');
+    const textarea = costcoCard.querySelector("textarea");
+    expect(customInput).not.toBeNull();
+    expect(textarea).not.toBeNull();
+    if (!customInput || !textarea) return;
+    textarea.value = "cookie=keep-me";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+
+    for (const rawValue of ["", "   "]) {
+      customInput.value = rawValue;
+      customInput.dispatchEvent(new Event("input", { bubbles: true }));
+      flush();
+
+      findButton(costcoCard, "Connect")?.click();
+      flush();
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "Enter an account name or choose Default account.",
+      );
+
+      findButton(costcoCard, "Submit paste")?.click();
+      flush();
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "Enter an account name or choose Default account.",
+      );
+      expect(textarea.value).toBe("cookie=keep-me");
+
+      findButton(costcoCard, "Disconnect")?.click();
+      flush();
+      expect(costcoCard.querySelector(".inline-confirm")).toBeNull();
+      expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
+        "Enter an account name or choose Default account.",
+      );
+    }
+
+    expect(fetchMock.mock.calls).toHaveLength(initialCallCount);
+  });
+
+  it("resets selected account to Default after disconnecting one of multiple accounts", async () => {
+    let partnerRemoved = false;
+    let followupConnectBody: string | undefined;
+    let followupDeleteUrl: string | undefined;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets") {
+        if (partnerRemoved) {
+          return Promise.resolve(
+            jsonResponse({
+              targets: sampleTargets.targets.map((t) =>
+                t.name === "walmart"
+                  ? { ...t, status: { connected: true, accounts: ["primary"], source: "keyring" } }
+                  : t,
+              ),
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleTargets));
+      }
+      if (url === "/api/providers" && partnerRemoved) {
+        return Promise.resolve(jsonResponse(sampleProviders));
+      }
+      if (url === "/api/connect/walmart" && init?.method === "DELETE") {
+        followupDeleteUrl = url;
+        return Promise.resolve(
+          jsonResponse({ target: "walmart", message: "Disconnected walmart" }),
+        );
+      }
+      if (url === "/api/connect/walmart?account=partner" && init?.method === "DELETE") {
+        partnerRemoved = true;
+        return Promise.resolve(
+          jsonResponse({
+            target: "walmart",
+            account: "partner",
+            message: "Disconnected walmart (partner)",
+          }),
+        );
+      }
+      if (url === "/api/connect/walmart/start" && init?.method === "POST") {
+        followupConnectBody = typeof init.body === "string" ? init.body : undefined;
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-after-del", target: "walmart", state: "completed" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Walmart");
+    });
+
+    const walmartCard = findCard(container, "Walmart");
+    const select = walmartCard.querySelector("select");
+    expect(select).not.toBeNull();
+    if (!select) return;
+    select.value = "partner";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    findButton(walmartCard, "Disconnect")?.click();
+    flush();
+    findButton(walmartCard, "Confirm disconnect")?.click();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(partnerRemoved).toBe(true);
+      const refreshedWalmart = findCard(container, "Walmart");
+      const refreshedSelect = refreshedWalmart.querySelector("select");
+      expect(refreshedSelect?.value).toBe("");
+      const options = Array.from(refreshedSelect?.querySelectorAll("option") ?? []).map(
+        (o) => o.value,
+      );
+      expect(options).not.toContain("partner");
+    });
+
+    const refreshedWalmart = findCard(container, "Walmart");
+    findButton(refreshedWalmart, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(followupConnectBody).toBe(JSON.stringify({}));
+      expect(findCard(container, "Walmart").textContent).toContain("Completed");
+      expect(findButton(findCard(container, "Walmart"), "Disconnect")?.disabled).toBe(false);
+    });
+
+    const postConnectWalmart = findCard(container, "Walmart");
+    findButton(postConnectWalmart, "Disconnect")?.click();
+    flush();
+    expect(postConnectWalmart.textContent).toContain("Disconnect Walmart?");
+    findButton(postConnectWalmart, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(followupDeleteUrl).toBe("/api/connect/walmart");
+    });
+  });
+
+  it("locks card controls during in-flight disconnect and tracks concurrent disconnects independently", async () => {
+    let resolveWalmartDelete!: (res: Response) => void;
+    let resolveCostcoDelete!: (res: Response) => void;
+    let resolveAuthDelete!: (res: Response) => void;
+    let walmartDone = false;
+    let costcoDone = false;
+    let authDone = false;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets") {
+        return Promise.resolve(
+          jsonResponse({
+            targets: sampleTargets.targets.map((t) => {
+              if (t.name === "walmart") {
+                return {
+                  ...t,
+                  status: walmartDone ? { connected: false } : t.status,
+                };
+              }
+              if (t.name === "costco") {
+                return {
+                  ...t,
+                  status: costcoDone
+                    ? { connected: false }
+                    : { connected: true, source: "keyring" },
+                };
+              }
+              return t;
+            }),
+          }),
+        );
+      }
+      if (url === "/api/auth/status") {
+        return Promise.resolve(
+          jsonResponse({
+            ...sampleAuthStatus,
+            credentials: authDone ? [] : sampleAuthStatus.credentials,
+          }),
+        );
+      }
+      if (url === "/api/connect/walmart" && init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          resolveWalmartDelete = resolve;
+        });
+      }
+      if (url === "/api/connect/costco" && init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          resolveCostcoDelete = resolve;
+        });
+      }
+      if (url === "/api/auth/openrouter" && init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          resolveAuthDelete = resolve;
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Walmart");
+      expect(container.textContent).toContain("Costco");
+    });
+
+    const walmartCard = findCard(container, "Walmart");
+    const costcoCard = findCard(container, "Costco");
+
+    // Start disconnect on Walmart.
+    findButton(walmartCard, "Disconnect")?.click();
+    flush();
+    findButton(walmartCard, "Confirm disconnect")?.click();
+    flush();
+    expect(findButton(walmartCard, "Connect")?.disabled).toBe(true);
+    expect(walmartCard.querySelector("select")?.disabled).toBe(true);
+    expect(findButton(walmartCard, "Confirm disconnect")?.disabled).toBe(true);
+    expect(findButton(walmartCard, "Keep connected")?.disabled).toBe(true);
+
+    // Start a second disconnect on Costco; both cards must stay independently locked.
+    findButton(costcoCard, "Disconnect")?.click();
+    flush();
+    findButton(costcoCard, "Confirm disconnect")?.click();
+    flush();
+    expect(findButton(costcoCard, "Connect")?.disabled).toBe(true);
+    expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(true);
+    expect(costcoCard.querySelector("select")?.disabled).toBe(true);
+    expect(findButton(costcoCard, "Confirm disconnect")?.disabled).toBe(true);
+    // Walmart's Disconnect button re-renders when confirm moves to Costco, and stays disabled.
+    expect(findButton(walmartCard, "Disconnect")?.disabled).toBe(true);
+    expect(findButton(walmartCard, "Connect")?.disabled).toBe(true);
+    expect(walmartCard.querySelector("select")?.disabled).toBe(true);
+
+    // Resolving Costco unlocks Costco without unlocking Walmart.
+    costcoDone = true;
+    resolveCostcoDelete(jsonResponse({ target: "costco", message: "Disconnected costco" }));
+    await vi.waitFor(() => {
+      flush();
+      const updatedCostco = findCard(container, "Costco");
+      const updatedWalmart = findCard(container, "Walmart");
+      expect(findButton(updatedCostco, "Connect")?.disabled).toBe(false);
+      expect(findButton(updatedCostco, "Submit paste")?.disabled).toBe(false);
+      expect(findButton(updatedWalmart, "Connect")?.disabled).toBe(true);
+      expect(findButton(updatedWalmart, "Disconnect")?.disabled).toBe(true);
+    });
+
+    // Open saved credential disconnect confirm while Walmart is still in flight;
+    // resolving Walmart must not close the credential confirm.
+    const credRow = container.querySelector(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    if (!credRow) return;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    expect(findButton(credRow, "Confirm disconnect")).toBeDefined();
+
+    walmartDone = true;
+    resolveWalmartDelete(jsonResponse({ target: "walmart", message: "Disconnected walmart" }));
+    await vi.waitFor(() => {
+      flush();
+      const updatedWalmart = findCard(container, "Walmart");
+      expect(findButton(updatedWalmart, "Connect")?.disabled).toBe(false);
+      expect(updatedWalmart.querySelector(".connect-card-head .badge-muted")?.textContent).toBe(
+        "Not connected",
+      );
+      expect(findButton(credRow, "Confirm disconnect")).toBeDefined();
+    });
+
+    // While DELETE /api/auth/openrouter is in flight, OAuth Connect OpenRouter stays disabled.
+    const openRouterCard = findCard(container, "OpenRouter");
+    findButton(credRow, "Confirm disconnect")?.click();
+    flush();
+    expect(findButton(openRouterCard, "Connect OpenRouter")?.disabled).toBe(true);
+    expect(findButton(credRow, "Confirm disconnect")?.disabled).toBe(true);
+
+    authDone = true;
+    resolveAuthDelete(jsonResponse({ provider: "openrouter", message: "Removed" }));
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(openRouterCard, "Connect OpenRouter")?.disabled).toBe(false);
+      expect(container.querySelector(".connect-cred-row")).toBeNull();
+    });
+  });
+
+  it("preserves transient local-select fallback cleanup warnings after follow-up auth status refresh", async () => {
+    const cleanupWarning = "Saved to keyring, but could not remove stale fallback file";
+    const persistentWarning = "Using local endpoint without TLS";
+    let selectCount = 0;
+    let statusAfterSelect = false;
+    let resolveFollowupStatus!: (res: Response) => void;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && statusAfterSelect) {
+        return new Promise<Response>((resolve) => {
+          resolveFollowupStatus = resolve;
+        });
+      }
+      if (url === "/api/auth/local/discover") {
+        return Promise.resolve(jsonResponse(sampleDiscover));
+      }
+      if (url === "/api/auth/local/select" && init?.method === "POST") {
+        selectCount++;
+        statusAfterSelect = true;
+        return Promise.resolve(
+          jsonResponse({
+            credential: {
+              provider: "ollama",
+              kind: "local",
+              has_secret: false,
+              model: "qwen2.5:7b",
+              base_url: "http://127.0.0.1:11434",
+            },
+            effective_backend: {
+              provider: "ollama",
+              model: "qwen2.5:7b",
+              endpoint: "http://127.0.0.1:11434/v1",
+              configured: true,
+              precedence_source: "auth_store",
+              warnings: selectCount === 1 ? [persistentWarning, cleanupWarning] : [],
+            },
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Discover local LLMs")).toBeDefined();
+    });
+    findButton(container, "Discover local LLMs")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findCard(container, "Ollama").textContent).toContain("Reachable");
+    });
+
+    const ollamaCard = findCard(container, "Ollama");
+    findButton(ollamaCard, "Use model")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(cleanupWarning);
+      expect(container.textContent).toContain(persistentWarning);
+    });
+
+    // Follow-up GET /api/auth/status rebuilds effective_backend without cleanupWarning.
+    resolveFollowupStatus(
+      jsonResponse({
+        ...sampleAuthStatus,
+        effective_backend: {
+          provider: "ollama",
+          model: "qwen2.5:7b",
+          endpoint: "http://127.0.0.1:11434/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: [persistentWarning],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      const items = Array.from(container.querySelectorAll(".connect-warnings li")).map(
+        (li) => li.textContent,
+      );
+      expect(items).toEqual([persistentWarning, cleanupWarning]);
+    });
+
+    // A later successful local selection with no warnings clears the transient warning.
+    findButton(ollamaCard, "Use model")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(selectCount).toBe(2);
+    });
+    resolveFollowupStatus(
+      jsonResponse({
+        ...sampleAuthStatus,
+        effective_backend: {
+          provider: "ollama",
+          model: "qwen2.5:7b",
+          endpoint: "http://127.0.0.1:11434/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: [],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-warnings")).toBeNull();
+      expect(container.textContent).not.toContain(cleanupWarning);
+    });
+  });
+
+  it("handles AI auth poll, cancel, and disconnect error paths", async () => {
+    vi.useFakeTimers();
+    const token = "auth-err-token-0123456789abcdef";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+
+    let authStatusCalls = 0;
+    let gptPollCalls = 0;
+    let gptCancelCalls = 0;
+    let routerPollCalls = 0;
+    let routerCancelCalls = 0;
+    let disconnectCalls = 0;
+    let currentFlowScenario: "gpt" | "router" = "gpt";
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        authStatusCalls++;
+        return Promise.resolve(jsonResponse(sampleAuthStatus));
+      }
+      if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
+        currentFlowScenario = "gpt";
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "af-gpt-err",
+              provider: "chatgpt",
+              status: "pending",
+              auth_url: "https://auth.example.com/gpt",
+              redirect_uri: "http://127.0.0.1:4123/callback",
+              browser_opened: false,
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/flows/af-gpt-err" && init?.method === "DELETE") {
+        gptCancelCalls++;
+        if (gptCancelCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "cancel boom" }, 500, "Error"),
+          );
+        }
+        if (gptCancelCalls === 2) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeForbidden, message: "loopback required" },
+              403,
+              "Forbidden",
+            ),
+          );
+        }
+        if (gptCancelCalls === 3) {
+          return Promise.resolve(
+            jsonResponse({ code: "not_found", message: "flow gone" }, 404, "Not Found"),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ code: ErrCodeConflict, message: "already finished" }, 409, "Conflict"),
+        );
+      }
+      if (url === "/api/auth/flows/af-gpt-err") {
+        gptPollCalls++;
+        if (gptPollCalls === 1 || gptPollCalls === 3) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "auth poll boom" }, 500, "Error"),
+          );
+        }
+        if (gptPollCalls === 2) {
+          return Promise.resolve(
+            jsonResponse({ flow_id: "af-gpt-err", provider: "chatgpt", status: "pending" }),
+          );
+        }
+        if (gptPollCalls === 4) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeForbidden, message: "loopback required" },
+              403,
+              "Forbidden",
+            ),
+          );
+        }
+        if (gptPollCalls === 5) {
+          return Promise.resolve(
+            jsonResponse({ code: "not_found", message: "flow missing" }, 404, "Not Found"),
+          );
+        }
+        // Poll synced after 409 conflict.
+        return Promise.resolve(
+          jsonResponse({ flow_id: "af-gpt-err", provider: "chatgpt", status: "completed" }),
+        );
+      }
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        currentFlowScenario = "router";
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "af-rtr-err",
+              provider: "openrouter",
+              status: "pending",
+              auth_url: "https://auth.example.com/or",
+              redirect_uri: "http://127.0.0.1:4123/callback",
+              browser_opened: false,
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/auth/flows/af-rtr-err" && init?.method === "DELETE") {
+        routerCancelCalls++;
+        if (routerCancelCalls === 1) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse({ flow_id: "af-rtr-err", status: "cancelled" }));
+      }
+      if (url === "/api/auth/flows/af-rtr-err") {
+        routerPollCalls++;
+        if (routerPollCalls === 1 && currentFlowScenario === "router") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ flow_id: "af-rtr-err", provider: "openrouter", status: "pending" }),
+        );
+      }
+      if (url === "/api/auth/openrouter" && init?.method === "DELETE") {
+        disconnectCalls++;
+        if (disconnectCalls === 1) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "delete failed" }, 500, "Error"),
+          );
+        }
+        if (disconnectCalls === 2) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeForbidden, message: "loopback required" },
+              403,
+              "Forbidden",
+            ),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeUnauthorized, message: "authentication required" },
+            401,
+            "Unauthorized",
+          ),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("ChatGPT");
+    });
+
+    const gptCard = findCard(container, "ChatGPT");
+
+    // 1. pollAuthOnce 500 -> Retry status clears alert -> next 500 -> Dismiss clears flow and alert.
+    findButton(gptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(gptCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(gptCard.querySelector('[role="alert"]')?.textContent).toContain("auth poll boom");
+      expect(findButton(gptCard, "Connect ChatGPT")?.disabled).toBe(false);
+      expect(findButton(gptCard, "Retry status")).toBeDefined();
+      expect(findButton(gptCard, "Dismiss")).toBeDefined();
+    });
+    findButton(gptCard, "Retry status")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(gptPollCalls).toBe(2);
+      expect(gptCard.querySelector('[role="alert"]')).toBeNull();
+      expect(gptCard.textContent).not.toContain("auth poll boom");
+      expect(findButton(gptCard, "Connect ChatGPT")?.disabled).toBe(true);
+      expect(findButton(gptCard, "Dismiss")).toBeUndefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(gptPollCalls).toBe(3);
+      expect(findButton(gptCard, "Dismiss")).toBeDefined();
+    });
+    findButton(gptCard, "Dismiss")?.click();
+    flush();
+    expect(gptCard.querySelector('[role="alert"]')).toBeNull();
+    expect(findButton(gptCard, "Cancel")).toBeUndefined();
+
+    // 2. pollAuthOnce 403 preserves token and shows loopback banner; Dismiss clears.
+    findButton(gptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(gptCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(gptPollCalls).toBe(4);
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+      expect(findButton(gptCard, "Retry status")).toBeDefined();
+    });
+    findButton(gptCard, "Dismiss")?.click();
+    flush();
+
+    // 3. pollAuthOnce 404 clears flow and refreshes auth status.
+    const refreshesBeforePoll404 = authStatusCalls;
+    findButton(gptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(gptCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(gptPollCalls).toBe(5);
+      expect(gptCard.textContent).toContain("Auth flow is no longer active");
+      expect(findButton(gptCard, "Cancel")).toBeUndefined();
+      expect(authStatusCalls).toBe(refreshesBeforePoll404 + 1);
+    });
+
+    // 4. cancelAuthFlow 500, 403, 404, and 409.
+    findButton(gptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(gptCard, "Cancel")).toBeDefined();
+    });
+    findButton(gptCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(gptCancelCalls).toBe(1);
+      expect(gptCard.querySelector('[role="alert"]')?.textContent).toContain("cancel boom");
+    });
+
+    findButton(gptCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(gptCancelCalls).toBe(2);
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+      expect(findButton(gptCard, "Retry status")).toBeDefined();
+    });
+
+    const refreshesBeforeCancel404 = authStatusCalls;
+    findButton(gptCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(gptCancelCalls).toBe(3);
+      expect(gptCard.textContent).toContain("Auth flow is no longer active");
+      expect(authStatusCalls).toBe(refreshesBeforeCancel404 + 1);
+    });
+
+    const refreshesBeforeCancel409 = authStatusCalls;
+    findButton(gptCard, "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(gptCard, "Cancel")).toBeDefined();
+    });
+    findButton(gptCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(gptCancelCalls).toBe(4);
+      expect(gptCard.textContent).toContain("Conflict: already finished");
+      expect(gptCard.textContent).toContain("Completed");
+      expect(authStatusCalls).toBe(refreshesBeforeCancel409 + 1);
+    });
+
+    // 5. handleDisconnectAuth 500 and 403.
+    const credRow = container.querySelector(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    if (!credRow) return;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    findButton(credRow, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(disconnectCalls).toBe(1);
+      expect(container.textContent).toContain("delete failed");
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+    findButton(credRow, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(disconnectCalls).toBe(2);
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+      expect(findButton(findCard(container, "OpenRouter"), "Connect OpenRouter")?.disabled).toBe(
+        false,
+      );
+    });
+
+    // 6. pollAuthOnce 401 -> propagates to TokenPrompt and clears token.
+    const routerCard = findCard(container, "OpenRouter");
+    findButton(routerCard, "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(routerCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(routerPollCalls).toBe(1);
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    const unmount = () => {
+      dispose?.();
+      dispose = undefined;
+      document.body.replaceChildren();
+    };
+
+    // 7. Remount with fresh token and verify cancelAuthFlow 401.
+    unmount();
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    const container2 = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container2.textContent).toContain("OpenRouter");
+    });
+    findButton(findCard(container2, "OpenRouter"), "Connect OpenRouter")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(findCard(container2, "OpenRouter"), "Cancel")).toBeDefined();
+    });
+    findButton(findCard(container2, "OpenRouter"), "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(routerCancelCalls).toBe(1);
+      expect(container2.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    // 8. Remount with fresh token and verify handleDisconnectAuth 401.
+    unmount();
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    const container3 = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container3.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+    const credRow3 = container3.querySelector(".connect-cred-row");
+    if (!credRow3) return;
+    findButton(credRow3, "Disconnect")?.click();
+    flush();
+    findButton(credRow3, "Confirm disconnect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(disconnectCalls).toBe(3);
+      expect(container3.querySelector("h2")?.textContent).toBe("API token required");
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
     });
   });
