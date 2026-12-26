@@ -347,6 +347,52 @@ func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *st
 	return nil
 }
 
+// recordPendingRefundTransactions persists refund rows without superseding any
+// active matched association (for example when -force runs on an already-synced
+// order whose purchase is outside the current window).
+func (o *Orchestrator) recordPendingRefundTransactions(order providers.Order, result *handlers.ProcessResult) error {
+	if o.storage == nil || result == nil {
+		return nil
+	}
+	stored, err := o.storage.GetRecord(order.GetID())
+	if err != nil {
+		return fmt.Errorf("load processing record: %w", err)
+	}
+	for _, refund := range result.Refunds {
+		if refund.Transaction == nil {
+			continue
+		}
+		if stored != nil && stored.TransactionID == refund.Transaction.ID {
+			continue
+		}
+		notes := refund.MonarchNotes
+		if notes == "" {
+			notes = refund.Transaction.Notes
+		}
+		row := &storage.OrderTransaction{
+			RunID:         o.runID,
+			OrderID:       order.GetID(),
+			TransactionID: refund.Transaction.ID,
+			Role:          storage.OrderTransactionRoleRefund,
+			Amount:        refund.Transaction.Amount,
+			CategoryID:    refund.CategoryID,
+			CategoryName:  refund.CategoryName,
+			Notes:         notes,
+		}
+		if err := o.storage.RetargetOrderTransaction(refund.Transaction.ID, row); err != nil {
+			o.logger.Error("Failed to save refund transaction", "order_id", order.GetID(), "transaction_id", refund.Transaction.ID, "error", err)
+			if o.claims != nil {
+				o.claims.unsaved[order.GetID()] = true
+			}
+			return fmt.Errorf("save refund transaction: %w", err)
+		}
+		if o.claims != nil {
+			addTo(o.claims.refunds, order.GetID(), refund.Transaction.ID)
+		}
+	}
+	return nil
+}
+
 // extractFeesBreakdown extracts fee breakdown from provider-specific order data
 func extractFeesBreakdown(order providers.Order) string {
 	rawData := order.GetRawData()

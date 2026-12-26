@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
@@ -409,4 +411,118 @@ func TestRecordSuccessWithResult_PersistsZeroMatchConfidence(t *testing.T) {
 		assert.Equal(t, "success", rec.Status, "order_id=%s", id)
 		assert.Zero(t, rec.MatchConfidence, "newly recorded order %s must persist 0 match_confidence", id)
 	}
+}
+
+func TestProcessAmazonReturns_DryRunErrorDoesNotWriteFailedRecord(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "dry_err.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 10, 0, 0, 0, 0, time.UTC)
+	record := amazonprovider.ReturnRecord{
+		OrderID: "112-1111111-2222222", RMAID: "DdryErrRMA", RefundAmount: 14.41,
+		HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+		Items: []amazonprovider.ReturnedItem{{ASIN: "B0DRYERR", Name: "Bottle", Price: 14.41}},
+	}
+	temporary := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	tx := &monarch.Transaction{ID: "credit-dry", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary}
+	handler := handlers.NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, failingRefundSplitter{}, &processOrderTestMonarch{}, slog.Default())
+	orch := &Orchestrator{amazonHandler: handler, logger: slog.Default(), storage: store}
+	result := &Result{}
+
+	orch.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, []*monarch.Transaction{tx}, NewTransactionClaims(), nil, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
+
+	assert.Equal(t, 1, result.ErrorCount)
+	stored, err := store.GetRecord("amazon-refund:DdryErrRMA")
+	require.NoError(t, err)
+	assert.Nil(t, stored, "dry-run must never write a failed processing_records row")
+}
+
+func TestProcessAmazonReturns_RefundGroupPartialFailureRetryAndUndo(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "grp_retry.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	runID, err := store.StartSyncRun("Amazon", 14, false)
+	require.NoError(t, err)
+
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
+	records := []amazonprovider.ReturnRecord{
+		{OrderID: "112-1111111-2222222", RMAID: "Dgrp1", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{ASIN: "B0GRP1", Name: "Cup One", Price: 14.41}}},
+		{OrderID: "112-1111111-2222222", RMAID: "Dgrp2", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{ASIN: "B0GRP2", Name: "Cup Two", Price: 14.41}}},
+	}
+	tempCat := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	kidCat := &monarch.TransactionCategory{ID: "kid-needs", Name: "Kid Needs"}
+	txMap := map[string]*monarch.Transaction{
+		"refund-1": {ID: "refund-1", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat},
+		"refund-2": {ID: "refund-2", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat},
+	}
+	txSvc := &failingMonarchTxService{
+		integTxService: &integTxService{
+			categories: []*monarch.TransactionCategory{tempCat, kidCat},
+			splits:     map[string][]*monarch.TransactionSplit{},
+			txns:       txMap,
+		},
+		updateErrByID: map[string]error{"refund-2": errors.New("monarch 502")},
+	}
+	mClient := &monarch.Client{Transactions: txSvc}
+	mAdapter := clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{})
+	spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
+	orch := &Orchestrator{
+		runID:         runID,
+		storage:       store,
+		amazonHandler: handlers.NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, spl, mAdapter, slog.Default()),
+		logger:        slog.Default(),
+	}
+	orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+	orch.applySyncMetadataConfig()
+
+	// Run 1: refund-1 updates, refund-2 fails.
+	res1 := &Result{}
+	orch.processAmazonReturns(context.Background(), records, []*monarch.Transaction{txMap["refund-1"], txMap["refund-2"]}, NewTransactionClaims(), []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, []*monarch.TransactionCategory{tempCat, kidCat}, Options{LookbackDays: 14}, now, res1)
+	assert.Equal(t, 1, res1.ErrorCount)
+	assert.Equal(t, 0, res1.RefundProcessedCount)
+	assert.Equal(t, "kid-needs", txMap["refund-1"].Category.ID)
+	assert.Equal(t, "temp-amazon", txMap["refund-2"].Category.ID)
+	assert.False(t, store.IsProcessed("amazon-refund:Dgrp1"))
+	assert.False(t, store.IsProcessed("amazon-refund:Dgrp2"))
+
+	// Group failure records metadata so the group stays traceable before retry.
+	for _, id := range []string{"amazon-refund:Dgrp1", "amazon-refund:Dgrp2"} {
+		rec, getErr := store.GetRecord(id)
+		require.NoError(t, getErr)
+		require.NotNil(t, rec)
+		assert.Equal(t, "failed", rec.Status)
+		assert.Contains(t, rec.MatchDiagnosticsJSON, "amazon-refund-group:")
+	}
+
+	// Run 2: Monarch recovers; retry must complete refund-2 without rewriting refund-1.
+	txSvc.updateErrByID = nil
+	txSvc.calls = nil
+	res2 := &Result{}
+	orch.processAmazonReturns(context.Background(), records, []*monarch.Transaction{txMap["refund-1"], txMap["refund-2"]}, NewTransactionClaims(), []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, []*monarch.TransactionCategory{tempCat, kidCat}, Options{LookbackDays: 14}, now, res2)
+	assert.Equal(t, 0, res2.ErrorCount)
+	assert.Equal(t, 2, res2.RefundProcessedCount)
+	assert.Equal(t, 0, res2.RefundSkippedCount)
+	assert.Equal(t, "kid-needs", txMap["refund-1"].Category.ID)
+	assert.Equal(t, "kid-needs", txMap["refund-2"].Category.ID)
+	assert.Equal(t, []string{"update:refund-2"}, txSvc.calls, "already-written refund-1 must not be rewritten on retry")
+
+	// Undo after Run 2 restores BOTH transactions to [TEMP] Amazon using original snapshots.
+	undoSvc := &undo.Service{Monarch: mAdapter, Store: store}
+	plan, err := undoSvc.Plan(context.Background(), undo.Options{OrderID: "amazon-refund:Dgrp1"})
+	require.NoError(t, err)
+	applyRes, err := undoSvc.Apply(context.Background(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 2, applyRes.TransactionsRestored)
+	assert.Equal(t, "temp-amazon", txMap["refund-1"].Category.ID)
+	assert.Equal(t, "", txMap["refund-1"].Notes)
+	assert.Equal(t, "temp-amazon", txMap["refund-2"].Category.ID)
+	assert.Equal(t, "", txMap["refund-2"].Notes)
+	assert.False(t, store.IsProcessed("amazon-refund:Dgrp1"))
+	assert.False(t, store.IsProcessed("amazon-refund:Dgrp2"))
 }

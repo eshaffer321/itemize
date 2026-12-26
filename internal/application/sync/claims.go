@@ -26,6 +26,7 @@ import (
 type TransactionClaims struct {
 	loaded  bool
 	stored  []storage.TransactionClaim
+	synced  map[string]bool            // order IDs with status success/provisional (or processed in this sync)
 	owners  map[string]map[string]bool // transaction ID -> orders that own it
 	refunds map[string]map[string]bool // order ID -> refund credits among its transactions
 
@@ -77,6 +78,7 @@ type recordedKey struct{ orderID, transactionID string }
 // NewTransactionClaims returns an empty set that the first run fills from storage.
 func NewTransactionClaims() *TransactionClaims {
 	return &TransactionClaims{
+		synced:       make(map[string]bool),
 		owners:       make(map[string]map[string]bool),
 		refunds:      make(map[string]map[string]bool),
 		held:         make(map[string]map[string]bool),
@@ -238,6 +240,9 @@ func (c *TransactionClaims) load(store storage.Repository) error {
 		return nil
 	}
 	for _, s := range stored {
+		if s.Status == "success" || s.Status == provisionalStatus {
+			c.synced[s.OrderID] = true
+		}
 		c.claim(s.OrderID, s.TransactionID)
 		if s.Role == storage.OrderTransactionRoleRefund {
 			addTo(c.refunds, s.OrderID, s.TransactionID)
@@ -280,7 +285,9 @@ func (o *Orchestrator) prepareClaims(
 
 	synced := make(map[string]bool, len(claims.stored))
 	for _, s := range claims.stored {
-		synced[s.OrderID] = true
+		if s.Status == "success" || s.Status == provisionalStatus {
+			synced[s.OrderID] = true
+		}
 	}
 	unmatchedOrders, err := o.storage.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	if err != nil {
@@ -843,6 +850,7 @@ type expectedCharge struct {
 	amounts []float64   // one of these
 	dates   []time.Time // of the order and, if known, of the charge
 	sum     bool        // of the order's reported charges, which the bank may post as one
+	refund  bool        // refund credit expectation (satisfied once order owns an active refund row)
 }
 
 func (e expectedCharge) daysFrom(transaction *monarch.Transaction) int {
@@ -862,20 +870,23 @@ func (e expectedCharge) fits(transaction *monarch.Transaction) bool {
 	return false
 }
 
-// expectedCharges returns the charges that the unsynced orders still have to match.
-func (c *TransactionClaims) expectedCharges() []expectedCharge {
-	synced := make(map[string]bool)
-	for _, orders := range c.owners {
-		for id := range orders {
-			synced[id] = true
+func (c *TransactionClaims) hasActiveRefund(orderID string) bool {
+	for txID := range c.refunds[orderID] {
+		if c.owners[txID][orderID] {
+			return true
 		}
 	}
+	return false
+}
+
+// expectedCharges returns the charges that the unsynced orders still have to match.
+func (c *TransactionClaims) expectedCharges() []expectedCharge {
 	var expected []expectedCharge
 	fetched := make(map[string]bool, len(c.unsynced))
 	for _, order := range c.unsynced {
 		id := order.GetID()
 		fetched[id] = true
-		if synced[id] {
+		if c.synced[id] {
 			continue
 		}
 		// Looking up charges can take a request, so do it once.
@@ -886,10 +897,16 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 				c.chargesUnknown[id] = true
 			}
 		}
-		expected = append(expected, c.charges[id]...)
+		skipRefund := c.hasActiveRefund(id)
+		for _, e := range c.charges[id] {
+			if skipRefund && e.refund {
+				continue
+			}
+			expected = append(expected, e)
+		}
 	}
 	for _, e := range c.unmatched {
-		if !synced[e.orderID] && !fetched[e.orderID] {
+		if !c.synced[e.orderID] && !fetched[e.orderID] {
 			expected = append(expected, e)
 		}
 	}
@@ -900,7 +917,7 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 // can differ from the order total. If they cannot be read, it returns the total
 // and false.
 func chargesOf(order providers.Order) ([]expectedCharge, bool) {
-	known, sum := true, -1 // the index of the sum in amounts
+	known, sum, refundIdx := true, -1, -1 // indices in amounts
 	amounts := [][]float64{{order.GetTotal()}}
 	if charged, ok := order.(interface{ GetFinalCharges() ([]float64, error) }); ok {
 		final, err := charged.GetFinalCharges()
@@ -939,6 +956,7 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 		refunds, refundErr := refunded.GetRefundCharges()
 		if refundErr == nil && len(refunds) == 1 {
 			if items, itemsErr := refunded.GetRefundItems(); itemsErr == nil && len(items) > 0 {
+				refundIdx = len(amounts)
 				amounts = append(amounts, []float64{-math.Abs(refunds[0])})
 			}
 		}
@@ -949,7 +967,7 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 	}
 	charges := make([]expectedCharge, len(amounts))
 	for i := range amounts {
-		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}, sum: i == sum}
+		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}, sum: i == sum, refund: i == refundIdx}
 		if i < len(chargeDates) && !chargeDates[i].IsZero() {
 			charges[i].dates = append(charges[i].dates, chargeDates[i])
 		}

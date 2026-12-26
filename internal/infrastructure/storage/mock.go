@@ -163,8 +163,12 @@ func (m *MockRepository) supersede(orderID string, match func(OrderTransaction) 
 // ReplaceOrderTransactions records what an order owns after it was matched (again).
 func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error {
 	keepRefunds := !hasRefund(txns)
+	replaced := make(map[string]bool, len(txns))
+	for _, id := range orderTransactionIDs(txns) {
+		replaced[id] = true
+	}
 	m.supersede(orderID, func(txn OrderTransaction) bool {
-		return !keepRefunds || txn.Role != OrderTransactionRoleRefund
+		return !keepRefunds || txn.Role != OrderTransactionRoleRefund || replaced[txn.TransactionID]
 	})
 	for _, txn := range txns {
 		txn.OrderID = orderID
@@ -217,11 +221,13 @@ func (m *MockRepository) IsProcessed(orderID string) bool {
 	return record.Status == "success" && !record.DryRun
 }
 
-// TransactionClaims returns every transaction that a synced order currently owns.
+// TransactionClaims returns every transaction that a synced order currently owns,
+// plus active refund rows on pending or failed mixed orders.
 func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 	var claims []TransactionClaim
 	for orderID, record := range m.records {
-		if record.DryRun || (record.Status != "success" && record.Status != "provisional") {
+		refundOnly := record.Status == "pending" || record.Status == "failed"
+		if record.DryRun || (record.Status != "success" && record.Status != "provisional" && !refundOnly) {
 			continue
 		}
 		claim := TransactionClaim{OrderID: orderID, Provider: record.Provider, Status: record.Status}
@@ -233,8 +239,13 @@ func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 				claims = append(claims, claim)
 			}
 		}
-		add(record.TransactionID, "")
+		if !refundOnly {
+			add(record.TransactionID, "")
+		}
 		for _, txn := range m.orderTxns[orderID] {
+			if refundOnly && txn.Role != OrderTransactionRoleRefund {
+				continue
+			}
 			leftover := record.TransactionID != "" && (txn.Role == "matched" || txn.Role == "posted_replacement")
 			if run, ok := m.syncRuns[txn.RunID]; txn.SupersededAt == "" && !leftover && (!ok || !run.dryRun) {
 				add(txn.TransactionID, txn.Role)
@@ -1216,6 +1227,12 @@ func (m *MockRepository) MarkSnapshotsReverted(orderID string) error {
 
 // MarkOrderReverted marks an order as reverted in memory.
 func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
+	return m.MarkOrderRevertedPreservingSnapshots(orderID, note, nil)
+}
+
+// MarkOrderRevertedPreservingSnapshots marks an order as reverted in memory
+// while leaving active snapshots for keepTxnIDs un-reverted.
+func (m *MockRepository) MarkOrderRevertedPreservingSnapshots(orderID, note string, keepTxnIDs []string) error {
 	rec, ok := m.records[orderID]
 	if !ok {
 		return fmt.Errorf("order %q not found", orderID)
@@ -1227,9 +1244,15 @@ func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
 	copied := *rec
 	m.attempts[orderID] = append(m.attempts[orderID], ProcessingAttempt{ProcessingRecord: copied})
 
+	keep := make(map[string]bool, len(keepTxnIDs))
+	for _, raw := range keepTxnIDs {
+		if id := strings.TrimSpace(raw); id != "" {
+			keep[id] = true
+		}
+	}
 	list := m.snapshots[orderID]
 	for i := range list {
-		if list[i].RevertedAt == nil {
+		if list[i].RevertedAt == nil && !keep[list[i].TransactionID] {
 			t := now
 			list[i].RevertedAt = &t
 		}

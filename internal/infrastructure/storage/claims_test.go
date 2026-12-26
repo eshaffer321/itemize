@@ -58,14 +58,36 @@ func TestTransactionClaims(t *testing.T) {
 				row(dryRun, "multi", "preview", "matched"),
 			}))
 			save("pending", "provisional", "p1")
+			save("pending-mixed", "pending", "")
+			require.NoError(t, repo.ReplaceOrderTransactions("pending-mixed", []OrderTransaction{
+				row(realRun, "pending-mixed", "pm-ref", OrderTransactionRoleRefund),
+				row(realRun, "pending-mixed", "pm-match", "matched"),
+			}))
 			save("failed", "failed", "f1")
 			require.NoError(t, repo.ReplaceOrderTransactions("failed", []OrderTransaction{
 				row(realRun, "failed", "f2", "matched"),
 			}))
+			save("failed-mixed", "failed", "fm-purch")
+			require.NoError(t, repo.ReplaceOrderTransactions("failed-mixed", []OrderTransaction{
+				row(realRun, "failed-mixed", "fm-ref", OrderTransactionRoleRefund),
+				row(realRun, "failed-mixed", "fm-match", "matched"),
+			}))
+			save("pending-same-id", "pending", "ps-ref")
+			require.NoError(t, repo.ReplaceOrderTransactions("pending-same-id", []OrderTransaction{
+				row(realRun, "pending-same-id", "ps-ref", OrderTransactionRoleRefund),
+			}))
+			save("failed-same-id", "failed", "fs-ref")
+			require.NoError(t, repo.ReplaceOrderTransactions("failed-same-id", []OrderTransaction{
+				row(realRun, "failed-same-id", "fs-ref", OrderTransactionRoleRefund),
+			}))
 			save("preview", "dry-run", "d1")
 			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
 			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
+			assert.Equal(t, []string{"pm-ref/refund"}, claimedBy(t, repo, "pending-mixed"))
 			assert.Empty(t, claimedBy(t, repo, "failed"))
+			assert.Equal(t, []string{"fm-ref/refund"}, claimedBy(t, repo, "failed-mixed"))
+			assert.Equal(t, []string{"ps-ref/refund"}, claimedBy(t, repo, "pending-same-id"))
+			assert.Equal(t, []string{"fs-ref/refund"}, claimedBy(t, repo, "failed-same-id"))
 			assert.Empty(t, claimedBy(t, repo, "preview"))
 
 			// A pending transaction posts under a new ID.
@@ -90,6 +112,28 @@ func TestTransactionClaims(t *testing.T) {
 				row(realRun, "leftover", "l1", "matched"),
 			}))
 			assert.Equal(t, []string{"l2"}, claimedBy(t, repo, "leftover"))
+
+			// Promoting a prior refund row to matched supersedes that refund row while
+			// leaving unrelated earlier refund credits active.
+			save("promo", "pending", "")
+			require.NoError(t, repo.ReplaceOrderTransactions("promo", []OrderTransaction{
+				row(realRun, "promo", "pr-1", OrderTransactionRoleRefund),
+				row(realRun, "promo", "pr-other", OrderTransactionRoleRefund),
+			}))
+			save("promo", "success", "pr-1")
+			require.NoError(t, repo.ReplaceOrderTransactions("promo", []OrderTransaction{
+				row(realRun, "promo", "pr-1", "matched"),
+			}))
+			assert.Equal(t, []string{"pr-1", "pr-other/refund"}, claimedBy(t, repo, "promo"))
+			promoRows, err := repo.GetOrderTransactions("promo")
+			require.NoError(t, err)
+			var activePromo []string
+			for _, r := range promoRows {
+				if r.SupersededAt == "" {
+					activePromo = append(activePromo, r.TransactionID+"/"+r.Role)
+				}
+			}
+			assert.ElementsMatch(t, []string{"pr-1/matched", "pr-other/refund"}, activePromo)
 
 			// Undone and synced again: only the new match counts. History stays.
 			require.NoError(t, repo.MarkOrderReverted("multi", "undo"))

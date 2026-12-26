@@ -46,47 +46,147 @@ func (m *Matcher) FindMultipleMatchesWithDates(
 		return nil, fmt.Errorf("no amounts provided")
 	}
 
-	result := &MultiMatchResult{
-		Matches:  make([]*MatchResult, 0, len(amounts)),
-		Amounts:  amounts,
-		AllFound: true,
-	}
-
-	// Track matches in this operation to prevent duplicates
-	matchedThisRound := make(map[string]bool)
-
 	orderDate := order.GetDate()
 
-	// Find best match for each charge amount
+	type chargeEdge struct {
+		txIdx int
+		cost  float64
+	}
+	candidates := make([]*monarch.Transaction, 0)
+	candIdxByTx := make(map[string]int)
+	edges := make([][]chargeEdge, len(amounts))
+
 	for i, amount := range amounts {
 		if amount <= 0 {
 			return nil, fmt.Errorf("invalid amount at index %d: %.2f (must be positive)", i, amount)
 		}
-
-		// Find best matching transaction for this amount
 		var chargeDate time.Time
 		if i < len(chargeDates) {
 			chargeDate = chargeDates[i]
 		}
+		seenForCharge := make(map[string]bool)
+		for _, tx := range transactions {
+			if tx == nil || usedTransactionIDs[tx.ID] || seenForCharge[tx.ID] || tx.Date.IsZero() {
+				continue
+			}
+			if tx.Amount > 0 {
+				continue
+			}
+			if math.Abs(amount-(-tx.Amount)) > m.config.AmountTolerance+epsilon {
+				continue
+			}
+			dateDiff, ok := m.matchDateDiff(tx, orderDate, chargeDate)
+			if !ok {
+				continue
+			}
+			seenForCharge[tx.ID] = true
+			idx, exists := candIdxByTx[tx.ID]
+			if !exists {
+				idx = len(candidates)
+				candIdxByTx[tx.ID] = idx
+				candidates = append(candidates, tx)
+			}
+			edges[i] = append(edges[i], chargeEdge{txIdx: idx, cost: dateDiff})
+		}
+	}
 
-		match := m.findBestMatchForAmount(
-			amount,
-			orderDate,
-			chargeDate,
-			transactions,
-			usedTransactionIDs,
-			matchedThisRound,
-		)
+	// Successive shortest augmenting path finds a maximum-cardinality assignment
+	// with minimum total date difference across eligible (charge, tx) pairs.
+	matchCharge := make([]int, len(amounts))
+	matchedCost := make([]float64, len(amounts))
+	for i := range matchCharge {
+		matchCharge[i] = -1
+	}
+	matchTx := make([]int, len(candidates))
+	for j := range matchTx {
+		matchTx[j] = -1
+	}
 
-		if match != nil {
-			// Mark as matched in this round
-			matchedThisRound[match.Transaction.ID] = true
-			result.Matches = append(result.Matches, match)
-		} else {
-			// Didn't find match for this amount
+	distL := make([]float64, len(amounts))
+	distR := make([]float64, len(candidates))
+	prevR := make([]int, len(candidates))
+	prevCost := make([]float64, len(candidates))
+
+	for range len(amounts) {
+		for i := range distL {
+			if matchCharge[i] == -1 {
+				distL[i] = 0
+			} else {
+				distL[i] = math.Inf(1)
+			}
+		}
+		for j := range distR {
+			distR[j] = math.Inf(1)
+			prevR[j] = -1
+		}
+
+		for range len(amounts) {
+			updated := false
+			for i := range amounts {
+				if math.IsInf(distL[i], 1) {
+					continue
+				}
+				for _, e := range edges[i] {
+					if matchCharge[i] == e.txIdx {
+						continue
+					}
+					cand := distL[i] + e.cost
+					if cand < distR[e.txIdx]-epsilon {
+						distR[e.txIdx] = cand
+						prevR[e.txIdx] = i
+						prevCost[e.txIdx] = e.cost
+						updated = true
+						if owner := matchTx[e.txIdx]; owner != -1 {
+							back := cand - matchedCost[owner]
+							if back < distL[owner]-epsilon {
+								distL[owner] = back
+							}
+						}
+					}
+				}
+			}
+			if !updated {
+				break
+			}
+		}
+
+		bestTx := -1
+		bestDist := math.Inf(1)
+		for j := range candidates {
+			if matchTx[j] == -1 && distR[j] < bestDist-epsilon {
+				bestDist = distR[j]
+				bestTx = j
+			}
+		}
+		if bestTx == -1 {
+			break
+		}
+
+		for txIdx := bestTx; txIdx != -1; {
+			ch := prevR[txIdx]
+			oldTx := matchCharge[ch]
+			matchCharge[ch] = txIdx
+			matchedCost[ch] = prevCost[txIdx]
+			matchTx[txIdx] = ch
+			txIdx = oldTx
+		}
+	}
+
+	result := &MultiMatchResult{
+		Matches:  make([]*MatchResult, len(amounts)),
+		Amounts:  amounts,
+		AllFound: true,
+	}
+	for i, txIdx := range matchCharge {
+		if txIdx == -1 {
 			result.AllFound = false
-			// Still append nil to maintain index alignment
-			result.Matches = append(result.Matches, nil)
+			continue
+		}
+		tx := candidates[txIdx]
+		result.Matches[i] = &MatchResult{
+			Transaction: tx,
+			DateDiff:    matchedCost[i],
+			AmountDiff:  math.Abs(amounts[i] - math.Abs(tx.Amount)),
 		}
 	}
 
@@ -102,82 +202,37 @@ func (m *Matcher) FindMultipleMatchesWithDates(
 	return result, nil
 }
 
-// findBestMatchForAmount finds the best matching transaction for a specific amount
-// Reuses core matching logic from FindMatch but for a single amount
-func (m *Matcher) findBestMatchForAmount(
-	amount float64,
-	orderDate time.Time,
-	chargeDate time.Time,
-	transactions []*monarch.Transaction,
-	usedTransactionIDs map[string]bool,
-	matchedThisRound map[string]bool,
-) *MatchResult {
-	var bestMatch *monarch.Transaction
-	var bestScore float64 = 999999 // Lower is better
-
-	for _, tx := range transactions {
-		// Skip if already used globally
-		if usedTransactionIDs[tx.ID] {
-			continue
-		}
-
-		// Skip if matched in this operation
-		if matchedThisRound[tx.ID] {
-			continue
-		}
-
-		// Calculate date difference (in days). Eligible if near the order date
-		// or near this charge's own date; score by the charge date when known.
-		tolerance := float64(m.config.DateTolerance)
-		dateDiff := math.Abs(tx.Date.Time.Sub(orderDate).Hours() / 24)
-		if !chargeDate.IsZero() {
-			chargeDiff := math.Abs(tx.Date.Time.Sub(chargeDate).Hours() / 24)
-			if dateDiff > tolerance && chargeDiff > tolerance {
-				continue
+// matchDateDiff checks whether tx falls within DateTolerance of orderDate or
+// chargeDate and returns the scoring date diff (preferring chargeDate when known).
+func (m *Matcher) matchDateDiff(tx *monarch.Transaction, orderDate, chargeDate time.Time) (float64, bool) {
+	if tx == nil || tx.Date.IsZero() {
+		return 0, false
+	}
+	tolerance := float64(m.config.DateTolerance)
+	hasOrderDate := !orderDate.IsZero()
+	hasChargeDate := !chargeDate.IsZero()
+	if !hasOrderDate && !hasChargeDate {
+		return 0, false
+	}
+	if hasChargeDate {
+		chargeDiff := math.Abs(tx.Date.Time.Sub(chargeDate).Hours() / 24)
+		if !hasOrderDate {
+			if chargeDiff > tolerance {
+				return 0, false
 			}
-			dateDiff = chargeDiff
-		} else if dateDiff > tolerance {
-			continue
+			return chargeDiff, true
 		}
-
-		// Match against negative transactions (purchases)
-		// Multi-delivery charges are always purchases (positive amounts split into negative transactions)
-		if tx.Amount > 0 {
-			continue // Skip positive transactions
+		orderDiff := math.Abs(tx.Date.Time.Sub(orderDate).Hours() / 24)
+		if orderDiff > tolerance && chargeDiff > tolerance {
+			return 0, false
 		}
-
-		txAmount := -tx.Amount // Make positive for comparison
-
-		// Calculate amount difference
-		amountDiff := math.Abs(amount - txAmount)
-
-		// Require exact match within tolerance
-		if amountDiff > m.config.AmountTolerance+epsilon {
-			continue
-		}
-
-		// The amount tolerance above only gates candidates. Among those that pass,
-		// the nearest date wins.
-		score := dateDiff
-
-		if score < bestScore {
-			bestMatch = tx
-			bestScore = score
-		}
+		return chargeDiff, true
 	}
-
-	if bestMatch == nil {
-		return nil
+	orderDiff := math.Abs(tx.Date.Time.Sub(orderDate).Hours() / 24)
+	if orderDiff > tolerance {
+		return 0, false
 	}
-
-	// Calculate final result
-	result := &MatchResult{
-		Transaction: bestMatch,
-		DateDiff:    bestScore,
-		AmountDiff:  math.Abs(amount - math.Abs(bestMatch.Amount)),
-	}
-
-	return result
+	return orderDiff, true
 }
 
 // validateMultiMatchSum ensures matched transactions sum to requested amounts

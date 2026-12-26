@@ -95,9 +95,36 @@ func (o *Orchestrator) handleResult(
 			} else {
 				o.logger.Info("Order awaiting Monarch transaction", "order_id", order.GetID(), "reason", result.SkipReason)
 			}
+			// Persist refund review choices before the dry-run gate and any
+			// ledger-save error return, matching persistCommittedResult: the
+			// refund credit was already categorized (and written on live runs).
+			for _, refund := range result.Refunds {
+				o.persistReview(refund.Review)
+			}
 			if !opts.DryRun {
-				o.recordUnmatched(order, opts.Account, opts.Force, result, now)
-				o.recordPending(order, result.SkipReason)
+				alreadySynced := false
+				if o.storage != nil {
+					stored, err := o.storage.GetRecord(order.GetID())
+					if err != nil {
+						wrapped := fmt.Errorf("load processing record: %w", err)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+					alreadySynced = isSynced(stored)
+				}
+				if !alreadySynced {
+					o.recordUnmatched(order, opts.Account, opts.Force, result, now)
+					o.recordPending(order, result.SkipReason)
+				}
+				if len(result.Refunds) > 0 {
+					if saveErr := o.recordPendingRefundTransactions(order, result); saveErr != nil {
+						wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+				}
 			}
 			return false, true, &report, nil
 		}
@@ -270,6 +297,29 @@ func (o *Orchestrator) processOrderWithReport(
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
+		if o.isDismissedUnmatched(order.GetID(), opts.Force) {
+			ctx = handlers.WithSkipUnmatchedRefunds(ctx, true)
+		}
+		if !opts.Force && o.storage != nil && stored != nil && (stored.Status == "pending" || stored.Status == "failed") && !stored.DryRun {
+			orderTxns, txErr := o.storage.GetOrderTransactions(order.GetID())
+			if txErr != nil {
+				r := OrderReport{
+					OrderID:    order.GetID(),
+					OrderDate:  order.GetDate(),
+					OrderTotal: order.GetTotal(),
+					Outcome:    OutcomeError,
+					Reason:     fmt.Sprintf("load order transactions: %v", txErr),
+				}
+				return false, false, &r, fmt.Errorf("load order transactions: %w", txErr)
+			}
+			processedRefunds := make(map[string]bool)
+			for _, ot := range orderTxns {
+				if ot.SupersededAt == "" && ot.Role == storage.OrderTransactionRoleRefund && ot.TransactionID != "" {
+					processedRefunds[ot.TransactionID] = true
+				}
+			}
+			ctx = handlers.WithProcessedRefundIDs(ctx, processedRefunds)
+		}
 		o.logger.Debug("Using Walmart handler for order", "order_id", order.GetID())
 		result, err := o.walmartHandler.ProcessOrder(ctx, walmartOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
 		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
@@ -373,6 +423,9 @@ func (o *Orchestrator) processClaimedOrder(
 	rematched := processed && (opts.Force && !claims.contested[order.GetID()] || merging)
 	left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
 	o.warnLeftBehind(opts.DryRun, left, order.GetID())
+	if processed {
+		claims.synced[order.GetID()] = true
+	}
 	claims.processed[order.GetID()] = processed || err == nil
 	if report != nil {
 		claims.reported[recordedKey{orderID: order.GetID()}] = true

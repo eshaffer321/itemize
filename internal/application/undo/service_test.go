@@ -3,6 +3,7 @@ package undo
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -877,5 +878,276 @@ func TestService_Snapshots(t *testing.T) {
 		liveSvc := NewService(&monarch.Client{}, store, nil)
 		assert.NotNil(t, liveSvc.Monarch)
 		assert.Equal(t, store, liveSvc.Store)
+	})
+}
+
+func TestService_RefundOnlyPendingAndFailedUndo(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	for _, status := range []string{"pending", "failed"} {
+		t.Run(status+" order with active refund row is revertible and restores only refund", func(t *testing.T) {
+			ctx := context.Background()
+			store := storage.NewMockRepository()
+			runID, err := store.StartSyncRun("walmart", 14, false)
+			require.NoError(t, err)
+			txnID := ""
+			if status == "failed" {
+				txnID = "TXN-PURCH-STALE"
+			}
+			require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+				OrderID:       "WM-" + status,
+				Provider:      "walmart",
+				Status:        status,
+				TransactionID: txnID,
+				OrderDate:     now,
+				ProcessedAt:   now,
+			}))
+			require.NoError(t, store.ReplaceOrderTransactions("WM-"+status, []storage.OrderTransaction{
+				{RunID: runID, OrderID: "WM-" + status, TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+			}))
+			require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+				RunID:                runID,
+				OrderID:              "WM-" + status,
+				TransactionID:        "TXN-REF",
+				Role:                 storage.SnapshotRoleRefund,
+				OriginalAmount:       15.00,
+				OriginalDate:         "2026-12-10",
+				OriginalMerchantName: "Walmart",
+				OriginalCategoryID:   "cat-uncat",
+				OriginalCategoryName: "Uncategorized",
+				OriginalNotes:        "orig-refund",
+				CapturedAt:           now,
+			}))
+			require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+				RunID:                runID,
+				OrderID:              "WM-" + status,
+				TransactionID:        "TXN-PURCH-STALE",
+				Role:                 storage.SnapshotRoleMatched,
+				OriginalAmount:       -50.00,
+				OriginalDate:         "2026-12-10",
+				OriginalMerchantName: "Walmart",
+				OriginalCategoryID:   "cat-uncat",
+				OriginalCategoryName: "Uncategorized",
+				CapturedAt:           now,
+			}))
+
+			fm := &fakeMonarch{
+				txns: map[string]*monarch.TransactionDetails{
+					"TXN-REF": {
+						Transaction: &monarch.Transaction{
+							ID:       "TXN-REF",
+							Amount:   15.00,
+							Date:     monarch.Date{Time: now},
+							Merchant: &monarch.Merchant{Name: "Walmart"},
+							Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+							Notes:    "Kettle",
+						},
+					},
+					"TXN-PURCH-STALE": {
+						Transaction: &monarch.Transaction{
+							ID:       "TXN-PURCH-STALE",
+							Amount:   -50.00,
+							Date:     monarch.Date{Time: now},
+							Merchant: &monarch.Merchant{Name: "Walmart"},
+							Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+						},
+					},
+				},
+				splits: map[string][]*monarch.TransactionSplit{},
+			}
+			svc := &Service{Monarch: fm, Store: store}
+
+			snaps, err := svc.Snapshots("WM-" + status)
+			require.NoError(t, err)
+			assert.True(t, snaps.Revertible)
+			require.Len(t, snaps.Snapshots, 1)
+			assert.Equal(t, "TXN-REF", snaps.Snapshots[0].TransactionID)
+
+			plan, err := svc.Plan(ctx, Options{OrderID: "WM-" + status})
+			require.NoError(t, err)
+			require.Len(t, plan.Actions, 1)
+			assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
+			assert.Equal(t, ActionRestore, plan.Actions[0].Kind)
+			require.Len(t, plan.Warnings, 1)
+			assert.Contains(t, plan.Warnings[0], "TXN-PURCH-STALE")
+			assert.Contains(t, plan.Warnings[0], "preserved")
+
+			applyRes, err := svc.Apply(ctx, plan)
+			require.NoError(t, err)
+			assert.Equal(t, 1, applyRes.TransactionsRestored)
+			assert.True(t, applyRes.LocalStateReset)
+			assert.Equal(t, []string{"update:TXN-REF"}, fm.calls)
+			assert.Equal(t, plan.Warnings, applyRes.Warnings)
+
+			rec, err := store.GetRecord("WM-" + status)
+			require.NoError(t, err)
+			require.NotNil(t, rec)
+			assert.Equal(t, "reverted", rec.Status)
+			activeSnaps, err := store.GetTransactionSnapshots("WM-" + status)
+			require.NoError(t, err)
+			require.Len(t, activeSnaps, 1)
+			assert.Equal(t, "TXN-PURCH-STALE", activeSnaps[0].TransactionID)
+			claims, err := store.TransactionClaims()
+			require.NoError(t, err)
+			assert.Empty(t, claims)
+		})
+	}
+
+	t.Run("pending order without active refund row stays ErrNotRevertible", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "WM-PEND-EMPTY", Provider: "walmart", Status: "pending", ProcessedAt: now,
+		}))
+		svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+		snaps, err := svc.Snapshots("WM-PEND-EMPTY")
+		require.NoError(t, err)
+		assert.False(t, snaps.Revertible)
+		_, err = svc.Plan(context.Background(), Options{OrderID: "WM-PEND-EMPTY"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+	})
+
+	t.Run("failed order with unfinished merge stays ErrNotRevertible even with refund row", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		runID, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		rec := &storage.ProcessingRecord{
+			OrderID: "WM-MERGE-FAIL", Provider: "walmart", Status: "failed", ProcessedAt: now,
+		}
+		require.NoError(t, rec.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			IsMultiDelivery:           true,
+			UnfinishedMerge:           true,
+			ConsolidatedTransactionID: "TXN-MERGED",
+			UndeletedTransactionIDs:   []string{"TXN-EXTRA"},
+		}))
+		require.NoError(t, store.SaveRecord(rec))
+		require.NoError(t, store.ReplaceOrderTransactions("WM-MERGE-FAIL", []storage.OrderTransaction{
+			{RunID: runID, OrderID: "WM-MERGE-FAIL", TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+		}))
+		svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+		snaps, err := svc.Snapshots("WM-MERGE-FAIL")
+		require.NoError(t, err)
+		assert.False(t, snaps.Revertible)
+		_, err = svc.Plan(context.Background(), Options{OrderID: "WM-MERGE-FAIL"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+	})
+
+	t.Run("failed mixed order warns about un-reverted purchase snapshot with write intent and preserves it across resync", func(t *testing.T) {
+		ctx := context.Background()
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+		require.NoError(t, err)
+		defer func() { _ = store.Close() }()
+
+		run1, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		run2, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		run3, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+
+		const orderID = "WM-MIXED-INTENT"
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			RunID:       run2,
+			OrderID:     orderID,
+			Provider:    "walmart",
+			Status:      "failed",
+			OrderDate:   now,
+			ProcessedAt: now,
+		}))
+		require.NoError(t, store.ReplaceOrderTransactions(orderID, []storage.OrderTransaction{
+			{RunID: run1, OrderID: orderID, TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run1,
+			OrderID:              orderID,
+			TransactionID:        "TXN-REF",
+			Role:                 storage.SnapshotRoleRefund,
+			OriginalAmount:       15.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-uncat",
+			OriginalCategoryName: "Uncategorized",
+			OriginalNotes:        "orig-refund",
+			CapturedAt:           now,
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run2,
+			OrderID:              orderID,
+			TransactionID:        "TXN-PURCH",
+			Role:                 storage.SnapshotRoleMatched,
+			OriginalAmount:       -50.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-uncat",
+			OriginalCategoryName: "Uncategorized",
+			OriginalNotes:        "orig-purchase",
+			CapturedAt:           now,
+		}))
+		require.NoError(t, store.LogAPICall(&storage.APICall{
+			RunID:         run2,
+			OrderID:       orderID,
+			TransactionID: "TXN-PURCH",
+			Method:        "Transactions.Update",
+			Phase:         "intent",
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				"TXN-REF": {
+					Transaction: &monarch.Transaction{
+						ID:       "TXN-REF",
+						Amount:   15.00,
+						Date:     monarch.Date{Time: now},
+						Merchant: &monarch.Merchant{Name: "Walmart"},
+						Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+						Notes:    "Kettle",
+					},
+				},
+			},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+
+		plan, err := svc.Plan(ctx, Options{OrderID: orderID})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 1)
+		assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
+		require.NotEmpty(t, plan.Warnings)
+		assert.Contains(t, plan.Warnings[0], "TXN-PURCH")
+		assert.Contains(t, plan.Warnings[0], "write intent")
+		assert.Contains(t, plan.Warnings[0], "preserved")
+
+		applyRes, err := svc.Apply(ctx, plan)
+		require.NoError(t, err)
+		assert.Equal(t, 1, applyRes.TransactionsRestored)
+		assert.Equal(t, []string{"update:TXN-REF"}, fm.calls)
+		assert.Equal(t, plan.Warnings, applyRes.Warnings)
+
+		activeSnaps, err := store.GetTransactionSnapshots(orderID)
+		require.NoError(t, err)
+		require.Len(t, activeSnaps, 1, "un-reverted purchase snapshot must remain active")
+		assert.Equal(t, "TXN-PURCH", activeSnaps[0].TransactionID)
+		assert.Equal(t, "cat-uncat", activeSnaps[0].OriginalCategoryID)
+		assert.Equal(t, "orig-purchase", activeSnaps[0].OriginalNotes)
+
+		// Next sync sees TXN-PURCH already mutated in Monarch; the preserved
+		// snapshot + logged write intent must keep Run 2's original values.
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID:                run3,
+			OrderID:              orderID,
+			TransactionID:        "TXN-PURCH",
+			Role:                 storage.SnapshotRoleMatched,
+			OriginalAmount:       -50.00,
+			OriginalDate:         "2026-12-10",
+			OriginalMerchantName: "Walmart",
+			OriginalCategoryID:   "cat-home",
+			OriginalCategoryName: "Home",
+			OriginalNotes:        "Blender",
+			CapturedAt:           now.Add(time.Hour),
+		}))
+		afterResync, err := store.GetTransactionSnapshots(orderID)
+		require.NoError(t, err)
+		require.Len(t, afterResync, 1)
+		assert.Equal(t, "cat-uncat", afterResync[0].OriginalCategoryID)
+		assert.Equal(t, "orig-purchase", afterResync[0].OriginalNotes)
 	})
 }

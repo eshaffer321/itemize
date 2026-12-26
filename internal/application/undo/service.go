@@ -35,8 +35,10 @@ type Store interface {
 	GetOrderTransactions(orderID string) ([]storage.OrderTransaction, error)
 	TransactionClaims() ([]storage.TransactionClaim, error)
 	GetTransactionSnapshots(orderID string) ([]storage.TransactionSnapshot, error)
+	GetAPICallsByOrderID(orderID string) ([]storage.APICall, error)
 	MarkSnapshotsReverted(orderID string) error
 	MarkOrderReverted(orderID, note string) error
+	MarkOrderRevertedPreservingSnapshots(orderID, note string, keepTxnIDs []string) error
 }
 
 // Sentinel errors returned by Service for structured caller classification.
@@ -45,7 +47,7 @@ var (
 	ErrInvalidOptions = errors.New("invalid undo options")
 	// ErrOrderNotFound indicates no matching order record exists in local storage.
 	ErrOrderNotFound = errors.New("order not found")
-	// ErrNotRevertible indicates the order's current status (for example dry-run, failed, or pending) cannot be reverted.
+	// ErrNotRevertible indicates the order's current status (for example dry-run, or failed/pending without active refund claims) cannot be reverted.
 	ErrNotRevertible = errors.New("order cannot be reverted")
 	// ErrAlreadyReverted indicates the order has already been reverted.
 	ErrAlreadyReverted = errors.New("order has already been reverted")
@@ -126,17 +128,18 @@ type TransactionAction struct {
 
 // Plan represents the complete read-only preview of an undo operation.
 type Plan struct {
-	OrderID         string
-	SnapshotOrderID string
-	RelatedOrderIDs []string
-	Provider        string
-	Status          string
-	OrderDate       time.Time
-	ProcessedAt     time.Time
-	OrderTotal      float64
-	HasSnapshots    bool
-	Actions         []TransactionAction
-	Warnings        []string
+	OrderID                 string
+	SnapshotOrderID         string
+	RelatedOrderIDs         []string
+	Provider                string
+	Status                  string
+	OrderDate               time.Time
+	ProcessedAt             time.Time
+	OrderTotal              float64
+	HasSnapshots            bool
+	Actions                 []TransactionAction
+	Warnings                []string
+	preservedSnapshotTxnIDs []string
 }
 
 // ApplyResult summarizes the changes applied by Apply.
@@ -201,6 +204,57 @@ func isRevertibleRecord(record *storage.ProcessingRecord) bool {
 	return record != nil && !record.DryRun && (record.Status == "success" || record.Status == "provisional")
 }
 
+func (s *Service) activeRefundTransactions(record *storage.ProcessingRecord) ([]storage.OrderTransaction, error) {
+	if record == nil || record.DryRun || (record.Status != "pending" && record.Status != "failed") || record.KeepsUnfinishedMerge() {
+		return nil, nil
+	}
+	orderTxns, err := s.Store.GetOrderTransactions(record.OrderID)
+	if err != nil {
+		return nil, fmt.Errorf("load order transactions for %q: %w", record.OrderID, err)
+	}
+	var refunds []storage.OrderTransaction
+	for _, ot := range orderTxns {
+		if ot.SupersededAt == "" && ot.Role == storage.OrderTransactionRoleRefund && ot.TransactionID != "" {
+			refunds = append(refunds, ot)
+		}
+	}
+	return refunds, nil
+}
+
+func refundTransactionIDSet(txns []storage.OrderTransaction) map[string]bool {
+	ids := make(map[string]bool, len(txns))
+	for _, ot := range txns {
+		ids[ot.TransactionID] = true
+	}
+	return ids
+}
+
+func partitionSnapshotsByTransactionID(snapshots []storage.TransactionSnapshot, allowed map[string]bool) (matched, excluded []storage.TransactionSnapshot) {
+	matched = make([]storage.TransactionSnapshot, 0, len(snapshots))
+	for _, snap := range snapshots {
+		if allowed[snap.TransactionID] {
+			matched = append(matched, snap)
+		} else {
+			excluded = append(excluded, snap)
+		}
+	}
+	return matched, excluded
+}
+
+func snapshotHasWriteIntent(calls []storage.APICall, snap storage.TransactionSnapshot) bool {
+	for _, call := range calls {
+		if call.OrderID == snap.OrderID &&
+			call.TransactionID == snap.TransactionID &&
+			call.RunID == snap.RunID &&
+			!call.DryRun &&
+			call.Phase == "intent" &&
+			(call.Method == "Transactions.Update" || call.Method == "Transactions.UpdateSplits") {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveSnapshotTarget(record *storage.ProcessingRecord) (snapshotOrderID string, relatedOrderIDs []string, groupWarning string) {
 	snapshotOrderID = record.OrderID
 	meta, ok := parseRefundGroupMeta(record.MatchDiagnosticsJSON)
@@ -238,10 +292,26 @@ func (s *Service) Snapshots(orderID string) (*OrderSnapshots, error) {
 		return nil, fmt.Errorf("%w: order %q not found in local storage", ErrOrderNotFound, orderID)
 	}
 
+	revertible := isRevertibleRecord(record)
+	var refundIDs map[string]bool
+	if !revertible {
+		refundTxns, err := s.activeRefundTransactions(record)
+		if err != nil {
+			return nil, err
+		}
+		if len(refundTxns) > 0 {
+			revertible = true
+			refundIDs = refundTransactionIDSet(refundTxns)
+		}
+	}
+
 	snapshotOrderID, relatedOrderIDs, _ := resolveSnapshotTarget(record)
 	snapshots, err := s.Store.GetTransactionSnapshots(snapshotOrderID)
 	if err != nil {
 		return nil, fmt.Errorf("load transaction snapshots for %q: %w", snapshotOrderID, err)
+	}
+	if len(refundIDs) > 0 {
+		snapshots, _ = partitionSnapshotsByTransactionID(snapshots, refundIDs)
 	}
 	if snapshots == nil {
 		snapshots = []storage.TransactionSnapshot{}
@@ -253,7 +323,7 @@ func (s *Service) Snapshots(orderID string) (*OrderSnapshots, error) {
 		RelatedOrderIDs: relatedOrderIDs,
 		Provider:        record.Provider,
 		Status:          record.Status,
-		Revertible:      isRevertibleRecord(record),
+		Revertible:      revertible,
 		HasSnapshots:    len(snapshots) > 0,
 		Snapshots:       snapshots,
 	}, nil
@@ -305,8 +375,19 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	if record.Status == "reverted" {
 		return nil, fmt.Errorf("%w: order %q has already been reverted", ErrAlreadyReverted, record.OrderID)
 	}
+	var (
+		refundTxns []storage.OrderTransaction
+		refundIDs  map[string]bool
+	)
 	if !isRevertibleRecord(record) {
-		return nil, fmt.Errorf("%w: order %q has status %q and cannot be reverted", ErrNotRevertible, record.OrderID, record.Status)
+		refundTxns, err = s.activeRefundTransactions(record)
+		if err != nil {
+			return nil, err
+		}
+		if len(refundTxns) == 0 {
+			return nil, fmt.Errorf("%w: order %q has status %q and cannot be reverted", ErrNotRevertible, record.OrderID, record.Status)
+		}
+		refundIDs = refundTransactionIDSet(refundTxns)
 	}
 
 	snapshotOrderID, relatedOrderIDs, groupWarning := resolveSnapshotTarget(record)
@@ -314,6 +395,10 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	snapshots, err := s.Store.GetTransactionSnapshots(snapshotOrderID)
 	if err != nil {
 		return nil, fmt.Errorf("load transaction snapshots for %q: %w", snapshotOrderID, err)
+	}
+	var skippedSnapshots []storage.TransactionSnapshot
+	if len(refundIDs) > 0 {
+		snapshots, skippedSnapshots = partitionSnapshotsByTransactionID(snapshots, refundIDs)
 	}
 
 	plan := &Plan{
@@ -330,6 +415,32 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	if groupWarning != "" {
 		plan.Warnings = append(plan.Warnings, groupWarning)
 	}
+	if len(skippedSnapshots) > 0 {
+		calls, err := s.Store.GetAPICallsByOrderID(snapshotOrderID)
+		if err != nil {
+			return nil, fmt.Errorf("load API calls for %q: %w", snapshotOrderID, err)
+		}
+		kept := make([]string, 0, len(skippedSnapshots))
+		for _, snap := range skippedSnapshots {
+			kept = append(kept, snap.TransactionID)
+			if snapshotHasWriteIntent(calls, snap) {
+				runInfo := ""
+				if snap.RunID != 0 {
+					runInfo = fmt.Sprintf(" from run %d", snap.RunID)
+				}
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+					"Non-refund transaction %s (%s) has an active snapshot and a logged Monarch write intent%s, so Monarch may already reflect itemize's changes. It will not be restored; its snapshot will be preserved.",
+					snap.TransactionID, snap.Role, runInfo,
+				))
+			} else {
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf(
+					"Non-refund transaction %s (%s) has an active snapshot and will not be restored; its snapshot will be preserved.",
+					snap.TransactionID, snap.Role,
+				))
+			}
+		}
+		plan.preservedSnapshotTxnIDs = uniqueNonEmptyStrings(kept)
+	}
 
 	others, err := s.otherOwners(append([]string{record.OrderID}, relatedOrderIDs...))
 	if err != nil {
@@ -343,6 +454,14 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 		return plan, nil
 	}
 
+	if len(refundIDs) > 0 {
+		refundOnlyRecord := *record
+		refundOnlyRecord.TransactionID = ""
+		if err := s.planLegacy(ctx, &refundOnlyRecord, refundTxns, others, plan); err != nil {
+			return nil, err
+		}
+		return plan, nil
+	}
 	orderTxns, err := s.Store.GetOrderTransactions(record.OrderID)
 	if err != nil {
 		return nil, fmt.Errorf("load order transactions for %q: %w", record.OrderID, err)
@@ -854,6 +973,9 @@ func (s *Service) Apply(ctx context.Context, plan *Plan) (*ApplyResult, error) {
 	}
 
 	note := fmt.Sprintf("reverted via itemize undo (%d transaction(s) restored, %d unsplit)", res.TransactionsRestored, res.TransactionsUnsplit)
+	if len(plan.preservedSnapshotTxnIDs) > 0 {
+		note += fmt.Sprintf("; preserved %d un-reverted snapshot(s)", len(plan.preservedSnapshotTxnIDs))
+	}
 	if len(plan.RelatedOrderIDs) > 0 {
 		for _, memberID := range plan.RelatedOrderIDs {
 			rec, err := s.Store.GetRecord(memberID)
@@ -871,6 +993,10 @@ func (s *Service) Apply(ctx context.Context, plan *Plan) (*ApplyResult, error) {
 			if err := s.Store.MarkSnapshotsReverted(plan.SnapshotOrderID); err != nil {
 				return nil, fmt.Errorf("mark group snapshots reverted for %q: %w", plan.SnapshotOrderID, err)
 			}
+		}
+	} else if len(plan.preservedSnapshotTxnIDs) > 0 {
+		if err := s.Store.MarkOrderRevertedPreservingSnapshots(plan.OrderID, note, plan.preservedSnapshotTxnIDs); err != nil {
+			return nil, fmt.Errorf("reset local order state: %w", err)
 		}
 	} else {
 		if err := s.Store.MarkOrderReverted(plan.OrderID, note); err != nil {

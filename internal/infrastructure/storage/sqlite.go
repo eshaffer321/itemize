@@ -639,8 +639,21 @@ func (s *Storage) ReplaceOrderTransactions(orderID string, txns []OrderTransacti
 
 	query, args := supersedeOrderTransactions, []any{orderID}
 	if !hasRefund(txns) {
-		query += ` AND role != ?`
-		args = append(args, OrderTransactionRoleRefund)
+		ids := orderTransactionIDs(txns)
+		if len(ids) > 0 {
+			placeholders := make([]string, len(ids))
+			for i := range ids {
+				placeholders[i] = "?"
+			}
+			query += ` AND (role != ? OR transaction_id IN (` + strings.Join(placeholders, ", ") + `))`
+			args = append(args, OrderTransactionRoleRefund)
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		} else {
+			query += ` AND role != ?`
+			args = append(args, OrderTransactionRoleRefund)
+		}
 	}
 	if _, err := tx.Exec(query, args...); err != nil {
 		return err
@@ -684,6 +697,18 @@ func hasRefund(txns []OrderTransaction) bool {
 		}
 	}
 	return false
+}
+
+func orderTransactionIDs(txns []OrderTransaction) []string {
+	var ids []string
+	seen := make(map[string]bool, len(txns))
+	for _, txn := range txns {
+		if txn.TransactionID != "" && !seen[txn.TransactionID] {
+			seen[txn.TransactionID] = true
+			ids = append(ids, txn.TransactionID)
+		}
+	}
+	return ids
 }
 
 // GetOrderTransactions retrieves Monarch transaction associations for an order,
@@ -828,8 +853,8 @@ func (s *Storage) IsProcessed(orderID string) bool {
 }
 
 // TransactionClaims returns every Monarch transaction that a synced order
-// currently owns: the one its record names plus its other current associations
-// (refund credits, already-split rows).
+// currently owns (the one its record names plus its other current associations),
+// and active refund rows on pending or failed mixed orders.
 func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 	rows, err := s.db.Query(`
 		SELECT order_id, COALESCE(provider, ''), status, transaction_id, ''
@@ -841,9 +866,11 @@ func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 		FROM order_transactions ot
 		JOIN processing_records pr ON pr.order_id = ot.order_id
 		LEFT JOIN sync_runs sr ON sr.id = ot.run_id
-		WHERE pr.dry_run = 0 AND pr.status IN ('success', 'provisional')
+		WHERE pr.dry_run = 0
+		  AND (pr.status IN ('success', 'provisional') OR (pr.status IN ('pending', 'failed') AND ot.role = 'refund'))
 		  AND ot.superseded_at IS NULL AND COALESCE(sr.dry_run, 0) = 0
-		  AND ot.transaction_id NOT IN ('', COALESCE(pr.transaction_id, ''))
+		  AND ot.transaction_id != ''
+		  AND (pr.status IN ('pending', 'failed') OR ot.transaction_id != COALESCE(pr.transaction_id, ''))
 		  AND (COALESCE(pr.transaction_id, '') = '' OR ot.role NOT IN ('matched', 'posted_replacement'))
 		ORDER BY 1, 5, 4
 	`)
