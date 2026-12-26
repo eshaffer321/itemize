@@ -2173,4 +2173,58 @@ func TestStore_DeletePreservesLegacyKeyringActivePointer(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ProviderAnthropic, afterActive, "failed index save during delete must not stamp a clear masking legacy keyring active provider")
 	})
+
+	t.Run("loadKeyringIndexLocked and loadKeyringActiveLocked read failures avoid stamping clear over legacy keyring index active", func(t *testing.T) {
+		readErr := errors.New("transient keyring read failure")
+		for name, tc := range map[string]struct {
+			failUser  string
+			rawActive string
+			setActive bool
+		}{
+			"index read failure with missing keyringActiveUser": {
+				failUser: keyringIndexUser,
+			},
+			"index read failure with empty keyringActiveUser": {
+				failUser:  keyringIndexUser,
+				rawActive: "",
+				setActive: true,
+			},
+			"active read failure": {
+				failUser: keyringActiveUser,
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				kr := NewMemoryKeyring()
+				fallbackPath := filepath.Join(t.TempDir(), "creds.json")
+				require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic"],"active_provider":"anthropic"}`))
+				require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant"}`))
+				if tc.setActive {
+					require.NoError(t, kr.Set(ServiceName, keyringActiveUser, tc.rawActive))
+				}
+				require.NoError(t, os.WriteFile(fallbackPath, []byte(`{"active_provider":"openai","records":{"openai":{"provider":"openai","kind":"api_key","api_key":"sk-old"}}}`), 0o600))
+
+				failing := NewStore(StoreOptions{
+					Keyring:    &failUserGetKeyring{Keyring: kr, failUser: tc.failUser, failErr: readErr},
+					FilePath:   fallbackPath,
+					WarnWriter: io.Discard,
+					GOOS:       "linux",
+					Now:        func() time.Time { return now },
+				})
+
+				err := failing.Delete(ctx, ProviderOpenAI)
+				require.ErrorIs(t, err, readErr)
+
+				recovered := NewStore(StoreOptions{
+					Keyring:    kr,
+					FilePath:   fallbackPath,
+					WarnWriter: io.Discard,
+					GOOS:       "linux",
+					Now:        func() time.Time { return now },
+				})
+				afterActive, err := recovered.GetActive(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, ProviderAnthropic, afterActive, "keyring read failure during delete must not stamp a clear masking legacy keyring active provider")
+			})
+		}
+	})
 }

@@ -95,7 +95,6 @@ outer:
 				// Orchestrator logs each PartialErrors entry once at Error.
 				p.logger.Warn("failed to fetch Target order details; continuing with remaining orders", "order_id", s.ID(), "error", err)
 				partialErrors = append(partialErrors, fmt.Errorf("target order %s: %w", s.ID(), err))
-				detailFailureCount++
 				continue
 			}
 			for _, order := range parts {
