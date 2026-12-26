@@ -5,8 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -110,7 +108,11 @@ func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/transactions/{id} - returns a single transaction with details.
 func (h *TransactionsHandler) Get(w http.ResponseWriter, r *http.Request) {
-	transactionID := chi.URLParam(r, "id")
+	transactionID, ok := decodePathParam(r, "id")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid transaction ID encoding"))
+		return
+	}
 	if transactionID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("transaction ID is required"))
 		return

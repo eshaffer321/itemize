@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -29,6 +27,11 @@ func NewOrdersHandler(repo storage.Repository) *OrdersHandler {
 
 // List handles GET /api/orders - returns paginated list of orders.
 func (h *OrdersHandler) List(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	// Parse query parameters
 	filters := storage.OrderFilters{
 		Provider:  r.URL.Query().Get("provider"),
@@ -68,7 +71,16 @@ func (h *OrdersHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/orders/{id} - returns a single order by ID.
 func (h *OrdersHandler) Get(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "id")
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	orderID, ok := decodePathParam(r, "id")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return

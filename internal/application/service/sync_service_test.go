@@ -3367,3 +3367,78 @@ func TestSyncService_StartSync_CostcoDiscoveryAndIsolation(t *testing.T) {
 		require.ErrorIs(t, err, discErr)
 	})
 }
+
+func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
+	testenv.Isolate(t)
+
+	walmartCalled := atomic.Bool{}
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			walmartCalled.Store(true)
+			return nil, errors.New("stop")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("stop")
+		},
+	})
+
+	for _, tc := range []struct {
+		name     string
+		provider string
+		orderID  string
+	}{
+		{name: "walmart order_id", provider: "walmart", orderID: "ORD-1"},
+		{name: "walmart padded order_id", provider: "  Walmart  ", orderID: "  ORD-1  "},
+		{name: "walmart whitespace-only order_id", provider: "walmart", orderID: "   "},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			_, err := svc.StartSync(context.Background(), SyncRequest{
+				Provider: tc.provider,
+				OrderID:  tc.orderID,
+				DryRun:   true,
+			})
+			require.ErrorIs(t, err, ErrInvalidSyncRequest)
+			assert.Contains(t, err.Error(), "order_id is not supported for the walmart provider")
+		})
+	}
+	assert.False(t, walmartCalled.Load(), "walmart factory must not be invoked when order_id is provided")
+
+	t.Run("allows walmart with empty order_id", func(t *testing.T) {
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider: "walmart",
+			OrderID:  "",
+			DryRun:   true,
+		})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			return getErr == nil && j.Status == StatusFailed
+		}, 2*time.Second, 10*time.Millisecond)
+		waitForProviderUnlock(t, svc)
+	})
+
+	for _, tc := range []struct {
+		name        string
+		rawOrderID  string
+		wantOrderID string
+	}{
+		{name: "trims surrounding whitespace", rawOrderID: "  COSTCO-123  ", wantOrderID: "COSTCO-123"},
+		{name: "trims whitespace-only to empty", rawOrderID: "   ", wantOrderID: ""},
+	} {
+		t.Run("costco "+tc.name, func(t *testing.T) {
+			jobID, err := svc.StartSync(context.Background(), SyncRequest{
+				Provider: "costco",
+				OrderID:  tc.rawOrderID,
+				DryRun:   true,
+			})
+			require.NoError(t, err)
+			job, err := svc.GetSyncJob(jobID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOrderID, job.Request.OrderID)
+			require.Eventually(t, func() bool {
+				j, getErr := svc.GetSyncJob(jobID)
+				return getErr == nil && j.Status == StatusFailed
+			}, 2*time.Second, 10*time.Millisecond)
+		})
+	}
+}
