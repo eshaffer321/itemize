@@ -286,14 +286,20 @@ func assertStaleFailure(t *testing.T, job *SyncJob) {
 	assert.Contains(t, job.Error.Error(), "stale")
 }
 
-// waitForProviderUnlock waits for the running worker to release the provider.
+// waitForProviderUnlock waits for the running worker to release the walmart provider.
 func waitForProviderUnlock(t *testing.T, svc *SyncService) {
 	t.Helper()
+	waitForNamedProviderUnlock(t, svc, "walmart")
+}
+
+// waitForNamedProviderUnlock waits for the running worker to release provider.
+func waitForNamedProviderUnlock(t *testing.T, svc *SyncService, provider string) {
+	t.Helper()
 	require.Eventually(t, func() bool {
-		if !svc.tryLockProvider("walmart") {
+		if !svc.tryLockProvider(provider) {
 			return false
 		}
-		svc.unlockProvider("walmart")
+		svc.unlockProvider(provider)
 		return true
 	}, 5*time.Second, 5*time.Millisecond)
 }
@@ -3372,24 +3378,33 @@ func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
 	testenv.Isolate(t)
 
 	walmartCalled := atomic.Bool{}
+	costcoCalled := atomic.Bool{}
 	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
 		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
 			walmartCalled.Store(true)
 			return nil, errors.New("stop")
 		},
 		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			costcoCalled.Store(true)
 			return nil, errors.New("stop")
 		},
+	})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Shutdown(ctx)
 	})
 
 	for _, tc := range []struct {
 		name     string
 		provider string
 		orderID  string
+		wantMsg  string
 	}{
-		{name: "walmart order_id", provider: "walmart", orderID: "ORD-1"},
-		{name: "walmart padded order_id", provider: "  Walmart  ", orderID: "  ORD-1  "},
-		{name: "walmart whitespace-only order_id", provider: "walmart", orderID: "   "},
+		{name: "walmart order_id", provider: "walmart", orderID: "ORD-1", wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "walmart padded order_id", provider: "  Walmart  ", orderID: "  ORD-1  ", wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "walmart whitespace-only order_id", provider: "walmart", orderID: "   ", wantMsg: "order_id is not supported for the walmart provider"},
+		{name: "costco whitespace-only order_id", provider: "costco", orderID: "   ", wantMsg: "order_id must not be whitespace-only"},
 	} {
 		t.Run("rejects "+tc.name, func(t *testing.T) {
 			_, err := svc.StartSync(context.Background(), SyncRequest{
@@ -3398,10 +3413,11 @@ func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
 				DryRun:   true,
 			})
 			require.ErrorIs(t, err, ErrInvalidSyncRequest)
-			assert.Contains(t, err.Error(), "order_id is not supported for the walmart provider")
+			assert.Contains(t, err.Error(), tc.wantMsg)
 		})
 	}
 	assert.False(t, walmartCalled.Load(), "walmart factory must not be invoked when order_id is provided")
+	assert.False(t, costcoCalled.Load(), "costco factory must not be invoked when order_id is whitespace-only")
 
 	t.Run("allows walmart with empty order_id", func(t *testing.T) {
 		jobID, err := svc.StartSync(context.Background(), SyncRequest{
@@ -3414,7 +3430,7 @@ func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
 			j, getErr := svc.GetSyncJob(jobID)
 			return getErr == nil && j.Status == StatusFailed
 		}, 2*time.Second, 10*time.Millisecond)
-		waitForProviderUnlock(t, svc)
+		waitForNamedProviderUnlock(t, svc, "walmart")
 	})
 
 	for _, tc := range []struct {
@@ -3423,7 +3439,7 @@ func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
 		wantOrderID string
 	}{
 		{name: "trims surrounding whitespace", rawOrderID: "  COSTCO-123  ", wantOrderID: "COSTCO-123"},
-		{name: "trims whitespace-only to empty", rawOrderID: "   ", wantOrderID: ""},
+		{name: "allows empty order_id", rawOrderID: "", wantOrderID: ""},
 	} {
 		t.Run("costco "+tc.name, func(t *testing.T) {
 			jobID, err := svc.StartSync(context.Background(), SyncRequest{
@@ -3439,6 +3455,7 @@ func TestSyncService_StartSync_OrderIDValidationAndTrimming(t *testing.T) {
 				j, getErr := svc.GetSyncJob(jobID)
 				return getErr == nil && j.Status == StatusFailed
 			}, 2*time.Second, 10*time.Millisecond)
+			waitForNamedProviderUnlock(t, svc, "costco")
 		})
 	}
 }
