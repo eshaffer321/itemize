@@ -3,7 +3,6 @@ package storage
 import (
 	"database/sql"
 	"fmt"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -22,7 +21,6 @@ const gooseVersionCount = expectedMigrationCount + 1 // includes goose's version
 func TestMigrations_FreshDatabase(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	// Create storage (this runs migrations)
 	store, err := NewStorage(tmpDB)
@@ -41,7 +39,6 @@ func TestMigrations_FreshDatabase(t *testing.T) {
 func TestMigrations_Idempotency(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	// Run migrations first time
 	store, err := NewStorage(tmpDB)
@@ -64,7 +61,6 @@ func TestMigrations_Idempotency(t *testing.T) {
 func TestMigrations_Schema(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -129,7 +125,6 @@ func TestMigrations_Schema(t *testing.T) {
 func TestMigrations_ForeignKeyConstraints(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -154,7 +149,6 @@ func TestMigrations_ForeignKeyConstraints(t *testing.T) {
 func TestMigrations_Sequential(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -192,7 +186,6 @@ func assertSequentialGooseVersions(t *testing.T, db *sql.DB) {
 func TestMigrations_ChargedAtColumn(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -212,7 +205,6 @@ func TestMigrations_ChargedAtColumn(t *testing.T) {
 func TestMigrations_APICallsSchema(t *testing.T) {
 	// Create temp database
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -385,10 +377,8 @@ func setupLegacyDB(t *testing.T, dbPath string) {
 	require.NoError(t, db.Close())
 }
 
-// createTempDB creates a temporary database file for testing
+// createTempDB creates a temporary database file path for testing (cleaned up by t.TempDir).
 func createTempDB(t *testing.T) string {
-	tmpFile, err := os.CreateTemp("", "test_*.db")
-	require.NoError(t, err)
-	tmpFile.Close()
-	return tmpFile.Name()
+	t.Helper()
+	return filepath.Join(t.TempDir(), "test.db")
 }

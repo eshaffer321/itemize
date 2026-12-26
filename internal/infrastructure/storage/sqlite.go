@@ -374,18 +374,18 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	return tx.Commit()
 }
 
-// GetRecord retrieves an enhanced record by order ID
-func (s *Storage) GetRecord(orderID string) (*ProcessingRecord, error) {
-	query := `
-	SELECT id, order_id, provider, transaction_id, order_date, processed_at,
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+const processingRecordColumns = `id, order_id, provider, transaction_id, order_date, processed_at,
 	       order_total, order_subtotal, order_tax, order_tip, transaction_amount,
 	       split_count, status, error_message, item_count, match_confidence,
 	       dry_run, items_json, splits_json, multi_delivery_data,
 	       monarch_notes, category_id, category_name, order_fees_json, raw_order_json,
-	       match_diagnostics_json
-	FROM processing_records WHERE order_id = ?
-	`
+	       match_diagnostics_json`
 
+func scanProcessingRecord(sc rowScanner) (*ProcessingRecord, error) {
 	record := &ProcessingRecord{}
 	var (
 		transactionID     sql.NullString
@@ -400,7 +400,7 @@ func (s *Storage) GetRecord(orderID string) (*ProcessingRecord, error) {
 		rawOrderJSON      sql.NullString
 		matchDiagnostics  sql.NullString
 	)
-	err := s.db.QueryRow(query, orderID).Scan(
+	err := sc.Scan(
 		&record.ID,
 		&record.OrderID,
 		&record.Provider,
@@ -428,15 +428,10 @@ func (s *Storage) GetRecord(orderID string) (*ProcessingRecord, error) {
 		&rawOrderJSON,
 		&matchDiagnostics,
 	)
-
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
 		return nil, err
 	}
 
-	// Handle nullable string fields
 	if transactionID.Valid {
 		record.TransactionID = transactionID.String
 	}
@@ -477,6 +472,21 @@ func (s *Storage) GetRecord(orderID string) (*ProcessingRecord, error) {
 	}
 	if record.SplitsJSON != "" {
 		_ = json.Unmarshal([]byte(record.SplitsJSON), &record.Splits)
+	}
+
+	return record, nil
+}
+
+// GetRecord retrieves an enhanced record by order ID
+func (s *Storage) GetRecord(orderID string) (*ProcessingRecord, error) {
+	query := "SELECT " + processingRecordColumns + " FROM processing_records WHERE order_id = ?"
+
+	record, err := scanProcessingRecord(s.db.QueryRow(query, orderID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
 	}
 
 	return record, nil
@@ -1045,17 +1055,12 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 
 	// Get paginated results
 	query := fmt.Sprintf(`
-		SELECT id, order_id, provider, transaction_id, order_date, processed_at,
-		       order_total, order_subtotal, order_tax, order_tip, transaction_amount,
-		       split_count, status, error_message, item_count, match_confidence,
-		       dry_run, items_json, splits_json, multi_delivery_data,
-		       monarch_notes, category_id, category_name, order_fees_json, raw_order_json,
-		       match_diagnostics_json
+		SELECT %s
 		FROM processing_records
 		%s
 		ORDER BY %s %s
 		LIMIT ? OFFSET ?
-	`, where, orderBy, direction)
+	`, processingRecordColumns, where, orderBy, direction)
 
 	args = append(args, filters.Limit, filters.Offset)
 
@@ -1067,95 +1072,10 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 
 	var orders []*ProcessingRecord
 	for rows.Next() {
-		record := &ProcessingRecord{}
-		var (
-			transactionID     sql.NullString
-			errorMessage      sql.NullString
-			itemsJSON         sql.NullString
-			splitsJSON        sql.NullString
-			multiDeliveryData sql.NullString
-			monarchNotes      sql.NullString
-			categoryID        sql.NullString
-			categoryName      sql.NullString
-			orderFeesJSON     sql.NullString
-			rawOrderJSON      sql.NullString
-			matchDiagnostics  sql.NullString
-		)
-		err := rows.Scan(
-			&record.ID,
-			&record.OrderID,
-			&record.Provider,
-			&transactionID,
-			&record.OrderDate,
-			&record.ProcessedAt,
-			&record.OrderTotal,
-			&record.OrderSubtotal,
-			&record.OrderTax,
-			&record.OrderTip,
-			&record.TransactionAmount,
-			&record.SplitCount,
-			&record.Status,
-			&errorMessage,
-			&record.ItemCount,
-			&record.MatchConfidence,
-			&record.DryRun,
-			&itemsJSON,
-			&splitsJSON,
-			&multiDeliveryData,
-			&monarchNotes,
-			&categoryID,
-			&categoryName,
-			&orderFeesJSON,
-			&rawOrderJSON,
-			&matchDiagnostics,
-		)
+		record, err := scanProcessingRecord(rows)
 		if err != nil {
 			return nil, err
 		}
-
-		// Handle nullable string fields
-		if transactionID.Valid {
-			record.TransactionID = transactionID.String
-		}
-		if errorMessage.Valid {
-			record.ErrorMessage = errorMessage.String
-		}
-		if itemsJSON.Valid {
-			record.ItemsJSON = itemsJSON.String
-		}
-		if splitsJSON.Valid {
-			record.SplitsJSON = splitsJSON.String
-		}
-		if multiDeliveryData.Valid {
-			record.MultiDeliveryData = multiDeliveryData.String
-		}
-		if monarchNotes.Valid {
-			record.MonarchNotes = monarchNotes.String
-		}
-		if categoryID.Valid {
-			record.CategoryID = categoryID.String
-		}
-		if categoryName.Valid {
-			record.CategoryName = categoryName.String
-		}
-		if orderFeesJSON.Valid {
-			record.OrderFeesJSON = orderFeesJSON.String
-		}
-		if rawOrderJSON.Valid {
-			record.RawOrderJSON = rawOrderJSON.String
-		}
-		if matchDiagnostics.Valid {
-			record.MatchDiagnosticsJSON = matchDiagnostics.String
-		}
-
-		// Unmarshal JSON fields
-		if record.ItemsJSON != "" {
-			_ = json.Unmarshal([]byte(record.ItemsJSON), &record.Items)
-		}
-		if record.SplitsJSON != "" {
-			_ = json.Unmarshal([]byte(record.SplitsJSON), &record.Splits)
-		}
-
 		orders = append(orders, record)
 	}
 
@@ -1478,23 +1398,16 @@ func (s *Storage) SaveLedger(ledger *OrderLedger) error {
 	return tx.Commit()
 }
 
-// GetLatestLedger retrieves the most recent ledger for an order
-func (s *Storage) GetLatestLedger(orderID string) (*OrderLedger, error) {
-	query := `
-		SELECT id, order_id, sync_run_id, provider, fetched_at, ledger_state,
+const orderLedgerColumns = `id, order_id, sync_run_id, provider, fetched_at, ledger_state,
 		       ledger_version, ledger_json, total_charged, charge_count,
-		       payment_method_types, has_refunds, is_valid, validation_notes
-		FROM order_ledgers
-		WHERE order_id = ?
-		ORDER BY ledger_version DESC
-		LIMIT 1
-	`
+		       payment_method_types, has_refunds, is_valid, validation_notes`
 
+func scanOrderLedger(sc rowScanner) (*OrderLedger, error) {
 	ledger := &OrderLedger{}
 	var syncRunID sql.NullInt64
 	var validationNotes sql.NullString
 
-	err := s.db.QueryRow(query, orderID).Scan(
+	err := sc.Scan(
 		&ledger.ID,
 		&ledger.OrderID,
 		&syncRunID,
@@ -1511,9 +1424,6 @@ func (s *Storage) GetLatestLedger(orderID string) (*OrderLedger, error) {
 		&validationNotes,
 	)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
 		return nil, err
 	}
 
@@ -1524,7 +1434,18 @@ func (s *Storage) GetLatestLedger(orderID string) (*OrderLedger, error) {
 		ledger.ValidationNotes = validationNotes.String
 	}
 
-	// Load charges
+	return ledger, nil
+}
+
+func (s *Storage) getLedger(query string, arg any) (*OrderLedger, error) {
+	ledger, err := scanOrderLedger(s.db.QueryRow(query, arg))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
 	charges, err := s.getChargesForLedger(ledger.ID)
 	if err != nil {
 		return nil, err
@@ -1534,16 +1455,22 @@ func (s *Storage) GetLatestLedger(orderID string) (*OrderLedger, error) {
 	return ledger, nil
 }
 
-// GetLedgerHistory retrieves all ledger snapshots for an order (newest first)
-func (s *Storage) GetLedgerHistory(orderID string) ([]*OrderLedger, error) {
-	query := `
-		SELECT id, order_id, sync_run_id, provider, fetched_at, ledger_state,
-		       ledger_version, ledger_json, total_charged, charge_count,
-		       payment_method_types, has_refunds, is_valid, validation_notes
+// GetLatestLedger retrieves the most recent ledger for an order
+func (s *Storage) GetLatestLedger(orderID string) (*OrderLedger, error) {
+	query := "SELECT " + orderLedgerColumns + `
 		FROM order_ledgers
 		WHERE order_id = ?
 		ORDER BY ledger_version DESC
-	`
+		LIMIT 1`
+	return s.getLedger(query, orderID)
+}
+
+// GetLedgerHistory retrieves all ledger snapshots for an order (newest first)
+func (s *Storage) GetLedgerHistory(orderID string) ([]*OrderLedger, error) {
+	query := "SELECT " + orderLedgerColumns + `
+		FROM order_ledgers
+		WHERE order_id = ?
+		ORDER BY ledger_version DESC`
 
 	rows, err := s.db.Query(query, orderID)
 	if err != nil {
@@ -1553,35 +1480,9 @@ func (s *Storage) GetLedgerHistory(orderID string) ([]*OrderLedger, error) {
 
 	var ledgers []*OrderLedger
 	for rows.Next() {
-		ledger := &OrderLedger{}
-		var syncRunID sql.NullInt64
-		var validationNotes sql.NullString
-
-		err := rows.Scan(
-			&ledger.ID,
-			&ledger.OrderID,
-			&syncRunID,
-			&ledger.Provider,
-			&ledger.FetchedAt,
-			&ledger.LedgerState,
-			&ledger.LedgerVersion,
-			&ledger.LedgerJSON,
-			&ledger.TotalCharged,
-			&ledger.ChargeCount,
-			&ledger.PaymentMethodTypes,
-			&ledger.HasRefunds,
-			&ledger.IsValid,
-			&validationNotes,
-		)
+		ledger, err := scanOrderLedger(rows)
 		if err != nil {
 			return nil, err
-		}
-
-		if syncRunID.Valid {
-			ledger.SyncRunID = syncRunID.Int64
-		}
-		if validationNotes.Valid {
-			ledger.ValidationNotes = validationNotes.String
 		}
 
 		// Load charges for each ledger
@@ -1599,56 +1500,10 @@ func (s *Storage) GetLedgerHistory(orderID string) ([]*OrderLedger, error) {
 
 // GetLedgerByID retrieves a specific ledger by ID
 func (s *Storage) GetLedgerByID(id int64) (*OrderLedger, error) {
-	query := `
-		SELECT id, order_id, sync_run_id, provider, fetched_at, ledger_state,
-		       ledger_version, ledger_json, total_charged, charge_count,
-		       payment_method_types, has_refunds, is_valid, validation_notes
+	query := "SELECT " + orderLedgerColumns + `
 		FROM order_ledgers
-		WHERE id = ?
-	`
-
-	ledger := &OrderLedger{}
-	var syncRunID sql.NullInt64
-	var validationNotes sql.NullString
-
-	err := s.db.QueryRow(query, id).Scan(
-		&ledger.ID,
-		&ledger.OrderID,
-		&syncRunID,
-		&ledger.Provider,
-		&ledger.FetchedAt,
-		&ledger.LedgerState,
-		&ledger.LedgerVersion,
-		&ledger.LedgerJSON,
-		&ledger.TotalCharged,
-		&ledger.ChargeCount,
-		&ledger.PaymentMethodTypes,
-		&ledger.HasRefunds,
-		&ledger.IsValid,
-		&validationNotes,
-	)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	if syncRunID.Valid {
-		ledger.SyncRunID = syncRunID.Int64
-	}
-	if validationNotes.Valid {
-		ledger.ValidationNotes = validationNotes.String
-	}
-
-	// Load charges
-	charges, err := s.getChargesForLedger(ledger.ID)
-	if err != nil {
-		return nil, err
-	}
-	ledger.Charges = charges
-
-	return ledger, nil
+		WHERE id = ?`
+	return s.getLedger(query, id)
 }
 
 // ListLedgers returns ledgers matching the given filters with pagination
@@ -1690,14 +1545,12 @@ func (s *Storage) ListLedgers(filters LedgerFilters) (*LedgerListResult, error) 
 
 	// Get paginated results
 	query := fmt.Sprintf(`
-		SELECT id, order_id, sync_run_id, provider, fetched_at, ledger_state,
-		       ledger_version, ledger_json, total_charged, charge_count,
-		       payment_method_types, has_refunds, is_valid, validation_notes
+		SELECT %s
 		FROM order_ledgers
 		%s
 		ORDER BY fetched_at DESC
 		LIMIT ? OFFSET ?
-	`, where)
+	`, orderLedgerColumns, where)
 
 	args = append(args, filters.Limit, filters.Offset)
 
@@ -1709,37 +1562,10 @@ func (s *Storage) ListLedgers(filters LedgerFilters) (*LedgerListResult, error) 
 
 	var ledgers []*OrderLedger
 	for rows.Next() {
-		ledger := &OrderLedger{}
-		var syncRunID sql.NullInt64
-		var validationNotes sql.NullString
-
-		err := rows.Scan(
-			&ledger.ID,
-			&ledger.OrderID,
-			&syncRunID,
-			&ledger.Provider,
-			&ledger.FetchedAt,
-			&ledger.LedgerState,
-			&ledger.LedgerVersion,
-			&ledger.LedgerJSON,
-			&ledger.TotalCharged,
-			&ledger.ChargeCount,
-			&ledger.PaymentMethodTypes,
-			&ledger.HasRefunds,
-			&ledger.IsValid,
-			&validationNotes,
-		)
+		ledger, err := scanOrderLedger(rows)
 		if err != nil {
 			return nil, err
 		}
-
-		if syncRunID.Valid {
-			ledger.SyncRunID = syncRunID.Int64
-		}
-		if validationNotes.Valid {
-			ledger.ValidationNotes = validationNotes.String
-		}
-
 		ledgers = append(ledgers, ledger)
 	}
 
