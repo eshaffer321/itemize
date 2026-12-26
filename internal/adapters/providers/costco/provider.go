@@ -213,9 +213,9 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		result.Orders = append(result.Orders, onlineOrders...)
 	}
 
-	receipts, receiptsErr := p.fetchReceipts(ctx, client, opts)
+	receipts, receiptPartialErrors, receiptsErr := p.fetchReceipts(ctx, client, opts)
 	if receiptsErr != nil {
-		if errors.Is(receiptsErr, context.Canceled) {
+		if IsAuthError(receiptsErr) || errors.Is(receiptsErr, context.Canceled) {
 			return providers.FetchResult{}, receiptsErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -227,10 +227,14 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		result.PartialErrors = append(result.PartialErrors, receiptsErr)
 	} else {
 		result.Orders = append(result.Orders, receipts...)
+		result.PartialErrors = append(result.PartialErrors, receiptPartialErrors...)
 	}
 
 	if onlineErr != nil && receiptsErr != nil && len(onlineOrders) == 0 {
 		return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
+	}
+	if len(result.Orders) == 0 && receiptsErr != nil {
+		return providers.FetchResult{}, errors.Join(result.PartialErrors...)
 	}
 
 	// Apply max orders limit if specified
@@ -347,21 +351,22 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, o
 	return orders, nil
 }
 
-func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, []error, error) {
 	startDate := opts.StartDate.Format("2006-01-02")
 	endDate := opts.EndDate.Format("2006-01-02")
 
 	// Fetch warehouse receipts
 	if err := p.waitRateLimit(ctx); err != nil {
-		return nil, fmt.Errorf("failed to get receipts: %w", err)
+		return nil, nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
 	response, err := client.GetReceipts(ctx, startDate, endDate, "all", "all")
 	p.markRequestDone()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get receipts: %w", err)
+		return nil, nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
 
 	var orders []providers.Order
+	var partialErrors []error
 	for i := range response.Receipts {
 		receipt := &response.Receipts[i]
 		targetReceipt := receipt
@@ -376,19 +381,24 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 			}
 
 			if err := p.waitRateLimit(ctx); err != nil {
-				return orders, fmt.Errorf("cancelled while fetching receipt details: %w", err)
+				return orders, partialErrors, fmt.Errorf("cancelled while fetching receipt details: %w", err)
 			}
 			fullReceipt, err := client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
 			p.markRequestDone()
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return orders, fmt.Errorf("cancelled while fetching receipt details: %w", ctxErr)
+					return orders, partialErrors, fmt.Errorf("cancelled while fetching receipt details: %w", ctxErr)
+				}
+				if IsAuthError(err) {
+					return orders, partialErrors, fmt.Errorf("failed to get receipt details for %s: %w", receipt.TransactionBarcode, err)
 				}
 				p.log().Warn("failed to get receipt details",
 					slog.String("barcode", receipt.TransactionBarcode),
 					slog.String("documentType", receipt.DocumentType),
 					slog.String("error", err.Error()),
 				)
+				partialErrors = append(partialErrors, fmt.Errorf("costco receipt %s details: %w", receipt.TransactionBarcode, err))
+				continue
 			} else if fullReceipt != nil {
 				targetReceipt = fullReceipt
 				hasDetails = true
@@ -415,7 +425,11 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 		orders = append(orders, order)
 	}
 
-	return orders, nil
+	if len(orders) == 0 && len(partialErrors) > 0 {
+		return nil, partialErrors, fmt.Errorf("failed to fetch any Costco receipt details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
+
+	return orders, partialErrors, nil
 }
 
 // GetOrderDetails fetches detailed information for a specific order

@@ -1358,8 +1358,9 @@ type fakeCostcoClient struct {
 	online      *costcogo.OnlineOrdersResponse
 	onlinePages func(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error)
 
-	onlineErr   error
-	receiptsErr error
+	onlineErr    error
+	receiptsErr  error
+	detailErrors map[string]error
 
 	onlineCalls    int
 	onlineRequests []onlinePageRequest
@@ -1395,6 +1396,9 @@ func (f *fakeCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*c
 
 func (f *fakeCostcoClient) GetReceiptDetail(_ context.Context, barcode, _ string) (*costcogo.Receipt, error) {
 	f.detailCalls = append(f.detailCalls, barcode)
+	if err, ok := f.detailErrors[barcode]; ok {
+		return nil, err
+	}
 	if r, ok := f.details[barcode]; ok {
 		return r, nil
 	}
@@ -1480,12 +1484,13 @@ func TestProvider_FetchReceipts_SkipsNonCardReceipts(t *testing.T) {
 				logger: slog.New(handler),
 			}
 
-			orders, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
+			orders, partialErrors, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
 				StartDate:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
 				EndDate:        time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
 				IncludeDetails: includeDetails,
 			})
 			require.NoError(t, err)
+			assert.Empty(t, partialErrors)
 			require.Len(t, orders, 3)
 
 			assert.Equal(t, "VISA_001", orders[0].GetID())
@@ -1582,7 +1587,7 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 		{name: "both fail returns an error", client: &fakeCostcoClient{onlineErr: authErr, receiptsErr: authErr}, wantErr: true},
 		{name: "online fails, receipts kept", client: &fakeCostcoClient{onlineErr: netErr, receipts: receipts}, wantCount: 1, wantPartial: []error{netErr}},
 		{name: "receipts fail, online kept", client: &fakeCostcoClient{receiptsErr: netErr, online: online}, wantCount: 1, wantPartial: []error{netErr}},
-		{name: "receipts auth failure stays classifiable", client: &fakeCostcoClient{receiptsErr: authErr, online: online}, wantCount: 1, wantPartial: []error{costcogo.ErrAuth}},
+		{name: "receipts auth failure fails fast", client: &fakeCostcoClient{receiptsErr: authErr, online: online}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1629,19 +1634,19 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 		assert.NotContains(t, buf.String(), "level=ERROR", "the orchestrator is the only logger of a partial failure")
 	})
 
-	t.Run("both failures stay classifiable", func(t *testing.T) {
+	t.Run("receipts auth failure fails fast without masking by online error", func(t *testing.T) {
 		client := &fakeCostcoClient{onlineErr: netErr, receiptsErr: authErr}
 		p := &Provider{
 			client: client,
 			logger: slog.Default(),
 		}
-		_, err := p.FetchOrders(context.Background(), opts)
+		res, err := p.FetchOrders(context.Background(), opts)
 		require.Error(t, err)
 		assert.Equal(t, 1, client.onlineCalls)
 		assert.Equal(t, 1, client.receiptsCalls, "non-auth online failure must still try receipts")
-		assert.ErrorIs(t, err, netErr)
-		assert.ErrorIs(t, err, costcogo.ErrAuth)
-		assert.Contains(t, err.Error(), "failed to get online orders")
+		assert.True(t, IsAuthError(err))
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
 		assert.Contains(t, err.Error(), "failed to get receipts")
 	})
 }
@@ -1948,7 +1953,7 @@ func TestProvider_FetchReceipts_SkipsUnparseableDates(t *testing.T) {
 				logger: slog.New(handler),
 			}
 
-			orders, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
+			orders, partialErrors, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
 				StartDate:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
 				EndDate:        time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
 				IncludeDetails: includeDetails,
@@ -1974,7 +1979,17 @@ func TestProvider_FetchReceipts_SkipsUnparseableDates(t *testing.T) {
 					assert.Contains(t, w.attrs, "receipt_total")
 				}
 			}
-			assert.ElementsMatch(t, []string{"BAD_DATE_001", "EMPTY_DATE_002"}, skippedIDs)
+			if includeDetails {
+				// EMPTY_DATE_002's detail fetch fails, so it is reported as a
+				// partial error instead of falling back to a summary order.
+				assert.ElementsMatch(t, []string{"BAD_DATE_001"}, skippedIDs)
+				require.Len(t, partialErrors, 1)
+				assert.ErrorIs(t, partialErrors[0], assert.AnError)
+				assert.Contains(t, partialErrors[0].Error(), "EMPTY_DATE_002")
+			} else {
+				assert.ElementsMatch(t, []string{"BAD_DATE_001", "EMPTY_DATE_002"}, skippedIDs)
+				assert.Empty(t, partialErrors)
+			}
 		})
 	}
 }
@@ -3047,4 +3062,107 @@ func (c *cancelingDetailCostcoClient) GetReceiptDetail(_ context.Context, barcod
 	c.detailCalls = append(c.detailCalls, barcode)
 	c.cancel()
 	return nil, context.Canceled
+}
+
+func TestProvider_FetchOrders_ReceiptDetailFailures(t *testing.T) {
+	opts := providers.FetchOptions{
+		StartDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:        time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		IncludeDetails: true,
+	}
+	authErr := &costcogo.AuthError{StatusCode: 401, Description: "token expired"}
+	receipt := func(barcode string) costcogo.Receipt {
+		return costcogo.Receipt{
+			TransactionBarcode: barcode,
+			DocumentType:       "WarehouseReceipts",
+			TransactionDate:    "2026-12-01",
+			Total:              15,
+			SubTotal:           15,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 15}},
+		}
+	}
+	detail := func(barcode string) *costcogo.Receipt {
+		r := receipt(barcode)
+		r.ItemArray = []costcogo.ReceiptItem{{ItemNumber: "ITEM1", ItemDescription01: "ITEM", Amount: 15, Unit: 1, ItemUnitPriceAmount: 15}}
+		return &r
+	}
+	online := &costcogo.OnlineOrdersResponse{
+		BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1", OrderPlacedDate: "2026-12-01", OrderTotal: 20}},
+	}
+
+	t.Run("one failed detail fetch becomes a partial error and keeps no summary fallback", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("OK_1"), receipt("FAIL_2")}},
+			details:  map[string]*costcogo.Receipt{"OK_1": detail("OK_1")},
+			online:   online,
+		}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		assert.Equal(t, []string{"ONLINE_1", "OK_1"}, []string{res.Orders[0].GetID(), res.Orders[1].GetID()})
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], assert.AnError)
+		assert.Contains(t, res.PartialErrors[0].Error(), "FAIL_2")
+	})
+
+	t.Run("all detail fetches fail with no usable orders is fatal", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("FAIL_1"), receipt("FAIL_2")}},
+		}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, assert.AnError)
+		assert.Contains(t, err.Error(), "FAIL_1")
+		assert.Contains(t, err.Error(), "FAIL_2")
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("all detail fetches fail but online orders remain keeps them with partial errors", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("FAIL_1")}},
+			online:   online,
+		}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "ONLINE_1", res.Orders[0].GetID())
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], assert.AnError)
+		assert.Contains(t, res.PartialErrors[0].Error(), "FAIL_1")
+	})
+
+	t.Run("detail auth error fails fast without requesting later receipts", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts:     &costcogo.ReceiptsWithCountsResponse{Receipts: []costcogo.Receipt{receipt("AUTH_1"), receipt("LATER_2")}},
+			detailErrors: map[string]error{"AUTH_1": authErr},
+		}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.True(t, IsAuthError(err))
+		assert.Contains(t, err.Error(), "AUTH_1")
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, []string{"AUTH_1"}, client.detailCalls)
+	})
+
+	t.Run("receipts auth error fails fast even when online orders succeed", func(t *testing.T) {
+		client := &fakeCostcoClient{online: online, receiptsErr: authErr}
+		p := &Provider{client: client, logger: slog.New(slog.DiscardHandler)}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.True(t, IsAuthError(err))
+		assert.Contains(t, err.Error(), "failed to get receipts")
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
 }
