@@ -765,7 +765,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *
 	}
 
 	// Update status to running
-	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
+	s.markJobRunning(job.ID, SyncProgress{
 		CurrentPhase: "initializing",
 		LastUpdate:   time.Now(),
 	})
@@ -782,7 +782,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *
 		Verbose:        job.Request.Verbose,
 		CreateProvider: s.targetProviderFactory(job.Request.Verbose),
 		BeforeRun: func(_ providers.OrderProvider, _ string) {
-			s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
+			s.markJobRunning(job.ID, SyncProgress{
 				CurrentPhase: "fetching_orders",
 				LastUpdate:   time.Now(),
 			})
@@ -1092,10 +1092,10 @@ func (s *SyncService) completeMultiJob(jobID string, totalFetched int) {
 	})
 }
 
-// updateJobStatus updates a job's status and progress.
-func (s *SyncService) updateJobStatus(jobID string, status SyncStatus, progress SyncProgress) {
+// markJobRunning transitions a job to StatusRunning with the supplied progress.
+func (s *SyncService) markJobRunning(jobID string, progress SyncProgress) {
 	s.mutateJob(jobID, func(job *SyncJob) {
-		job.Status = status
+		job.Status = StatusRunning
 		job.Progress = progress
 	})
 }
@@ -1353,24 +1353,6 @@ func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Dur
 	}
 
 	return marked
-}
-
-// IsJobStale checks if a specific job is considered stale.
-func (s *SyncService) IsJobStale(jobID string, staleThreshold, maxDuration time.Duration) bool {
-	s.jobsMutex.RLock()
-	defer s.jobsMutex.RUnlock()
-
-	job, exists := s.jobs[jobID]
-	if !exists {
-		return false
-	}
-
-	if job.Status != StatusRunning && job.Status != StatusPending {
-		return false
-	}
-
-	now := time.Now()
-	return now.Sub(job.StartedAt) > maxDuration || now.Sub(job.Progress.LastUpdate) > staleThreshold
 }
 
 // StartBackgroundCleanup starts a background goroutine that periodically:

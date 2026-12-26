@@ -507,7 +507,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
 	})
 
-	t.Run("ReplaceAmazonCookieSnapshot refuses symlink destination and preserves existing parent dir permissions", func(t *testing.T) {
+	t.Run("replaceAmazonCookieSnapshotAt refuses symlink destination and preserves existing parent dir permissions", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink/POSIX permissions test skipped on windows")
 		}
@@ -517,7 +517,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		symDest := filepath.Join(dir, "cookies-default.json")
 		require.NoError(t, os.Symlink(realTarget, symDest))
 
-		err := ReplaceAmazonCookieSnapshot(symDest, []*amazon.Cookie{
+		err := replaceAmazonCookieSnapshotForTest(symDest, []*amazon.Cookie{
 			{Name: "session-id", Value: "x", Domain: ".amazon.com", Path: "/"},
 		}, amazon.BrowserFingerprint{})
 		require.Error(t, err)
@@ -530,7 +530,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.NoError(t, os.MkdirAll(sharedDir, 0o755))
 		require.NoError(t, os.Chmod(sharedDir, 0o755))
 		sharedDest := filepath.Join(sharedDir, "cookies-shared.json")
-		require.NoError(t, ReplaceAmazonCookieSnapshot(sharedDest, []*amazon.Cookie{
+		require.NoError(t, replaceAmazonCookieSnapshotForTest(sharedDest, []*amazon.Cookie{
 			{Name: "session-id", Value: "x", Domain: ".amazon.com", Path: "/"},
 		}, amazon.BrowserFingerprint{}))
 		dirInfo, err := os.Stat(sharedDir)
@@ -576,7 +576,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		}
 		assert.True(t, found)
 
-		// Also verify ReplaceAmazonCookieSnapshot persists expected cookies (retaining
+		// Also verify replaceAmazonCookieSnapshotAt persists expected cookies (retaining
 		// session cookies, dropping nil/expired entries, deduplicating identities, and
 		// sorting deterministically) alongside BrowserFingerprint.
 		dest := filepath.Join(t.TempDir(), "sub", "cookies-wife.json")
@@ -589,7 +589,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 			{Name: "dup-cookie", Value: "old-val", Domain: ".amazon.com", Path: "/", Expires: futureExp},
 			{Name: "dup-cookie", Value: "new-val", Domain: ".amazon.com", Path: "/", Expires: futureExp},
 		}, refreshed...)
-		require.NoError(t, ReplaceAmazonCookieSnapshot(dest, snapshotInput, fp))
+		require.NoError(t, replaceAmazonCookieSnapshotForTest(dest, snapshotInput, fp))
 		raw, err := os.ReadFile(dest)
 		require.NoError(t, err)
 		var cf amazon.CookieFile
@@ -1203,7 +1203,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		// not on ITEMIZE_CREDENTIALS_FILE, and places zero lock files beside the snapshot.
 		sharedAmzDir := t.TempDir()
 		sharedAmzFile := filepath.Join(sharedAmzDir, "cookies-shared.json")
-		require.NoError(t, ReplaceAmazonCookieSnapshot(sharedAmzFile, []*amazon.Cookie{
+		require.NoError(t, replaceAmazonCookieSnapshotForTest(sharedAmzFile, []*amazon.Cookie{
 			{Name: "session-id", Value: "s", Domain: ".amazon.com"},
 		}, amazon.BrowserFingerprint{}))
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-amz-a.json"))
@@ -1372,7 +1372,7 @@ func TestConnectLease_CrossProcessDifferentHomeAndEnv(t *testing.T) {
 	// ITEMIZE_CREDENTIALS_FILE, and (on macOS) different basename casing must hit procguard.ErrLocked.
 	sharedAmzDir := t.TempDir()
 	sharedAmz := filepath.Join(sharedAmzDir, "cookies-shared.json")
-	require.NoError(t, ReplaceAmazonCookieSnapshot(sharedAmz, []*amazon.Cookie{
+	require.NoError(t, replaceAmazonCookieSnapshotForTest(sharedAmz, []*amazon.Cookie{
 		{Name: "session-id", Value: "s", Domain: ".amazon.com"},
 	}, amazon.BrowserFingerprint{}))
 	amzLease, err := acquireResourceLease(TargetAmazon, sharedAmz, "connect amazon")
@@ -1463,4 +1463,9 @@ func TestConnectLeaseSubprocessHelper(t *testing.T) {
 	default:
 		t.Fatalf("unknown helper mode %q", mode)
 	}
+}
+
+func replaceAmazonCookieSnapshotForTest(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
+	now := time.Now().UTC()
+	return replaceAmazonCookieSnapshotAt(destination, prepareAmazonCookies(cookies, now), fingerprint, now)
 }

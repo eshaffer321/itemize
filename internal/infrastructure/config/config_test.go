@@ -31,7 +31,7 @@ func TestLoadFromYAML(t *testing.T) {
 	t.Setenv("AGY_CLI_MODEL", "gemini-4-test")
 	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
 	assert.True(t, cfg.FromConfigFile)
@@ -56,7 +56,7 @@ func TestLoadFromYAML(t *testing.T) {
 
 	// Unset/empty COSTCO_ACCOUNT_NAME expands to empty so legacy ~/.costco/ remains default.
 	t.Setenv("COSTCO_ACCOUNT_NAME", "")
-	cfgEmptyAcct, err := Load(configPath)
+	cfgEmptyAcct, err := loadRaw(configPath)
 	require.NoError(t, err)
 	assert.Equal(t, "", cfgEmptyAcct.Providers.Costco.AccountName)
 }
@@ -267,7 +267,7 @@ monarch:
 	t.Setenv("TEST_DB_PATH", "expanded.db")
 	t.Setenv("TEST_MONARCH_COOKIE", "sessionid=expanded")
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 	assert.Equal(t, "expanded.db", cfg.Storage.DatabasePath)
 	assert.Equal(t, "sessionid=expanded", cfg.Monarch.Cookie)
@@ -353,7 +353,7 @@ categorizer:
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 
 	assert.Equal(t, "anthropic", cfg.Categorizer.Provider)
@@ -419,7 +419,7 @@ providers:
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 
 	assert.False(t, cfg.Providers.Walmart.IsEnabled(), "explicit enabled: false must disable provider")
@@ -485,7 +485,7 @@ monarch:
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 	assert.Equal(t, "itemized", cfg.Monarch.SyncTag)
 	assert.Equal(t, "#112233", cfg.Monarch.SyncTagColor)
@@ -526,7 +526,7 @@ monarch:
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 	assert.False(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
 
@@ -545,7 +545,7 @@ monarch:
 
 func TestConfig_OwnerResolutionAndDiscovery(t *testing.T) {
 	var nilCfg *Config
-	assert.Equal(t, "", nilCfg.ResolveOwner("amazon", "personal"))
+	assert.Equal(t, "", nilCfg.ResolveTargetOwner("amazon", "personal", false))
 	assert.Nil(t, nilCfg.ConfiguredOwners())
 	assert.False(t, nilCfg.HasAnyOwnerConfigured())
 
@@ -569,19 +569,19 @@ providers:
 `
 	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 
-	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
-	assert.Equal(t, "Erick", cfg.ResolveOwner("walmart", ""))
-	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", ""))
-	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", "default"))
-	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", "other"))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("target", ""))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("target", "default"))
-	assert.Equal(t, "Jane", cfg.ResolveOwner("target", "partner"))
-	assert.Equal(t, "", cfg.ResolveOwner("unknown", ""))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("walmart", "", false))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("amazon", "", false))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("amazon", "default", false))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("amazon", "other", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("target", "", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("target", "default", false))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("target", "partner", false))
+	assert.Equal(t, "", cfg.ResolveTargetOwner("unknown", "", false))
 
 	assert.True(t, cfg.HasAnyOwnerConfigured())
 	assert.Equal(t, []OwnerConfigEntry{
@@ -678,7 +678,8 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, tc.cfg.ResolveOwner(tc.provider, tc.account))
+			resolved := ResolveDefaultAccount(tc.cfg, tc.provider, tc.account)
+			assert.Equal(t, tc.want, tc.cfg.ResolveTargetOwner(tc.provider, resolved, false))
 		})
 	}
 
@@ -706,9 +707,9 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 			"":         "LegacyBlank",
 			"default":  "CanonicalDefault",
 		}
-		assert.Equal(t, "MissingMember", paddedCollision.ResolveOwner("amazon", "personal"))
-		assert.Equal(t, "MissingTarget", paddedCollision.ResolveOwner("target", "partner"))
-		assert.Equal(t, "CanonicalDefault", paddedCollision.ResolveOwner("target", ""))
+		assert.Equal(t, "MissingMember", paddedCollision.ResolveTargetOwner("amazon", "personal", false))
+		assert.Equal(t, "MissingTarget", paddedCollision.ResolveTargetOwner("target", "partner", false))
+		assert.Equal(t, "CanonicalDefault", paddedCollision.ResolveTargetOwner("target", "", false))
 		assert.Equal(t, []OwnerConfigEntry{
 			{Provider: "amazon", Account: "personal", Owner: "MissingMember"},
 			{Provider: "target", Account: "default", Owner: "CanonicalDefault"},
@@ -726,10 +727,10 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 			" default": "Shared",
 			"   ":      "WhitespaceOnly",
 		}
-		assert.Equal(t, "MissingAmazon", blankVsPadded.ResolveOwner("amazon", "default"))
-		assert.Equal(t, "MissingAmazon", blankVsPadded.ResolveOwner("amazon", ""))
-		assert.Equal(t, "MissingTarget", blankVsPadded.ResolveOwner("target", "default"))
-		assert.Equal(t, "MissingTarget", blankVsPadded.ResolveOwner("target", ""))
+		assert.Equal(t, "MissingAmazon", blankVsPadded.ResolveTargetOwner("amazon", "default", false))
+		assert.Equal(t, "MissingAmazon", blankVsPadded.ResolveTargetOwner("amazon", "", false))
+		assert.Equal(t, "MissingTarget", blankVsPadded.ResolveTargetOwner("target", "default", false))
+		assert.Equal(t, "MissingTarget", blankVsPadded.ResolveTargetOwner("target", "", false))
 		assert.Equal(t, []OwnerConfigEntry{
 			{Provider: "amazon", Account: "default", Owner: "MissingAmazon"},
 			{Provider: "target", Account: "default", Owner: "MissingTarget"},
@@ -765,7 +766,7 @@ categorizer:
 	t.Setenv("AGY_CLI_MODEL", "")
 	t.Setenv("CATEGORIZER_PROVIDER", "")
 
-	cfg, err := Load(configPath)
+	cfg, err := loadRaw(configPath)
 	require.NoError(t, err)
 	assert.Equal(t, "yaml-only.db", cfg.Storage.DatabasePath)
 	assert.Equal(t, "http://localhost:11434/v1", cfg.OpenAI.BaseURL)
@@ -807,7 +808,7 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 	t.Run("omitted leaves nil default", func(t *testing.T) {
 		p := filepath.Join(tmpDir, "omitted.yaml")
 		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  provider: openai\n"), 0600))
-		cfg, err := Load(p)
+		cfg, err := loadRaw(p)
 		require.NoError(t, err)
 		assert.Nil(t, cfg.Categorizer.MaxFewShotExamples)
 	})
@@ -815,7 +816,7 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 	t.Run("explicit zero disables few-shot injection", func(t *testing.T) {
 		p := filepath.Join(tmpDir, "zero.yaml")
 		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  max_few_shot_examples: 0\n"), 0600))
-		cfg, err := Load(p)
+		cfg, err := loadRaw(p)
 		require.NoError(t, err)
 		require.NotNil(t, cfg.Categorizer.MaxFewShotExamples)
 		assert.Equal(t, 0, *cfg.Categorizer.MaxFewShotExamples)
@@ -824,7 +825,7 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 	t.Run("positive integer sets custom cap", func(t *testing.T) {
 		p := filepath.Join(tmpDir, "positive.yaml")
 		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  max_few_shot_examples: 8\n"), 0600))
-		cfg, err := Load(p)
+		cfg, err := loadRaw(p)
 		require.NoError(t, err)
 		require.NotNil(t, cfg.Categorizer.MaxFewShotExamples)
 		assert.Equal(t, 8, *cfg.Categorizer.MaxFewShotExamples)
@@ -850,7 +851,7 @@ categorizer:
 		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "")
 		t.Setenv("CATEGORIZER_EXPLICIT_REVIEW", "")
 
-		cfg, err := Load(p)
+		cfg, err := loadRaw(p)
 		require.NoError(t, err)
 		assert.Equal(t, "gpt-6-luna", cfg.OpenAI.DecisionsModel)
 		require.NotNil(t, cfg.Categorizer.ReviewThreshold)
@@ -882,8 +883,11 @@ categorizer:
 		for _, raw := range []string{"0", "-0.2", "1.01", ".nan", ".inf"} {
 			p := filepath.Join(tmpDir, "bad_"+raw+".yaml")
 			require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  review_threshold: "+raw+"\n"), 0600))
-			_, err := Load(p)
-			require.Error(t, err, "threshold %s must fail YAML validation", raw)
+			parsed, err := loadRaw(p)
+			require.NoError(t, err)
+			require.Error(t, ValidateReviewThreshold(parsed.Categorizer.ReviewThreshold), "threshold %s must fail validation", raw)
+			loaded := LoadOrEnv_WithPath(p)
+			assert.Contains(t, loaded.LoadWarning, "review_threshold", "threshold %s must emit LoadWarning", raw)
 		}
 	})
 
@@ -1124,7 +1128,7 @@ observability:
 `
 	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
 
-	cfg, err := Load(p)
+	cfg, err := loadRaw(p)
 	require.NoError(t, err)
 	assert.Equal(t, 10, cfg.Providers.Walmart.LookbackDays)
 	assert.Equal(t, "member@example.com", cfg.Providers.Costco.Email)
@@ -1169,12 +1173,12 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 	cfg := LoadOrEnv_WithPath(yamlPath)
 	assert.Equal(t, "partner", cfg.Providers.Costco.AccountName)
 	assert.Equal(t, []string{"default", "partner"}, cfg.Providers.Costco.Accounts)
-	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
-	assert.Equal(t, "Erick", cfg.ResolveOwner("costco", "default"))
-	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", ""), "empty account uses configured AccountName")
-	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", "unmapped"), "unmapped account falls back to provider owner")
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("costco", "partner", false))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("costco", ResolveDefaultAccount(cfg, "costco", ""), false), "empty account uses configured AccountName")
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("costco", "unmapped", false), "unmapped account falls back to provider owner")
 
-	// When AccountName is empty, ResolveOwner("costco", "") checks "" then "default" then Owner.
+	// When AccountName is empty, ResolveTargetOwner("costco", "", false) checks "default" then Owner.
 	noDefaultName := &Config{
 		Providers: ProvidersConfig{
 			Costco: CostcoConfig{
@@ -1186,10 +1190,10 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 			},
 		},
 	}
-	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", ""))
-	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", "default"))
-	assert.Equal(t, "Jane", noDefaultName.ResolveOwner("costco", "partner"))
-	assert.Equal(t, "Shared", noDefaultName.ResolveOwner("costco", "other"))
+	assert.Equal(t, "Erick", noDefaultName.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "Erick", noDefaultName.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "Jane", noDefaultName.ResolveTargetOwner("costco", "partner", false))
+	assert.Equal(t, "Shared", noDefaultName.ResolveTargetOwner("costco", "other", false))
 
 	// Costco never aliases AccountOwners[""] to named "default": named "default"
 	// falls back to Costco.Owner, and ConfiguredOwners keeps "" and "default" distinct
@@ -1205,10 +1209,9 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 			},
 		},
 	}
-	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", ""))
-	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveTargetOwner("costco", "", false))
 	assert.Equal(t, "Shared", blankKeyCfg.ResolveTargetOwner("costco", "default", false))
-	assert.Equal(t, "AmazonLegacy", blankKeyCfg.ResolveOwner("amazon", "default"))
+	assert.Equal(t, "AmazonLegacy", blankKeyCfg.ResolveTargetOwner("amazon", "default", false))
 	assert.Equal(t, []OwnerConfigEntry{
 		{Provider: "costco", Owner: "Shared"},
 		{Provider: "costco", Account: "", Owner: "BlankKeyOwner"},

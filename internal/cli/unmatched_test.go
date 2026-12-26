@@ -15,6 +15,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func runUnmatchedCommandAt(
+	repo storage.UnmatchedOrderRepository,
+	args []string,
+	out io.Writer,
+	now time.Time,
+) error {
+	return runUnmatchedWithOpener(func() (storage.UnmatchedOrderRepository, func(), error) {
+		if repo == nil {
+			return nil, nil, assert.AnError
+		}
+		return repo, func() {}, nil
+	}, args, out, now)
+}
+
 func TestRunUnmatchedCommand_ListDismissAndClear(t *testing.T) {
 	repo := storage.NewMockRepository()
 	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
@@ -106,25 +120,25 @@ func TestRunUnmatchedCommand_ListDismissAndClear(t *testing.T) {
 
 	// 5. Help, empty list, and error validation paths.
 	out.Reset()
-	require.NoError(t, RunUnmatchedCommand(repo, []string{"-h"}, &out))
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"-h"}, &out, time.Time{}))
 	assert.Contains(t, out.String(), "Usage:")
 
 	out.Reset()
-	require.NoError(t, RunUnmatchedCommand(repo, []string{"help"}, &out))
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"help"}, &out, time.Time{}))
 	assert.Contains(t, out.String(), "Examples:")
 
 	out.Reset()
 	require.NoError(t, runUnmatchedCommandAt(repo, []string{"list", "-stale"}, &out, now))
 	assert.Contains(t, out.String(), "No stale unmatched orders found.")
 
-	require.Error(t, RunUnmatchedCommand(repo, []string{"unknown"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"dismiss"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"dismiss", "NO-SUCH-ID"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"clear", "-older-than", "bad"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"clear", "-older-than", "36501d"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-provider", "invalid"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-stale", "-all"}, &out))
-	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-limit", "-1"}, &out))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"unknown"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"dismiss"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"dismiss", "NO-SUCH-ID"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"clear", "-older-than", "bad"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"clear", "-older-than", "36501d"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"list", "-provider", "invalid"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"list", "-stale", "-all"}, &out, time.Time{}))
+	require.Error(t, runUnmatchedCommandAt(repo, []string{"list", "-limit", "-1"}, &out, time.Time{}))
 }
 
 func TestRunUnmatchedCommand_LimitZeroReturnsAllRows(t *testing.T) {

@@ -185,8 +185,10 @@ func TestDeadlines(t *testing.T) {
 		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			armedDuringRead = w.readDeadline
 			_, err := io.ReadAll(r.Body)
-			require.NoError(t, err)
-			require.NoError(t, r.Body.Close())
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.NoError(t, r.Body.Close())
 		}))
 		before := time.Now()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}`)))
@@ -199,9 +201,11 @@ func TestDeadlines(t *testing.T) {
 		body := &probeBody{w: w}
 		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			_, err := r.Body.Read(make([]byte, 8))
-			require.Error(t, err)
+			if !assert.Error(t, err) {
+				return
+			}
 			assert.False(t, w.readDeadline.IsZero(), "non-EOF read error must not clear the deadline")
-			require.NoError(t, r.Body.Close())
+			assert.NoError(t, r.Body.Close())
 		}))
 		req := httptest.NewRequest(http.MethodPost, "/", nil)
 		req.Body = body
@@ -213,7 +217,7 @@ func TestDeadlines(t *testing.T) {
 	t.Run("Close without reading clears the read deadline", func(t *testing.T) {
 		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-			require.NoError(t, r.Body.Close())
+			assert.NoError(t, r.Body.Close())
 		}))
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x")))
 		assert.True(t, w.readDeadline.IsZero())
@@ -408,11 +412,14 @@ func TestDefaultAllowedOrigins_ReturnsFreshCopy(t *testing.T) {
 	a := middleware.DefaultAllowedOrigins()
 	a[0] = "https://mutated.example"
 	assert.Equal(t, []string{"http://localhost:3000", "http://localhost:5173"}, middleware.DefaultAllowedOrigins())
-	assert.Equal(t, middleware.DefaultAllowedOrigins(), middleware.DefaultCORSConfig().AllowedOrigins)
 }
 
 func TestCORS_VaryAndRouteAwarePreflight(t *testing.T) {
-	cfg := middleware.DefaultCORSConfig()
+	cfg := middleware.CORSConfig{
+		AllowedOrigins: middleware.DefaultAllowedOrigins(),
+		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
+	}
 	cfg.RouteExists = func(r *http.Request) bool { return r.URL.Path == "/api/orders" }
 	nextCalls := 0
 	h := middleware.CORS(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

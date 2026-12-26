@@ -52,12 +52,10 @@ func createTestServer(t *testing.T) (*httptest.Server, *storage.Storage, func())
 	t.Helper()
 
 	// Create temp database
-	tmpFile, err := os.CreateTemp("", "api_integration_*.db")
-	require.NoError(t, err)
-	tmpFile.Close()
+	dbPath := filepath.Join(t.TempDir(), "api_integration.db")
 
 	// Create real storage
-	store, err := storage.NewStorage(tmpFile.Name())
+	store, err := storage.NewStorage(dbPath)
 	require.NoError(t, err)
 
 	// Create real server with real storage
@@ -70,7 +68,6 @@ func createTestServer(t *testing.T) (*httptest.Server, *storage.Storage, func())
 	cleanup := func() {
 		ts.Close()
 		store.Close()
-		os.Remove(tmpFile.Name())
 	}
 
 	return ts, store, cleanup
@@ -3080,9 +3077,10 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
   walmart:
     owner: "Erick"
 `), 0600))
-		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 			{Provider: "walmart", Owner: "jane@example.com"},
-		}))
+		})
+		require.NoError(t, err)
 
 		loadedCfg := config.LoadOrEnv_WithPath(basePath)
 		discover := func(*config.Config) (targets.Discovery, error) {
@@ -3301,18 +3299,19 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		assert.Equal(t, "jane@example.com", finalJob.Result.FetchSummary.Owner)
 
 		// Untouched sibling key survived all concurrent YAML rewrites.
-		diskCfg, err := config.Load(ownersPath)
-		require.NoError(t, err)
-		assert.Equal(t, "Shared", diskCfg.ResolveOwner("costco", ""))
-		assert.Equal(t, "jane@example.com", diskCfg.ResolveOwner("amazon", "wife"))
+		diskCfg := &config.Config{}
+		require.NoError(t, config.MergeOwnersFromFile(diskCfg, ownersPath))
+		assert.Equal(t, "Shared", diskCfg.ResolveTargetOwner("costco", "", false))
+		assert.Equal(t, "jane@example.com", diskCfg.ResolveTargetOwner("amazon", "wife", false))
 	})
 
 	t.Run("non-loopback 0.0.0.0 rejects PUT and DELETE with 403 without modifying owners.yaml", func(t *testing.T) {
 		dir := t.TempDir()
 		ownersPath := filepath.Join(dir, "owners.yaml")
-		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 			{Provider: "walmart", Owner: "Erick"},
-		}))
+		})
+		require.NoError(t, err)
 		ownersSvc, err := owners.NewService(&config.Config{}, ownersPath, nil)
 		require.NoError(t, err)
 
@@ -3346,8 +3345,8 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		_ = delResp.Body.Close()
 		assert.Equal(t, http.StatusForbidden, delResp.StatusCode)
 
-		diskCfg, err := config.Load(ownersPath)
-		require.NoError(t, err)
-		assert.Equal(t, "Erick", diskCfg.ResolveOwner("walmart", ""))
+		diskCfg := &config.Config{}
+		require.NoError(t, config.MergeOwnersFromFile(diskCfg, ownersPath))
+		assert.Equal(t, "Erick", diskCfg.ResolveTargetOwner("walmart", "", false))
 	})
 }

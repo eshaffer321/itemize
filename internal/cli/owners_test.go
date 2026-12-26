@@ -106,10 +106,10 @@ providers:
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "# User owners")
 
-	loaded, err := config.Load(ownersPath)
-	require.NoError(t, err)
-	assert.Equal(t, "jane@example.com", loaded.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+	loaded := &config.Config{}
+	require.NoError(t, config.MergeOwnersFromFile(loaded, ownersPath))
+	assert.Equal(t, "jane@example.com", loaded.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", loaded.ResolveTargetOwner("costco", "", false))
 
 	// Blank owner fails fast as a usage error without calling Monarch.
 	getHouseholdCalls := 0
@@ -134,10 +134,10 @@ providers:
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Cleared owner for amazon:wife")
 
-	loadedAfterClear, err := config.Load(ownersPath)
-	require.NoError(t, err)
-	assert.Equal(t, "", loadedAfterClear.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", loadedAfterClear.ResolveOwner("costco", ""))
+	loadedAfterClear := &config.Config{}
+	require.NoError(t, config.MergeOwnersFromFile(loadedAfterClear, ownersPath))
+	assert.Equal(t, "", loadedAfterClear.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", loadedAfterClear.ResolveTargetOwner("costco", "", false))
 }
 
 func TestRunOwnersSet_InteractiveWizardAndNonTTY(t *testing.T) {
@@ -163,11 +163,11 @@ func TestRunOwnersSet_InteractiveWizardAndNonTTY(t *testing.T) {
 	assert.Contains(t, out.String(), "costco -> unset")
 	assert.Contains(t, out.String(), "amazon:wife -> jane@example.com")
 
-	loaded, err := config.Load(ownersPath)
-	require.NoError(t, err)
-	assert.Equal(t, "", loaded.ResolveOwner("costco", ""))
-	assert.Equal(t, "", loaded.ResolveOwner("amazon", "personal"))
-	assert.Equal(t, "jane@example.com", loaded.ResolveOwner("amazon", "wife"))
+	loaded := &config.Config{}
+	require.NoError(t, config.MergeOwnersFromFile(loaded, ownersPath))
+	assert.Equal(t, "", loaded.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "", loaded.ResolveTargetOwner("amazon", "personal", false))
+	assert.Equal(t, "jane@example.com", loaded.ResolveTargetOwner("amazon", "wife", false))
 
 	// Quit aborts without saving
 	out.Reset()
@@ -175,9 +175,11 @@ func TestRunOwnersSet_InteractiveWizardAndNonTTY(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Aborted; nothing saved.")
 
-	loadedAfterQuit, err := config.Load(ownersPath)
-	require.NoError(t, err)
-	assert.Equal(t, "", loadedAfterQuit.ResolveOwner("costco", ""), "quit must not save earlier prompt selections")
+	loadedAfterQuit := &config.Config{}
+	require.FileExists(t, ownersPath)
+	require.NoError(t, config.MergeOwnersFromFile(loadedAfterQuit, ownersPath))
+	assert.Equal(t, "", loadedAfterQuit.ResolveTargetOwner("costco", "", false), "quit must not save earlier prompt selections")
+	assert.Equal(t, "jane@example.com", loadedAfterQuit.ResolveTargetOwner("amazon", "wife", false), "quit must preserve previously saved owners")
 }
 
 func TestRunOwnersList_DefaultPathLoadWarning(t *testing.T) {

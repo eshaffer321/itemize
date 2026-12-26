@@ -240,8 +240,8 @@ func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
 				Stacktrace: &sentry.Stacktrace{
 					Frames: []sentry.Frame{
 						{
-							Filename: "/Users/erickshaffer/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
-							AbsPath:  "/Users/erickshaffer/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
+							Filename: "/Users/alice/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
+							AbsPath:  "/Users/alice/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
 							Module:   "github.com/eshaffer321/itemize/internal/cli",
 							Function: "(*Router).runMultiSync",
 							InApp:    true,
@@ -254,8 +254,8 @@ func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
 							InApp:    true,
 						},
 						{
-							Filename: "/Users/erickshaffer/code/itemize/internal/infrastructure/telemetry/telemetry.go",
-							AbsPath:  "/Users/erickshaffer/code/itemize/internal/infrastructure/telemetry/telemetry.go",
+							Filename: "/Users/alice/code/itemize/internal/infrastructure/telemetry/telemetry.go",
+							AbsPath:  "/Users/alice/code/itemize/internal/infrastructure/telemetry/telemetry.go",
 							Module:   "github.com/eshaffer321/itemize/internal/infrastructure/telemetry",
 							Function: "func1",
 							InApp:    true,
@@ -445,7 +445,7 @@ func TestCaptureSyncWithMeta_SendsToPostHogOnly(t *testing.T) {
 	sentryTransport, phServer, installID, flush := setupTelemetryTestBackends(t)
 
 	// Nil result is a safe no-op.
-	CaptureSync("walmart", itemsync.Options{DryRun: true}, nil)
+	CaptureSyncWithMeta("walmart", itemsync.Options{DryRun: true}, nil, SyncMeta{})
 	flush()
 	assert.Empty(t, phServer.Events())
 	assert.Empty(t, sentryTransport.Events())
@@ -554,7 +554,7 @@ func TestCaptureCommand_SendsToPostHogOnlyWithGuardrails(t *testing.T) {
 			"ok":                      4,
 			"warn":                    1,
 			"failed":                  0,
-			"home_path":               "/Users/erick/cookies.json",
+			"home_path":               "/Users/alice/cookies.json",
 			"$process_person_profile": true,
 		},
 	})
@@ -653,37 +653,37 @@ func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testin
 }
 
 func TestClassifyErrorKind(t *testing.T) {
-	assert.Equal(t, "", ClassifyErrorKind(nil))
-	assert.Equal(t, "canceled", ClassifyErrorKind(context.Canceled))
-	assert.Equal(t, "canceled", ClassifyErrorKind(fmt.Errorf("wrapped: %w", context.DeadlineExceeded)))
-	assert.Equal(t, "lock_conflict", ClassifyErrorKind(&procguard.LockedError{Holder: procguard.Holder{PID: 123, Operation: "walmart"}}))
+	assert.Equal(t, "", ClassifyErrorKindForProvider(nil, ""))
+	assert.Equal(t, "canceled", ClassifyErrorKindForProvider(context.Canceled, ""))
+	assert.Equal(t, "canceled", ClassifyErrorKindForProvider(fmt.Errorf("wrapped: %w", context.DeadlineExceeded), ""))
+	assert.Equal(t, "lock_conflict", ClassifyErrorKindForProvider(&procguard.LockedError{Holder: procguard.Holder{PID: 123, Operation: "walmart"}}, ""))
 	assert.Equal(t, "lock_conflict", ClassifyErrorKindForProvider(fmt.Errorf("undo: %w", procguard.ErrLocked), "walmart"))
-	assert.Equal(t, "monarch_auth", ClassifyErrorKind(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth)))
-	assert.Equal(t, "provider_auth", ClassifyErrorKind(errors.New("walmart session cookie expired")))
+	assert.Equal(t, "monarch_auth", ClassifyErrorKindForProvider(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth), ""))
+	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(errors.New("walmart session cookie expired"), ""))
 	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired), "amazon"))
 	assert.Equal(t, "provider_blocked", ClassifyErrorKindForProvider(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked), "amazon"))
-	assert.Equal(t, "provider_blocked", ClassifyErrorKind(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New("no LLM API key configured")))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New("learn: stdin is not a terminal")))
-	assert.Equal(t, "unexpected", ClassifyErrorKind(errors.New("sqlite database is locked")))
+	assert.Equal(t, "provider_blocked", ClassifyErrorKindForProvider(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New("no LLM API key configured"), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New("learn: stdin is not a terminal"), ""))
+	assert.Equal(t, "unexpected", ClassifyErrorKindForProvider(errors.New("sqlite database is locked"), ""))
 
 	// Config errors mentioning "cookie" or "token" or other config phrases must classify as config, not provider_auth.
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid categorizer rules: rule 1: invalid regex "cookies["`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown categorizer provider "unknown-provider"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown target "bestbuy"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid target "amazon:bad/name"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid account name "bad/name"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New("monarch preflight failed: 0 eligible expense categories found")))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown Monarch owner "Jane"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`ambiguous Monarch owner "Alex"`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New("agy CLI is not signed in — run 'agy login'")))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New("claude CLI is not signed in — run 'claude auth login'")))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`invalid categorizer rules: rule 1: invalid regex "cookies["`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`unknown categorizer provider "unknown-provider"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`unknown target "bestbuy"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`invalid target "amazon:bad/name"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`invalid account name "bad/name"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New("monarch preflight failed: 0 eligible expense categories found"), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`unknown Monarch owner "Jane"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New(`ambiguous Monarch owner "Alex"`), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New("agy CLI is not signed in — run 'agy login'"), ""))
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(errors.New("claude CLI is not signed in — run 'claude auth login'"), ""))
 }
 
 func TestClassifyErrorKindForProvider_TypedProviderAuthPrecedesConfigMarkers(t *testing.T) {
 	missingTokenAuthErr := &costcogo.AuthError{StatusCode: 0, Description: "refresh token not set"}
 	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(missingTokenAuthErr, "costco"))
-	assert.Equal(t, "provider_auth", ClassifyErrorKind(missingTokenAuthErr))
+	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(missingTokenAuthErr, ""))
 
 	amazonNotSignedIn := fmt.Errorf("not signed in: %w", amazongo.ErrSignInRequired)
 	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(amazonNotSignedIn, "amazon"))
@@ -902,11 +902,11 @@ func TestScrubEvent_StripsServerName(t *testing.T) {
 
 func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 	event := ownedErrorEvent(&sentry.Event{
-		Message: "failed for erick@example.com at /Users/erick/.amazon-go/cookies-wife.json",
+		Message: "failed for erick@example.com at /Users/alice/.amazon-go/cookies-wife.json",
 		Tags: map[string]string{
 			"safe_tag":   "walmart",
 			"email_tag":  "erick@example.com",
-			"path_tag":   "/Users/erick/cookies.json",
+			"path_tag":   "/Users/alice/cookies.json",
 			"header_tag": "Authorization: Bearer secret",
 		},
 		Exception: []sentry.Exception{
@@ -916,7 +916,7 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 			},
 			{
 				Type:  "Error",
-				Value: `open /Users/erick/.amazon-go/cookies-wife.json and /Users/John Doe/.itemize/db.sqlite and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json failed`,
+				Value: `open /Users/alice/.amazon-go/cookies-wife.json and /Users/John Doe/.itemize/db.sqlite and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json failed`,
 			},
 			{
 				Type:  "Error",
@@ -933,7 +933,7 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 	require.NotNil(t, result)
 
 	assert.NotContains(t, result.Message, "erick@example.com")
-	assert.NotContains(t, result.Message, "/Users/erick")
+	assert.NotContains(t, result.Message, "/Users/alice")
 
 	assert.Equal(t, "walmart", result.Tags["safe_tag"])
 	assert.NotContains(t, result.Tags, "email_tag")
@@ -946,7 +946,7 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 		"Erick",
 		"erick@example.com",
 		"jane@example.com",
-		"/Users/erick",
+		"/Users/alice",
 		"cookies-wife.json",
 		"John",
 		"Doe",

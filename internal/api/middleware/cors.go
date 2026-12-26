@@ -44,15 +44,6 @@ type CORSConfig struct {
 	RequireSameSiteOrigin func(r *http.Request) bool
 }
 
-// DefaultCORSConfig returns sensible defaults for local development.
-func DefaultCORSConfig() CORSConfig {
-	return CORSConfig{
-		AllowedOrigins: DefaultAllowedOrigins(),
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
-	}
-}
-
 var originSchemePattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*$`)
 
 // NormalizeAllowedOrigins validates and canonicalizes configured CORS origins.

@@ -89,11 +89,12 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
     account_owners:
       wife: "Erick"
 `), 0600))
-	require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+	_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 		{Provider: "walmart", Owner: "jane@example.com"},
 		{Provider: "amazon", Account: "wife", Owner: "TypoName"},
 		{Provider: "amazon", Account: "default", Owner: "Erick"},
-	}))
+	})
+	require.NoError(t, err)
 
 	loaded := config.LoadOrEnv_WithPath(basePath)
 	discover := func(*config.Config) (targets.Discovery, error) {
@@ -140,7 +141,7 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 	assert.True(t, byTarget["amazon"].IsShared)
 	assert.Equal(t, SharedOwnerValue, byTarget["amazon"].ResolvedLabel)
 
-	// Set amazon:wife to Jane by email -> persists canonical value and updates ResolveOwner immediately.
+	// Set amazon:wife to Jane by email -> persists canonical value and updates ResolveTargetOwner immediately.
 	setRes, err := svc.Set(t.Context(), "amazon:wife", "JANE@example.com", staticHousehold(hh))
 	require.NoError(t, err)
 	assert.Equal(t, SetResult{
@@ -226,7 +227,8 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	legacySvc, err := NewService(legacyCfg, filepath.Join(dir, "legacy-owners.yaml"), nil)
 	require.NoError(t, err)
 	assert.Equal(t, SharedOwnerValue, legacySvc.ResolveTargetOwner("amazon", "wife", false))
-	assert.Equal(t, SharedOwnerValue, legacySvc.EffectiveConfig().ResolveOwner("amazon", ""))
+	eff := legacySvc.EffectiveConfig()
+	assert.Equal(t, SharedOwnerValue, eff.ResolveTargetOwner("amazon", config.ResolveDefaultAccount(eff, "amazon", ""), false))
 
 	// Discovery errors propagate from Targets/List.
 	discErr := errors.New("disk unreadable")
@@ -357,9 +359,9 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 	}
 
 	// Final YAML on disk must remain valid and preserve untouched amazon:personal.
-	diskCfg, err := config.Load(ownersPath)
-	require.NoError(t, err)
-	assert.Equal(t, "Erick", diskCfg.ResolveOwner("amazon", "personal"))
+	diskCfg := &config.Config{}
+	require.NoError(t, config.MergeOwnersFromFile(diskCfg, ownersPath))
+	assert.Equal(t, "Erick", diskCfg.ResolveTargetOwner("amazon", "personal", false))
 }
 
 func TestService_LegacyUnnamedAccountUsesDefaultKeyEvenWhenAccountNameSet(t *testing.T) {
@@ -576,13 +578,13 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 	readDone := make(chan string, 1)
 	go func() {
 		eff := svc.EffectiveConfig()
-		readDone <- eff.ResolveOwner("walmart", "")
+		readDone <- eff.ResolveTargetOwner("walmart", "", false)
 	}()
 	select {
 	case got := <-readDone:
 		assert.Equal(t, "Erick", got)
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("EffectiveConfig/ResolveOwner blocked while Set waited on external owners.yaml.lock")
+		t.Fatal("EffectiveConfig/ResolveTargetOwner blocked while Set waited on external owners.yaml.lock")
 	}
 
 	// Verify Set is still waiting on the external lock before releasing it.

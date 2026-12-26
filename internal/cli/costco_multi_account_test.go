@@ -158,7 +158,10 @@ func TestCostcoMultiAccount_ParallelDoctorTokenRefreshIsolation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "oauth2/v2.0/token") {
-			require.NoError(t, r.ParseForm())
+			if !assert.NoError(t, r.ParseForm()) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			assert.Equal(t, "rt-primary-old", r.Form.Get("refresh_token"))
 			refreshCalls.Add(1)
 			_ = json.NewEncoder(w).Encode(costcogo.TokenResponse{
@@ -394,9 +397,10 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		dir, err := connectadapter.CostcoDirForAccount("partner")
 		require.NoError(t, err)
 		assert.Equal(t, partnerDir, dir)
-		namedList, err := connectadapter.ListCostcoAccounts()
+		accounts, hasNamedDefault, err := connectadapter.DiscoverCostcoState()
 		require.NoError(t, err)
-		assert.Equal(t, []string{"default", "partner"}, namedList)
+		assert.True(t, hasNamedDefault)
+		assert.Equal(t, []string{"", "default", "partner"}, accounts)
 	})
 
 	t.Run("edge case 2: global COSTCO_EMAIL does not mark unconfigured named account as configured", func(t *testing.T) {

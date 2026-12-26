@@ -155,14 +155,6 @@ func TestCORS(t *testing.T) {
 	})
 }
 
-func TestDefaultCORSConfig(t *testing.T) {
-	cfg := middleware.DefaultCORSConfig()
-
-	assert.Contains(t, cfg.AllowedOrigins, "http://localhost:3000")
-	assert.Contains(t, cfg.AllowedMethods, "GET")
-	assert.Contains(t, cfg.AllowedHeaders, "Content-Type")
-}
-
 func TestCORS_StateChangingCrossOriginProtection(t *testing.T) {
 	cfg := middleware.CORSConfig{
 		AllowedOrigins: []string{"http://localhost:3000"},
@@ -478,7 +470,9 @@ func TestRecoverer(t *testing.T) {
 	t.Run("supports nil logger and Unwrap via http.ResponseController", func(t *testing.T) {
 		h := middleware.Logging(slog.Default())(middleware.Recoverer(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
-			require.NoError(t, rc.Flush())
+			if !assert.NoError(t, rc.Flush()) {
+				return
+			}
 			_, _ = w.Write([]byte("flushed"))
 		})))
 
@@ -494,7 +488,9 @@ func TestRecoverer(t *testing.T) {
 		logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
 		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			require.NoError(t, http.NewResponseController(w).Flush())
+			if !assert.NoError(t, http.NewResponseController(w).Flush()) {
+				return
+			}
 			panic("post-flush-panic")
 		}))
 

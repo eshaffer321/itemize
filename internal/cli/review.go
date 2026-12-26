@@ -40,12 +40,6 @@ func ValidateReviewFlags(flags SyncFlags, isTTY bool) error {
 	return nil
 }
 
-// StdinIsTerminal reports whether stdin is an interactive terminal;
-// term.IsTerminal rejects non-terminal character devices such as /dev/null.
-func StdinIsTerminal() bool {
-	return isReaderTerminal(os.Stdin)
-}
-
 func isReaderTerminal(r io.Reader) bool {
 	f, ok := r.(*os.File)
 	if !ok {
