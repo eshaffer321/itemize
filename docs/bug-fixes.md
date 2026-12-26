@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: CLI help overstated `-dry-run` isolation and `-order-id` support, and `walmart -order-id` failed late
+
+**Description** Top-level and shared provider help described `-dry-run` as `"Run without making changes"` even though dry runs persist dry-run state and category cache entries in local SQLite, and offered `-order-id` without noting that Walmart always rejects it and Costco supports warehouse receipt barcodes only. Passing `-order-id` to `itemize walmart` also ran config loading and Monarch preflight before failing at runtime with exit code `1` (including whitespace-only values).
+
+**Regression tests** `TestRouter_WalmartRejectsOrderIDEarly` (plain, whitespace-only, and JSON) and `TestHelpWording_DryRunAndOrderID` in `internal/cli/help_wording_test.go`, plus updated `internal/cli/router_test.go` and `internal/cli/sync_all_test.go`.
+
+**Fix** Rejected `providerName == "walmart" && flags.OrderID != ""` early in `runProvider` (`internal/cli/router.go`) with `ExitCodeUsage` (`2`) before loading config or running sync, and updated `-dry-run` and `-order-id` help/error wording across `usage.go`, `flags.go`, `sync_all.go`, and `docs/configuration.md`.
+
+**Reference** Branch `fix/cli-help-and-walmart-order-id`.
+
+---
+
 ### 2026-12-26: Target, Walmart, and Home Depot dropped failed detail fetches from `FetchResult.PartialErrors`
 
 **Description** Non-fatal per-order detail errors in Target (`internal/adapters/providers/target/provider.go`), Walmart (`internal/adapters/providers/walmart/provider.go`), and Home Depot (`internal/adapters/providers/homedepot/provider.go`) were logged and skipped without populating `FetchResult.PartialErrors`. Target and Walmart could return an apparently clean empty sync when every attempted detail failed, Walmart could swallow `context.Canceled`/`context.DeadlineExceeded` on the final order's `GetOrderWithGroup` call, and Home Depot hid failed purchases whenever at least one other purchase succeeded.

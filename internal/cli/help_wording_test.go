@@ -21,6 +21,7 @@ func TestRouter_WalmartRejectsOrderIDEarly(t *testing.T) {
 		json bool
 	}{
 		{name: "plain", args: []string{"walmart", "-order-id", "ORD-1"}},
+		{name: "whitespace-only", args: []string{"walmart", "-order-id", "   "}},
 		{name: "json", args: []string{"walmart", "-order-id", "ORD-1", "-json"}, json: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

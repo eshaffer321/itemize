@@ -735,7 +735,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.CookieFileSet && providerName != "amazon" && providerName != "homedepot" {
 		return failProviderMsg(ExitCodeUsage, "", "", "-cookie-file is only supported for the amazon and homedepot providers")
 	}
-	if providerName == "walmart" && strings.TrimSpace(flags.OrderID) != "" {
+	if providerName == "walmart" && flags.OrderID != "" {
 		return failProviderMsg(ExitCodeUsage, "", "", "-order-id is not supported for the walmart provider")
 	}
 	cfg := r.deps.LoadConfig()
