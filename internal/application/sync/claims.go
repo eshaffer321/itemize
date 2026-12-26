@@ -850,6 +850,7 @@ type expectedCharge struct {
 	amounts []float64   // one of these
 	dates   []time.Time // of the order and, if known, of the charge
 	sum     bool        // of the order's reported charges, which the bank may post as one
+	refund  bool        // refund credit expectation (satisfied once order owns an active refund row)
 }
 
 func (e expectedCharge) daysFrom(transaction *monarch.Transaction) int {
@@ -864,6 +865,15 @@ func (e expectedCharge) fits(transaction *monarch.Transaction) bool {
 	for _, amount := range e.amounts {
 		if math.Abs(amount+transaction.Amount) <= 0.011 {
 			return e.daysFrom(transaction) <= 5
+		}
+	}
+	return false
+}
+
+func (c *TransactionClaims) hasActiveRefund(orderID string) bool {
+	for txID := range c.refunds[orderID] {
+		if c.owners[txID][orderID] {
+			return true
 		}
 	}
 	return false
@@ -887,7 +897,13 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 				c.chargesUnknown[id] = true
 			}
 		}
-		expected = append(expected, c.charges[id]...)
+		skipRefund := c.hasActiveRefund(id)
+		for _, e := range c.charges[id] {
+			if skipRefund && e.refund {
+				continue
+			}
+			expected = append(expected, e)
+		}
 	}
 	for _, e := range c.unmatched {
 		if !c.synced[e.orderID] && !fetched[e.orderID] {
@@ -901,7 +917,7 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 // can differ from the order total. If they cannot be read, it returns the total
 // and false.
 func chargesOf(order providers.Order) ([]expectedCharge, bool) {
-	known, sum := true, -1 // the index of the sum in amounts
+	known, sum, refundIdx := true, -1, -1 // indices in amounts
 	amounts := [][]float64{{order.GetTotal()}}
 	if charged, ok := order.(interface{ GetFinalCharges() ([]float64, error) }); ok {
 		final, err := charged.GetFinalCharges()
@@ -940,6 +956,7 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 		refunds, refundErr := refunded.GetRefundCharges()
 		if refundErr == nil && len(refunds) == 1 {
 			if items, itemsErr := refunded.GetRefundItems(); itemsErr == nil && len(items) > 0 {
+				refundIdx = len(amounts)
 				amounts = append(amounts, []float64{-math.Abs(refunds[0])})
 			}
 		}
@@ -950,7 +967,7 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 	}
 	charges := make([]expectedCharge, len(amounts))
 	for i := range amounts {
-		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}, sum: i == sum}
+		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}, sum: i == sum, refund: i == refundIdx}
 		if i < len(chargeDates) && !chargeDates[i].IsZero() {
 			charges[i].dates = append(charges[i].dates, chargeDates[i])
 		}
