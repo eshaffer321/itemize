@@ -20,8 +20,9 @@ import (
 // recoveredSplit is a split that an unrecorded order's earlier run applied.
 type recoveredSplit struct {
 	startedSplit
-	snapshotTxnID string // differs from transaction.ID if a pending one has posted
-	transaction   *monarch.Transaction
+	snapshotTxnID   string // differs from transaction.ID if a pending one has posted
+	transaction     *monarch.Transaction
+	holdRefundCount int // non-zero for single-tx Walmart orders with inline refunds left unapplied
 }
 
 // findStartedSplit looks for a split that an earlier run started for an
@@ -43,8 +44,10 @@ type recoveredSplit struct {
 //     an error leaves such a record.
 //   - A single-transaction order with no unfinished merge and exactly one
 //     active matched snapshot. For Walmart, recovery only finalizes when
-//     GetRefundCharges is empty; orders with refund charges hold the split
-//     transaction rather than marking success and skipping inline refunds.
+//     GetRefundCharges is empty; orders with refund charges return
+//     holdRefundCount > 0 so recoverStartedSplit finishes pending metadata,
+//     reserves the transaction, and reports an error leaving the order
+//     unfinalized instead of silently skipping inline refunds.
 func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Order, stored *storage.ProcessingRecord, usedTransactionIDs map[string]bool) (*recoveredSplit, *monarch.Transaction, error) {
 	if o.reconciliationClient == nil {
 		return nil, nil, nil
@@ -122,13 +125,12 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 							return nil, nil, fmt.Errorf("check Walmart refund charges for split recovery: %w", refundErr)
 						}
 						if len(refunds) > 0 {
-							if o.logger != nil {
-								o.logger.Info("Holding single-transaction Walmart split instead of finalizing because order has refund charges",
-									"order_id", order.GetID(),
-									"transaction_id", transaction.ID,
-									"refund_count", len(refunds))
-							}
-							return nil, transaction, nil
+							return &recoveredSplit{
+								startedSplit:    split,
+								snapshotTxnID:   snapshot.TransactionID,
+								transaction:     transaction,
+								holdRefundCount: len(refunds),
+							}, nil, nil
 						}
 					}
 					return &recoveredSplit{startedSplit: split, snapshotTxnID: snapshot.TransactionID, transaction: transaction}, nil, nil

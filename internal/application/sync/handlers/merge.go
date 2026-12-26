@@ -146,7 +146,7 @@ func mergeCharges(ctx context.Context, c TransactionConsolidator, txns []*monarc
 		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{
 			Merged: result.ConsolidatedTransaction.ID, Undeleted: result.FailedDeletions, Total: total,
 			Amounts: chargeAmounts(txns, result.FailedDeletions),
-		}}
+		}, Err: result.DeleteErr}
 	}
 	return result.ConsolidatedTransaction, nil
 }

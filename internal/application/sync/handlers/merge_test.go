@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -58,6 +60,28 @@ func TestMergeCharges_PreMergeSnapshotErrorNotWrappedAsUnfinishedMerge(t *testin
 	assert.Nil(t, merged)
 	var unfinished *UnfinishedMergeError
 	assert.False(t, errors.As(err, &unfinished), "pre-write snapshot failure must not record an unfinished merge")
+}
+
+func TestMergeCharges_PropagatesDeleteErrWithFailedDeletions(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	deleteErr := fmt.Errorf("failed to delete 2 of 2 transactions: %w", clients.ErrMonarchAuth)
+	mc := &mockConsolidator{
+		result: &ConsolidationResult{
+			ConsolidatedTransaction: &monarch.Transaction{ID: "t50", Amount: -100},
+			FailedDeletions:         []string{"t30", "t20"},
+			DeleteErr:               deleteErr,
+		},
+	}
+
+	merged, err := mergeCharges(context.Background(), mc, txns, order, false)
+	assert.Nil(t, merged)
+	require.ErrorIs(t, err, clients.ErrMonarchAuth)
+	assert.True(t, clients.IsMonarchAuthError(err))
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, []string{"t30", "t20"}, unfinished.Undeleted)
+	assert.Equal(t, map[string]float64{"t30": -30, "t20": -20}, unfinished.Amounts)
 }
 
 // Review (#217): the merge's update landed (the merged transaction carries its

@@ -830,11 +830,16 @@ func TestConsolidator_WrapsRawMonarchAuthErrors(t *testing.T) {
 			t.Run("Transactions.Delete", func(t *testing.T) {
 				txSvc := &mockMonarchClient{deleteError: rawErr}
 				c := NewConsolidator(&monarch.Client{Transactions: txSvc}, reconciliationTestLogger(), nil, 0)
-				failed, err := c.deleteExtraTransactions(ctx, []*monarch.Transaction{{ID: "e1", Amount: -25}}, &mockOrder{id: "ORD-AUTH-DEL", total: 75}, false)
-				require.Error(t, err)
-				assert.Equal(t, []string{"e1"}, failed)
-				assert.ErrorIs(t, err, clients.ErrMonarchAuth)
-				assert.Equal(t, 1, txSvc.deleteCalled)
+				res, err := c.ConsolidateTransactions(ctx, []*monarch.Transaction{
+					{ID: "p1", Amount: -50},
+					{ID: "e1", Amount: -25},
+					{ID: "e2", Amount: -10},
+				}, &mockOrder{id: "ORD-AUTH-DEL", total: 85}, false)
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				assert.Equal(t, []string{"e1", "e2"}, res.FailedDeletions)
+				require.ErrorIs(t, res.DeleteErr, clients.ErrMonarchAuth)
+				assert.Equal(t, 1, txSvc.deleteCalled, "must stop issuing Delete calls after auth failure")
 			})
 		})
 	}
