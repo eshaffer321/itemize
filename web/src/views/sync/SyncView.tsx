@@ -682,6 +682,7 @@ export function SyncView() {
   let runsAbort: AbortController | undefined;
   let runsSeq = 0;
   let runsUserInFlight = false;
+  let runsRefreshPending = false;
   let activeJobsSnapshot: SyncJobResponse[] = [];
   let recentJobsSnapshot: SyncJobResponse[] = [];
   let selectedJobIdSnapshot: string | null = null;
@@ -1079,6 +1080,7 @@ export function SyncView() {
     trackRequest = true,
   ) {
     if (!trackRequest && runsUserInFlight) {
+      runsRefreshPending = true;
       return;
     }
 
@@ -1088,7 +1090,10 @@ export function SyncView() {
     const seq = ++runsSeq;
     runsUserInFlight = trackRequest;
 
-    const preserveError = !trackRequest && hasUnappliedRunsFilter() && runsError() !== null;
+    const preserveError =
+      !trackRequest &&
+      (hasUnappliedRunsFilter() || lastRunsRequest.offset !== runsOffsetSnapshot) &&
+      runsError() !== null;
     setRunsLoading(true);
     if (!preserveError) {
       setRunsError(null);
@@ -1122,6 +1127,7 @@ export function SyncView() {
         return;
       }
       if (isUnauthorizedError(err)) {
+        runsRefreshPending = false;
         stopPolling();
         setAuthError(err);
         return;
@@ -1132,7 +1138,12 @@ export function SyncView() {
     } finally {
       if (!disposed && seq === runsSeq) {
         runsUserInFlight = false;
-        setRunsLoading(false);
+        if (runsRefreshPending) {
+          runsRefreshPending = false;
+          void loadRuns(undefined, false);
+        } else {
+          setRunsLoading(false);
+        }
       }
     }
   }
