@@ -44,10 +44,12 @@ func (p *Provider) DisplayName() string { return "Target" }
 
 // FetchOrders lists in-store and online orders placed between opts.StartDate and opts.EndDate and,
 // with IncludeDetails, reads each one's items (an online order charged in parts gives one Order per
-// charge). A rejected login or a bot challenge fails the whole fetch; any other error on a single
-// order is logged and that order is left for the next run.
+// charge). A rejected login or bot challenge fails the whole fetch; a non-fatal detail error on a
+// single order is returned in PartialErrors alongside any usable orders, and fails fatally if every
+// attempted order failed with no usable orders remaining.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	var orders []providers.Order
+	var partialErrors []error
 	for _, purchaseType := range []string{targetgo.PurchaseStore, targetgo.PurchaseOnline} {
 		summaries, err := p.listSince(ctx, purchaseType, opts.StartDate)
 		if err != nil {
@@ -55,7 +57,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		}
 		for _, s := range summaries {
 			if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
-				return providers.FetchResult{Orders: orders}, nil
+				return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
 			}
 			if skip := p.skipReason(s, opts); skip != "" {
 				p.logger.Debug("skipping Target order", "order_id", s.ID(), "reason", skip)
@@ -70,7 +72,9 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				if fatal(err) {
 					return providers.FetchResult{}, err
 				}
-				p.logger.Error("failed to fetch Target order", "order_id", s.ID(), "error", err)
+				// Orchestrator logs each PartialErrors entry once at Error.
+				p.logger.Warn("failed to fetch Target order details; continuing with remaining orders", "order_id", s.ID(), "error", err)
+				partialErrors = append(partialErrors, fmt.Errorf("target order %s: %w", s.ID(), err))
 				continue
 			}
 			for _, order := range parts {
@@ -78,8 +82,11 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			}
 		}
 	}
+	if len(orders) == 0 && len(partialErrors) > 0 {
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Target order details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
 	p.logger.Info("fetched Target orders", "count", len(orders))
-	return providers.FetchResult{Orders: orders}, nil
+	return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
 }
 
 // laterCharge matches the id of a later charge of an online order charged in parts: <order number>-<n>.

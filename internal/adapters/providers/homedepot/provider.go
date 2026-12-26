@@ -130,6 +130,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	orders := make([]providers.Order, 0, len(summaries))
 	var skipped []string
+	var partialErrors []error
 	purchases := 0 // refunds must not hide that every purchase failed
 	seen := make(map[string]bool, len(summaries))
 	attempted := 0
@@ -161,6 +162,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				slog.String("origin", summary.OrderOrigin))
 			if !isRefund {
 				skipped = append(skipped, summaryRef(summary))
+				partialErrors = append(partialErrors, fmt.Errorf("home depot order %s: incomplete order identity", summaryRef(summary)))
 			}
 			continue
 		}
@@ -188,6 +190,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				slog.String("error", err.Error()))
 			if !isRefund {
 				skipped = append(skipped, summaryRef(summary))
+				partialErrors = append(partialErrors, fmt.Errorf("home depot order %s: %w", summaryRef(summary), err))
 			}
 			continue
 		}
@@ -216,6 +219,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		if len(order.GetItems()) == 0 {
 			p.logger.Warn("home depot order details have no items, skipping", slog.String("order_ref", id))
 			skipped = append(skipped, id)
+			partialErrors = append(partialErrors, fmt.Errorf("home depot order %s: order details contained no items", id))
 			continue
 		}
 		seen[id] = true
@@ -240,12 +244,12 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			slog.Int("fetched", len(orders)),
 			slog.Any("order_refs", skipped))
 		if purchases == 0 {
-			return providers.FetchResult{}, fmt.Errorf("failed to fetch any home depot order details (%d skipped)", len(skipped))
+			return providers.FetchResult{}, fmt.Errorf("failed to fetch any home depot order details (%d skipped): %w", len(skipped), errors.Join(partialErrors...))
 		}
 	}
 
 	p.logger.Info("fetched orders", slog.Int("total", len(orders)))
-	return providers.FetchResult{Orders: orders}, nil
+	return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
 }
 
 // getOrderWithRetry fetches one order's details, retrying rate-limited

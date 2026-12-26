@@ -180,14 +180,48 @@ func TestFetchOrdersPaging(t *testing.T) {
 }
 
 func TestFetchOrdersErrors(t *testing.T) {
-	t.Run("one bad order is skipped", func(t *testing.T) {
+	t.Run("one bad order is skipped with partial error", func(t *testing.T) {
 		api := fixtureAPI(t)
-		api.detailErr = map[string]error{"6032-2290-0172-8918": errors.New("target: HTTP 500")}
+		cause := errors.New("target: HTTP 500")
+		api.detailErr = map[string]error{"6032-2290-0172-8918": cause}
 		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
-		orders := fetchResult.Orders
 		require.NoError(t, err)
-		require.Len(t, orders, 1)
-		assert.Equal(t, "912002749053897", orders[0].GetID())
+		require.Len(t, fetchResult.Orders, 1)
+		assert.Equal(t, "912002749053897", fetchResult.Orders[0].GetID())
+		require.Len(t, fetchResult.PartialErrors, 1)
+		assert.ErrorIs(t, fetchResult.PartialErrors[0], cause)
+	})
+
+	t.Run("all attempted orders failing returns fatal error", func(t *testing.T) {
+		api := fixtureAPI(t)
+		cause := errors.New("target: HTTP 500")
+		api.detailErr = map[string]error{
+			"6032-2290-0172-8918": cause,
+			"912002749053897":     cause,
+		}
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, cause)
+		assert.Empty(t, fetchResult.Orders)
+		assert.Empty(t, fetchResult.PartialErrors)
+	})
+
+	t.Run("max orders early return preserves accumulated partial errors", func(t *testing.T) {
+		api := fixtureAPI(t)
+		extra := api.history[targetgo.PurchaseOnline][0].Orders[0]
+		extra.OrderNumber = "912002749999999"
+		api.history[targetgo.PurchaseOnline][0].Orders = append(api.history[targetgo.PurchaseOnline][0].Orders, extra)
+		cause := errors.New("target: HTTP 500")
+		api.detailErr = map[string]error{"6032-2290-0172-8918": cause}
+		opts := window
+		opts.MaxOrders = 1
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, fetchResult.Orders, 1)
+		assert.Equal(t, "912002749053897", fetchResult.Orders[0].GetID())
+		assert.NotContains(t, api.calls, "online 912002749999999", "must return early once MaxOrders is reached")
+		require.Len(t, fetchResult.PartialErrors, 1)
+		assert.ErrorIs(t, fetchResult.PartialErrors[0], cause)
 	})
 
 	for _, fatalErr := range []error{targetgo.ErrNotAuthenticated, targetgo.ErrBlocked} {
@@ -316,11 +350,12 @@ func TestOrderChargedInParts(t *testing.T) {
 
 	t.Run("an unreadable invoice fails the order", func(t *testing.T) {
 		api := splitAPI(t)
-		api.detailErr = map[string]error{"2002": errors.New("target: HTTP 500")}
+		cause := errors.New("target: HTTP 500")
+		api.detailErr = map[string]error{"2002": cause}
 		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
-		orders := fetchResult.Orders
-		require.NoError(t, err)
-		assert.Empty(t, orders, "neither charge is synced until both can be read")
+		require.Error(t, err, "sole order failing must fail fatally")
+		assert.ErrorIs(t, err, cause)
+		assert.Empty(t, fetchResult.Orders, "neither charge is synced until both can be read")
 
 		api.detailErr = map[string]error{"2002": fmt.Errorf("%w (HTTP 401)", targetgo.ErrNotAuthenticated)}
 		_, err = NewProvider(api, nil).FetchOrders(context.Background(), window)
@@ -380,10 +415,11 @@ func TestItemWithoutName(t *testing.T) {
 		api.store[receipt].OrderLines[1].Item = unnamed
 		p := NewProvider(api, nil)
 		fetchResult, err := p.FetchOrders(context.Background(), window)
-		orders := fetchResult.Orders
 		require.NoError(t, err)
-		require.Len(t, orders, 1)
-		assert.Equal(t, "912002749053897", orders[0].GetID())
+		require.Len(t, fetchResult.Orders, 1)
+		assert.Equal(t, "912002749053897", fetchResult.Orders[0].GetID())
+		require.Len(t, fetchResult.PartialErrors, 1)
+		assert.ErrorContains(t, fetchResult.PartialErrors[0], "item 54191097 ($12.00) came without a name")
 
 		_, err = p.GetOrderDetails(context.Background(), receipt)
 		assert.ErrorContains(t, err, "item 54191097 ($12.00) came without a name")

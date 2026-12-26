@@ -187,9 +187,11 @@ func TestProvider_FetchOrders_SkipsFailedDetail(t *testing.T) {
 	p := newTestProvider(m)
 
 	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
-	orders := fetchResult.Orders
 	require.NoError(t, err)
-	assert.Len(t, orders, 2, "the failed order should be skipped, not fatal")
+	assert.Len(t, fetchResult.Orders, 2, "the failed order should be skipped, not fatal")
+	require.Len(t, fetchResult.PartialErrors, 1, "the failed detail must be surfaced as a partial error")
+	assert.ErrorContains(t, fetchResult.PartialErrors[0], "BAD")
+	assert.NotContains(t, fetchResult.PartialErrors[0].Error(), "detail failed", "partial errors must stay sanitized")
 }
 
 func TestProvider_FetchOrders_ContextCancelled(t *testing.T) {

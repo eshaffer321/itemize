@@ -60,10 +60,12 @@ type FetchOptions struct {
 // FetchResult is what a provider returns from FetchOrders.
 //
 // A non-nil error from FetchOrders still means "no usable orders". PartialErrors
-// is non-empty only when at least one source failed and at least one succeeded:
-// the run processes Orders but must still surface the failure and exit non-zero.
-// Each partial error wraps its cause with %w so error classification (for
-// example errors.Is against an auth sentinel) keeps working.
+// is non-empty when at least one source or per-order detail lookup failed and at
+// least one usable order was fetched: the run processes Orders but must still
+// surface the failure and exit non-zero. If every attempted lookup failed and no
+// usable orders remain, return a non-nil error instead. Each partial error wraps
+// its cause with %w so error classification (for example errors.Is against an
+// auth sentinel) keeps working.
 type FetchResult struct {
 	Orders        []Order
 	PartialErrors []error
