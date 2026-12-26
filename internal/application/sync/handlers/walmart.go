@@ -15,6 +15,22 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+const skipUnmatchedRefundsContextKey walmartContextKey = "walmart_skip_unmatched_refunds"
+
+// WithSkipUnmatchedRefunds suppresses refund processing when a Walmart order's
+// purchase is unmatched (for example, orders dismissed as unmatched).
+func WithSkipUnmatchedRefunds(ctx context.Context, skip bool) context.Context {
+	if !skip {
+		return ctx
+	}
+	return context.WithValue(ctx, skipUnmatchedRefundsContextKey, true)
+}
+
+func skipUnmatchedRefundsFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(skipUnmatchedRefundsContextKey).(bool)
+	return v
+}
+
 // WalmartOrder extends providers.Order with Walmart-specific methods
 type WalmartOrder interface {
 	providers.Order
@@ -125,6 +141,13 @@ func (h *WalmartHandler) ProcessOrder(
 					"refunds", refundCharges)
 				return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 			}
+			h.logger.Info("Order paid entirely with gift cards/points — no bank transaction to match",
+				"order_id", order.GetID(),
+				"order_total", order.GetTotal())
+			return &ProcessResult{
+				Skipped:    true,
+				SkipReason: "paid entirely with gift cards/points",
+			}, nil
 		}
 		// For other ledger errors, fall through to regular matching using order total
 		h.logger.Warn("Failed to get ledger charges, falling back to order total",
@@ -161,6 +184,9 @@ func (h *WalmartHandler) ProcessOrder(
 		// recorded merge while a leftover is still counted twice.
 		return result, nil
 	}
+	if !result.Processed && result.Skipped && skipUnmatchedRefundsFrom(ctx) {
+		return result, nil
+	}
 
 	refundCharges, refundErr := h.getRefundCharges(order)
 	if refundErr != nil {
@@ -178,7 +204,7 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 
-	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, !result.Processed, dryRun)
 	if len(refundResults) > 0 {
 		result.Refunds = refundResults
 	}
@@ -202,13 +228,6 @@ func (h *WalmartHandler) ProcessOrder(
 			return result, nil
 		}
 		return h.handleMixedOrderRefundError(order, result, refundErr)
-	}
-	if result.Skipped && len(refundResults) > 0 {
-		result.Skipped = false
-		result.SkipReason = ""
-		result.Processed = true
-		copyPrimaryRefundToResult(result, refundResults[0])
-		result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 	}
 	return result, nil
 }

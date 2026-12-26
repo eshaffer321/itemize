@@ -173,16 +173,41 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		}
 	}
 
+	summaryLine := fmt.Sprintf("- %d indistinguishable Amazon refunds of $%.2f issued %s", len(refunds), bankAmount, issuedDate)
+	returnedLines := make([]string, len(refunds))
+	for i, refund := range refunds {
+		record := refund.Record()
+		returnedLines[i] = fmt.Sprintf("- Returned: %s (ASIN %s)", record.Items[0].Name, record.Items[0].ASIN)
+	}
+
 	candidates := make([]*monarch.Transaction, 0, len(refunds))
-	for _, tx := range eligibleAmazonRefundTransactions(monarchTxns) {
+	appliedCandidates := make([]*monarch.Transaction, 0)
+	for _, tx := range monarchTxns {
+		if tx == nil || tx.Pending || tx.Amount <= 0 || tx.HasSplits {
+			continue
+		}
 		if usedTxnIDs[tx.ID] || math.Abs(tx.Amount-bankAmount) > 0.011 || tx.Date.Format("2006-01-02") != issuedDate {
 			continue
 		}
-		candidates = append(candidates, tx)
+		if tx.Category == nil || strings.EqualFold(normalizedCategoryName(tx.Category.Name), temporaryAmazonCategory) {
+			candidates = append(candidates, tx)
+			continue
+		}
+		if matchesAppliedRefundGroup(tx.Notes, summaryLine, returnedLines) {
+			appliedCandidates = append(appliedCandidates, tx)
+		}
 	}
-	if len(candidates) != len(refunds) {
-		return nil, fmt.Sprintf("refund group has %d Amazon records but %d exact temporary credits", len(refunds), len(candidates)), nil
+	totalCandidates := len(candidates) + len(appliedCandidates)
+	if totalCandidates != len(refunds) {
+		if len(appliedCandidates) == 0 {
+			return nil, fmt.Sprintf("refund group has %d Amazon records but %d exact temporary credits", len(refunds), len(candidates)), nil
+		}
+		return nil, fmt.Sprintf("refund group has %d Amazon records but %d matching credits (%d temporary, %d already applied)", len(refunds), totalCandidates, len(candidates), len(appliedCandidates)), nil
 	}
+	allCandidates := make([]*monarch.Transaction, 0, totalCandidates)
+	allCandidates = append(allCandidates, appliedCandidates...)
+	allCandidates = append(allCandidates, candidates...)
+	candidates = allCandidates
 
 	perRefundCats := make([][]categorizer.ItemCategorization, len(refunds))
 	perRefundItems := make([][]categorizer.Item, len(refunds))
@@ -295,14 +320,8 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		}
 	}
 
-	noteLines := []string{
-		fmt.Sprintf("%s:", categoryName),
-		fmt.Sprintf("- %d indistinguishable Amazon refunds of $%.2f issued %s", len(refunds), bankAmount, issuedDate),
-	}
-	for _, refund := range refunds {
-		record := refund.Record()
-		noteLines = append(noteLines, fmt.Sprintf("- Returned: %s (ASIN %s)", record.Items[0].Name, record.Items[0].ASIN))
-	}
+	noteLines := []string{fmt.Sprintf("%s:", categoryName), summaryLine}
+	noteLines = append(noteLines, returnedLines...)
 	noteLines = append(noteLines, "- Amazon identifies the return group; the bank feed does not identify the individual credit-to-item mapping.")
 	if h.splitter.IncludeOrderLinks() {
 		if refs := collectOrderReferences(refunds); len(refs) > 0 {
@@ -317,17 +336,26 @@ func (h *AmazonHandler) ProcessRefundGroup(
 	}
 	groupNeedsReview := ShouldReviewOrder(groupCats, true, h.syncMeta)
 
+	appliedSet := make(map[string]bool, len(appliedCandidates))
+	for _, tx := range appliedCandidates {
+		appliedSet[tx.ID] = true
+	}
+	// Require snapshot only before the first Monarch write for this group.
+	wroteAny := len(appliedCandidates) > 0
+
 	results := make([]*ProcessResult, 0, len(candidates))
 	for i, transaction := range candidates {
-		if !dryRun {
+		alreadyApplied := appliedSet[transaction.ID] && transaction.Category != nil && transaction.Category.ID == categoryID && transaction.Notes == notes
+		if !dryRun && !alreadyApplied {
 			meta := h.syncMeta
-			meta.RequireSnapshot = i == 0
+			meta.RequireSnapshot = !wroteAny
 			if err := ApplySingleTransaction(ctx, h.monarch, transaction, &monarch.UpdateTransactionParams{
 				CategoryID: &categoryID,
 				Notes:      &notes,
 			}, groupNeedsReview, meta, h.logger, "amazon-refund-group"); err != nil {
 				return results, "", fmt.Errorf("amazon refund group transaction update failed: %w", err)
 			}
+			wroteAny = true
 		}
 		usedTxnIDs[transaction.ID] = true
 		var rev *ReviewOutcome
@@ -385,6 +413,18 @@ func eligibleAmazonRefundTransactions(monarchTxns []*monarch.Transaction) []*mon
 		eligible = append(eligible, tx)
 	}
 	return eligible
+}
+
+func matchesAppliedRefundGroup(notes, summaryLine string, returnedLines []string) bool {
+	if !strings.Contains(notes, summaryLine) {
+		return false
+	}
+	for _, line := range returnedLines {
+		if !strings.Contains(notes, line) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizedCategoryName(name string) string {

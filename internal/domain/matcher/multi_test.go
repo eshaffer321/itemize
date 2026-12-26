@@ -541,3 +541,110 @@ func TestMatcher_FindMultipleMatchesWithDates_OneCentFloatPrecisionTolerance(t *
 	require.True(t, result.AllFound)
 	assert.Equal(t, "tx-99c", result.Matches[0].Transaction.ID)
 }
+
+func TestMatcher_FindMultipleMatchesWithDates_NilAndZeroDates(t *testing.T) {
+	m := NewMatcher(Config{AmountTolerance: 0.01, DateTolerance: 5})
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+
+	t.Run("skips nil and zero-date transactions safely", func(t *testing.T) {
+		order := &mockOrder{id: "nil-and-zero", date: orderDate, total: 50.00}
+		txns := []*monarch.Transaction{
+			nil,
+			{ID: "zero-date", Amount: -50.00},
+			{ID: "valid", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+		}
+		res, err := m.FindMultipleMatchesWithDates(order, txns, map[string]bool{}, []float64{50.00}, []time.Time{orderDate})
+		require.NoError(t, err)
+		require.True(t, res.AllFound)
+		assert.Equal(t, "valid", res.Matches[0].Transaction.ID)
+	})
+
+	t.Run("zero orderDate matches using chargeDate when set", func(t *testing.T) {
+		order := &mockOrder{id: "zero-order", total: 50.00}
+		chargeDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+		txns := []*monarch.Transaction{
+			{ID: "far", Amount: -50.00, Date: monarch.Date{Time: time.Time{}.AddDate(0, 0, 1)}},
+			{ID: "near-charge", Amount: -50.00, Date: monarch.Date{Time: chargeDate.AddDate(0, 0, 1)}},
+		}
+		res, err := m.FindMultipleMatchesWithDates(order, txns, map[string]bool{}, []float64{50.00}, []time.Time{chargeDate})
+		require.NoError(t, err)
+		require.True(t, res.AllFound)
+		assert.Equal(t, "near-charge", res.Matches[0].Transaction.ID)
+		assert.Equal(t, 1.0, res.Matches[0].DateDiff)
+	})
+
+	t.Run("zero orderDate and zero chargeDate leaves charge unmatched", func(t *testing.T) {
+		order := &mockOrder{id: "both-zero", total: 50.00}
+		txns := []*monarch.Transaction{
+			{ID: "any-tx", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+		}
+		res, err := m.FindMultipleMatchesWithDates(order, txns, map[string]bool{}, []float64{50.00}, nil)
+		require.NoError(t, err)
+		assert.False(t, res.AllFound)
+		assert.Nil(t, res.Matches[0])
+	})
+
+	t.Run("deduplicates distinct transaction pointers sharing the same ID", func(t *testing.T) {
+		order := &mockOrder{id: "dup-id", date: orderDate, total: 100.00}
+		txns := []*monarch.Transaction{
+			{ID: "same-id", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "same-id", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+		}
+		res, err := m.FindMultipleMatchesWithDates(order, txns, map[string]bool{}, []float64{50.00, 50.00}, []time.Time{orderDate, orderDate})
+		require.NoError(t, err)
+		assert.False(t, res.AllFound, "two pointers with the same transaction ID must not match two charges")
+		assert.NotNil(t, res.Matches[0])
+		assert.Nil(t, res.Matches[1])
+	})
+}
+
+func TestMatcher_FindMultipleMatchesWithDates_BipartiteReversesGreedyStarvation(t *testing.T) {
+	m := NewMatcher(Config{AmountTolerance: 0.01, DateTolerance: 5})
+	orderDate := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "greedy-starve", date: orderDate, total: 100.00}
+
+	t.Run("matches both charges instead of starving second charge", func(t *testing.T) {
+		// Charge 0 (d+5) prefers txA (d+5, diff 0) over txB (d+6, diff 1).
+		// Charge 1 (d+0) can only match txA (d+5, orderDiff=5, chargeDiff=5);
+		// txB (d+6) is outside tolerance for both orderDate and charge 1.
+		// Greedy leaves Charge 1 unmatched; maximum-cardinality matching assigns 0->txB, 1->txA.
+		txA := &monarch.Transaction{ID: "txA", Amount: -50.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 5)}}
+		txB := &monarch.Transaction{ID: "txB", Amount: -50.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 6)}}
+
+		res, err := m.FindMultipleMatchesWithDates(
+			order,
+			[]*monarch.Transaction{txA, txB},
+			map[string]bool{},
+			[]float64{50.00, 50.00},
+			[]time.Time{orderDate.AddDate(0, 0, 5), orderDate},
+		)
+		require.NoError(t, err)
+		require.True(t, res.AllFound)
+		assert.Equal(t, "txB", res.Matches[0].Transaction.ID)
+		assert.Equal(t, 1.0, res.Matches[0].DateDiff)
+		assert.Equal(t, "txA", res.Matches[1].Transaction.ID)
+		assert.Equal(t, 5.0, res.Matches[1].DateDiff)
+	})
+
+	t.Run("minimizes total date diff across equal-cardinality assignments", func(t *testing.T) {
+		// Charge 0 (d+2): tx0 (d+0, diff 2) vs tx1 (d+5, diff 3).
+		// Charge 1 (d+1): tx0 (d+0, diff 1) vs tx1 (d+5, diff 4).
+		// Greedy takes 0->tx0 (2), 1->tx1 (4) = total 6;
+		// min-cost matching takes 0->tx1 (3), 1->tx0 (1) = total 4.
+		tx0 := &monarch.Transaction{ID: "tx0", Amount: -50.00, Date: monarch.Date{Time: orderDate}}
+		tx1 := &monarch.Transaction{ID: "tx1", Amount: -50.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 5)}}
+
+		res, err := m.FindMultipleMatchesWithDates(
+			order,
+			[]*monarch.Transaction{tx0, tx1},
+			map[string]bool{},
+			[]float64{50.00, 50.00},
+			[]time.Time{orderDate.AddDate(0, 0, 2), orderDate.AddDate(0, 0, 1)},
+		)
+		require.NoError(t, err)
+		require.True(t, res.AllFound)
+		assert.Equal(t, "tx1", res.Matches[0].Transaction.ID)
+		assert.Equal(t, "tx0", res.Matches[1].Transaction.ID)
+		assert.Equal(t, 4.0, res.Matches[0].DateDiff+res.Matches[1].DateDiff)
+	})
+}

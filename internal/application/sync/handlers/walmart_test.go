@@ -1924,3 +1924,46 @@ func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
 		assert.True(t, res.Processed)
 	})
 }
+
+func TestWalmartHandler_ProcessOrder_GiftCardOnly_PermanentSkip(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "unwrapped sentinel", err: walmartprovider.ErrNoPositiveCharges},
+		{name: "wrapped sentinel", err: fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", walmartprovider.ErrNoPositiveCharges)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+			monarchClient := &walmartTestMonarch{}
+			handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
+
+			orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+			order := &walmartTestOrder{
+				id:         "ORDER-GIFT-CARD",
+				date:       orderDate,
+				total:      25.00,
+				subtotal:   25.00,
+				items:      []providers.OrderItem{&walmartTestItem{name: "Dish Soap", price: 25.00, quantity: 1}},
+				chargesErr: tt.err,
+			}
+			// An unrelated bank debit of the exact same amount must never be claimed.
+			txns := []*monarch.Transaction{
+				{ID: "unrelated-txn", Amount: -25.00, Date: walmartToMonarchDate(orderDate)},
+			}
+			usedTxnIDs := make(map[string]bool)
+
+			result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, false)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.Processed)
+			assert.True(t, result.Skipped)
+			assert.Equal(t, "paid entirely with gift cards/points", result.SkipReason)
+			assert.Empty(t, usedTxnIDs)
+			assert.Zero(t, monarchClient.updateCount)
+			assert.Empty(t, splitter.calls)
+		})
+	}
+}

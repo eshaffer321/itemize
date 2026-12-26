@@ -144,6 +144,7 @@ type mockMonarch struct {
 	updateCalled       bool
 	updateSplitsCalled bool
 	updateErr          error
+	errByTxnID         map[string]error
 	updateSplitsErr    error
 	getSplitsErr       error
 	setTagsErr         error
@@ -161,6 +162,9 @@ func (m *mockMonarch) UpdateTransaction(ctx context.Context, id string, params *
 	m.updatedParams = params
 	m.updatedIDs = append(m.updatedIDs, id)
 	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
+	if err := m.errByTxnID[id]; err != nil {
+		return err
+	}
 	return m.updateErr
 }
 
@@ -2077,4 +2081,46 @@ func TestNewAmazonHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
 	assert.Equal(t, "no matching transaction found", res.SkipReason)
 	assert.Nil(t, res.Transaction)
 	assert.Equal(t, 42.10, res.ExpectedAmount)
+}
+
+func TestAmazonHandler_ProcessRefundGroup_PartialFailureRetry(t *testing.T) {
+	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
+	first := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+		OrderID: "112-1111111-2222222", RMAID: "Dretry1", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+		Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUPONE", Name: "Cup One", Price: 13.59}},
+	})
+	second := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+		OrderID: "112-1111111-2222222", RMAID: "Dretry2", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+		Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUPTWO", Name: "Cup Two", Price: 13.59}},
+	})
+	tempCat := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	kidCat := &monarch.TransactionCategory{ID: "kid-needs", Name: "Kid Needs"}
+	tx1 := &monarch.Transaction{ID: "refund-1", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat}
+	tx2 := &monarch.Transaction{ID: "refund-2", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: tempCat}
+	sp := &mockSplitter{
+		categoryIDByOrder: map[string]string{first.GetID(): "kid-needs", second.GetID(): "kid-needs"},
+		notesByOrder: map[string]string{
+			first.GetID():  "Kid Needs:\n- Cup One",
+			second.GetID(): "Kid Needs:\n- Cup Two",
+		},
+	}
+	mc := &mockMonarch{errByTxnID: map[string]error{"refund-2": errors.New("monarch 502")}}
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, sp, mc, nil)
+
+	res1, skip1, err1 := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{first, second}, []*monarch.Transaction{tx1, tx2}, map[string]bool{}, nil, nil, false)
+	require.Error(t, err1)
+	assert.Empty(t, skip1)
+	require.Len(t, res1, 1)
+
+	// Reflect Monarch state after credit 1 succeeded and credit 2 failed.
+	tx1.Category = kidCat
+	tx1.Notes = res1[0].MonarchNotes
+	mc.errByTxnID = nil
+	mc.updatedIDs = nil
+
+	res2, skip2, err2 := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{first, second}, []*monarch.Transaction{tx1, tx2}, map[string]bool{}, nil, nil, false)
+	require.NoError(t, err2)
+	assert.Empty(t, skip2)
+	require.Len(t, res2, 2)
+	assert.Equal(t, []string{"refund-2"}, mc.updatedIDs, "already-applied credit 1 must not be rewritten")
 }

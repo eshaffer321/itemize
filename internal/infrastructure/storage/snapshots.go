@@ -423,6 +423,12 @@ func (s *Storage) MarkSnapshotsReverted(orderID string) error {
 // transaction associations as superseded. It removes a resolved unmatched entry, so
 // that the order can be listed as unmatched again.
 func (s *Storage) MarkOrderReverted(orderID, note string) error {
+	return s.MarkOrderRevertedPreservingSnapshots(orderID, note, nil)
+}
+
+// MarkOrderRevertedPreservingSnapshots marks an order as reverted like
+// MarkOrderReverted while leaving active snapshots for keepTxnIDs un-reverted.
+func (s *Storage) MarkOrderRevertedPreservingSnapshots(orderID, note string, keepTxnIDs []string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -538,12 +544,40 @@ func (s *Storage) MarkOrderReverted(orderID, note string) error {
 		return err
 	}
 
-	if _, err := tx.Exec(`
-		UPDATE transaction_snapshots
-		SET reverted_at = ?
-		WHERE order_id = ? AND reverted_at IS NULL
-	`, now, orderID); err != nil {
-		return err
+	var keep []string
+	seen := make(map[string]bool, len(keepTxnIDs))
+	for _, raw := range keepTxnIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		keep = append(keep, id)
+	}
+	if len(keep) == 0 {
+		if _, err := tx.Exec(`
+			UPDATE transaction_snapshots
+			SET reverted_at = ?
+			WHERE order_id = ? AND reverted_at IS NULL
+		`, now, orderID); err != nil {
+			return err
+		}
+	} else {
+		placeholders := make([]string, len(keep))
+		args := make([]any, 0, 2+len(keep))
+		args = append(args, now, orderID)
+		for i, id := range keep {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		query := fmt.Sprintf(`
+			UPDATE transaction_snapshots
+			SET reverted_at = ?
+			WHERE order_id = ? AND reverted_at IS NULL AND transaction_id NOT IN (%s)
+		`, strings.Join(placeholders, ", "))
+		if _, err := tx.Exec(query, args...); err != nil {
+			return err
+		}
 	}
 
 	if _, err := tx.Exec(supersedeOrderTransactions, orderID); err != nil {
