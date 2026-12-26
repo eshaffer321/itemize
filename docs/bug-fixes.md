@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: SQLite `DELETE` + `BEGIN DEFERRED` deadlocks and non-atomic record/claim writes
+
+**Description** (1) `NewStorage` opened SQLite in default `DELETE` journal mode with `BEGIN DEFERRED` transactions, so concurrent pooled read-then-write transactions (`SaveLedger`, `SaveTransactionSnapshot`, `RetargetTransactionSnapshot`, `MarkOrderReverted`) hit immediate `SQLITE_BUSY` upgrade deadlocks without waiting for `busy_timeout`. (2) `recordSuccessWithResult` (`recording.go`) and `finishRecoveredSplit` (`split_recovery.go`) saved `processing_records` and replaced `order_transactions` in separate transactions, leaving `processing_records` and `TransactionClaims()` drifted if replacing `order_transactions` failed.
+
+**Regression tests** `TestNewStorage_EnablesWALAndImmediateTransactions` and `TestStorage_ConcurrentReadThenWriteNoSQLiteBusy` in `internal/infrastructure/storage/concurrency_test.go`; `TestSaveRecordWithTransactions_AtomicRollbackAndRefundPreservation` in `internal/infrastructure/storage/claims_test.go`; `TestRecordSuccessWithResult_RollsBackRecordWhenOrderTransactionsFail` and `TestFinishRecoveredSplit_RollsBackRecordWhenOrderTransactionsFail` in `internal/application/sync/atomicity_test.go`; updated `TestClaims_FailedRowsKeepEarlierTransactions` and `TestLedgerSaveError_FinishRecoveredSplitReplaceOrderTransactionsFails`.
+
+**Fix** Enabled `_pragma=journal_mode(WAL)` and `_txlock=immediate` in `NewStorage` (leaving read-only `BeginTx` transactions deferred and `:memory:` databases clean). Added `SaveRecordWithTransactions` to `storage.OrderRepository` (`Storage` and `MockRepository`) reusing shared `saveRecordTx` and `replaceOrderTransactionsTx` helpers, and switched both `recordSuccessWithResult` (non-dry-run with `result != nil`) and `finishRecoveredSplit` to commit records, attempts, and `order_transactions` in one transaction while clearing `claims.unsaved` on recovery success.
+
+**Reference** Branch `fix/sqlite-atomicity-and-wal-concurrency`.
+
+---
+
 ### 2026-12-26: API server cross-site guard gap on `/api/transactions`, undecoded refund path IDs, Walmart `order_id` validation drift, and nil-repo 500s
 
 **Description** Four HTTP API and service bugs existed: (1) `requiresSameSiteAdmission` in `internal/api/server.go` omitted `GET /api/transactions` and `GET /api/transactions/{id}`, letting cross-site `Origin` or `Sec-Fetch-Site: cross-site` requests invoke live Monarch calls; (2) `OrdersHandler.Get`, `LedgersHandler.GetByOrderID`, `LedgersHandler.GetHistoryByOrderID`, and `TransactionsHandler.Get` read raw `chi.URLParam` instead of `decodePathParam`, so percent-encoded IDs (such as `homedepot-refund%3AWN123456`) missed or returned empty results and malformed `%ZZ` escapes were not rejected with `400`; (3) `SyncService.StartSync` neither trimmed `req.OrderID` nor rejected Walmart requests carrying `order_id` (including whitespace-only, matching CLI `#380`) or whitespace-only `order_id` values on any provider (which would otherwise widen into a full sync); and (4) legacy read handlers (`orders`, `items`, `runs`, `stats`, `ledgers`) dereferenced a nil `h.repo` and recovered as `500` instead of returning `503`.

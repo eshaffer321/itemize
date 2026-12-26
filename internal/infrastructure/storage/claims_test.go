@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -191,4 +192,91 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, kept, entry != nil, orderID)
 	}
+}
+
+func TestSaveRecordWithTransactions_AtomicRollbackAndRefundPreservation(t *testing.T) {
+	t.Run("sqlite rolls back record and attempts when order_transactions fails", func(t *testing.T) {
+		testenv.Isolate(t)
+		store, err := NewStorage(filepath.Join(t.TempDir(), "atomic.db"))
+		require.NoError(t, err)
+		defer func() { _ = store.Close() }()
+
+		runID, err := store.StartSyncRun("Amazon", 30, false)
+		require.NoError(t, err)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		// Seed an initial synced record with a matched charge and a refund credit.
+		require.NoError(t, store.SaveRecordWithTransactions(&ProcessingRecord{
+			RunID: runID, OrderID: "ORD-1", Provider: "Amazon", Status: "success",
+			TransactionID: "TX-1", OrderDate: now, ProcessedAt: now,
+		}, []OrderTransaction{
+			{RunID: runID, OrderID: "ORD-1", TransactionID: "TX-1", Role: "matched"},
+			{RunID: runID, OrderID: "ORD-1", TransactionID: "CR-1", Role: OrderTransactionRoleRefund},
+		}))
+		assert.Equal(t, []string{"TX-1", "CR-1/refund"}, claimedBy(t, store, "ORD-1"))
+
+		// Force order_transactions insert failure inside SQLite.
+		_, err = store.db.Exec(`
+			CREATE TRIGGER fail_ot_insert
+			BEFORE INSERT ON order_transactions
+			BEGIN
+				SELECT RAISE(ABORT, 'ot insert boom');
+			END;
+		`)
+		require.NoError(t, err)
+
+		err = store.SaveRecordWithTransactions(&ProcessingRecord{
+			RunID: runID, OrderID: "ORD-1", Provider: "Amazon", Status: "success",
+			TransactionID: "TX-2", OrderDate: now, ProcessedAt: now,
+		}, []OrderTransaction{
+			{RunID: runID, OrderID: "ORD-1", TransactionID: "TX-2", Role: "matched"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ot insert boom")
+
+		rec, err := store.GetRecord("ORD-1")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "TX-1", rec.TransactionID)
+		attempts, err := store.GetAttemptsByOrderID("ORD-1")
+		require.NoError(t, err)
+		assert.Len(t, attempts, 1)
+		assert.Equal(t, []string{"TX-1", "CR-1/refund"}, claimedBy(t, store, "ORD-1"))
+
+		// After the fault clears, updating without refunds keeps the prior refund credit.
+		_, err = store.db.Exec(`DROP TRIGGER fail_ot_insert`)
+		require.NoError(t, err)
+		require.NoError(t, store.SaveRecordWithTransactions(&ProcessingRecord{
+			RunID: runID, OrderID: "ORD-1", Provider: "Amazon", Status: "success",
+			TransactionID: "TX-2", OrderDate: now, ProcessedAt: now,
+		}, []OrderTransaction{
+			{RunID: runID, OrderID: "ORD-1", TransactionID: "TX-2", Role: "matched"},
+		}))
+		rec, err = store.GetRecord("ORD-1")
+		require.NoError(t, err)
+		assert.Equal(t, "TX-2", rec.TransactionID)
+		assert.Equal(t, []string{"TX-2", "CR-1/refund"}, claimedBy(t, store, "ORD-1"))
+	})
+
+	t.Run("mock leaves state untouched on injected error", func(t *testing.T) {
+		mock := NewMockRepository()
+		mock.ReplaceOrderTransactionsErr = assert.AnError
+		err := mock.SaveRecordWithTransactions(&ProcessingRecord{
+			OrderID: "ORD-M", Provider: "Amazon", Status: "success", TransactionID: "TX-M",
+		}, []OrderTransaction{{OrderID: "ORD-M", TransactionID: "TX-M", Role: "matched"}})
+		require.ErrorIs(t, err, assert.AnError)
+		rec, err := mock.GetRecord("ORD-M")
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		attempts, err := mock.GetAttemptsByOrderID("ORD-M")
+		require.NoError(t, err)
+		assert.Empty(t, attempts)
+		assert.Empty(t, claimedBy(t, mock, "ORD-M"))
+
+		mock.Reset()
+		require.NoError(t, mock.SaveRecordWithTransactions(&ProcessingRecord{
+			OrderID: "ORD-M", Provider: "Amazon", Status: "success", TransactionID: "TX-M",
+		}, []OrderTransaction{{OrderID: "ORD-M", TransactionID: "TX-M", Role: "matched"}}))
+		assert.Equal(t, []string{"TX-M"}, claimedBy(t, mock, "ORD-M"))
+	})
 }

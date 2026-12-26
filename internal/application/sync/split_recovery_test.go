@@ -95,6 +95,13 @@ func (s *flakyStore) SaveRecord(record *storage.ProcessingRecord) error {
 	return s.Repository.SaveRecord(record)
 }
 
+func (s *flakyStore) SaveRecordWithTransactions(record *storage.ProcessingRecord, txns []storage.OrderTransaction) error {
+	if s.saveRecordErr != nil {
+		return s.saveRecordErr
+	}
+	return s.Repository.SaveRecordWithTransactions(record, txns)
+}
+
 func (s *flakyStore) LogAPICall(call *storage.APICall) error {
 	if s.logCallErr != nil {
 		return s.logCallErr
