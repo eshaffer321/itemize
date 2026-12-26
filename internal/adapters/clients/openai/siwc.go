@@ -587,21 +587,28 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			c.refresh.pendingRefresh = nil
 			c.refresh.pendingFromGen = ""
 			reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT)
-			if getErr != nil {
-				if isCleanup {
-					latest = &saved
-				} else {
-					return "", "", fmt.Errorf("reload ChatGPT credentials after persisting refresh: %w", getErr)
-				}
-			} else if reloaded == nil {
-				if isCleanup {
-					latest = &saved
-				} else {
+			if getErr != nil || reloaded == nil {
+				if errors.Is(getErr, credentials.ErrNotFound) {
 					return "", "", errors.New("ChatGPT credentials not found after persisting refresh; run 'itemize auth login chatgpt'")
 				}
-			} else {
-				latest = reloaded
+				if isCleanup {
+					// saved holds pre-Set WriteID/WriteSeq, so only return it if immediately usable;
+					// never fall through to postSIWCTokenRequest with a stale baseGen.
+					now = c.now().UTC()
+					savedTok := strings.TrimSpace(saved.AccessToken)
+					if hasScope(saved.Scopes, siwcScopeDirect) &&
+						savedTok != "" &&
+						(!forceRefresh || savedTok != strings.TrimSpace(rejectedToken)) &&
+						(saved.ExpiresAt.IsZero() || saved.ExpiresAt.After(now.Add(siwcRefreshSkew))) {
+						return savedTok, strings.TrimSpace(saved.Model), nil
+					}
+				}
+				if getErr != nil {
+					return "", "", fmt.Errorf("reload ChatGPT credentials after persisting refresh: %w", getErr)
+				}
+				return "", "", errors.New("ChatGPT credentials not found after persisting refresh; run 'itemize auth login chatgpt'")
 			}
+			latest = reloaded
 		}
 	}
 

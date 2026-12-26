@@ -443,7 +443,7 @@ func (c *returnHistoryClient) fetchPage(ctx context.Context, target string, cook
 	httpClient := wrapReturnHTTPClient(c.httpClient)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, httpsec.SanitizeTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
