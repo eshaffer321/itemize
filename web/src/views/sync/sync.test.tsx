@@ -322,6 +322,12 @@ function mountAt(path: string) {
   dispose = render(() => <App />, document.body);
 }
 
+function unmount() {
+  dispose?.();
+  dispose = undefined;
+  document.body.innerHTML = "";
+}
+
 function setInputValue(el: HTMLInputElement | HTMLSelectElement, value: string) {
   el.value = value;
   el.dispatchEvent(
@@ -412,7 +418,8 @@ afterEach(() => {
   document.body.innerHTML = "";
   clearStoredToken();
   globalThis.sessionStorage?.clear();
-  window.history.replaceState(null, "", "/");
+  navigate("/", { replace: true });
+  flush();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
@@ -1103,5 +1110,576 @@ describe("SyncView", () => {
       );
     });
     expect(getStoredToken()).toBe("keep-me-token");
+  });
+
+  it("ignores delayed mount refreshJobs that settles after launching a new job", async () => {
+    vi.useFakeTimers();
+    let resolveDelayedActive!: (res: Response) => void;
+    let delayedSignal: AbortSignal | undefined;
+    let polledNewJob = 0;
+
+    const delayedPromise = new Promise<Response>((resolve) => {
+      resolveDelayedActive = resolve;
+    });
+
+    const otherActiveJob: SyncJobResponse = {
+      job_id: "stale-other-job",
+      provider: "costco",
+      status: "running",
+      dry_run: true,
+      started_at: "2026-12-26T11:00:00Z",
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 0,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T11:00:00Z",
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => delayedPromise,
+        allJobs: async () => jsonResponse({ jobs: [], count: 0 }),
+        startSync: async () =>
+          jsonResponse({ job_id: "new-job-1", provider: "walmart", status: "pending" }, 202),
+        getJob: async (jobId) => {
+          if (jobId === "new-job-1") {
+            polledNewJob++;
+            return jsonResponse({
+              job_id: "new-job-1",
+              provider: "walmart",
+              status: "running",
+              dry_run: true,
+              started_at: "2026-12-26T12:00:00Z",
+              progress: {
+                current_phase: "processing_orders",
+                total_orders: 3,
+                processed_orders: 1,
+                skipped_orders: 0,
+                errored_orders: 0,
+                last_update: "2026-12-26T12:00:01Z",
+              },
+            });
+          }
+          return jsonResponse({ ...otherActiveJob, job_id: jobId });
+        },
+      }),
+    );
+
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (requestPath(input) === "/api/sync/active") {
+          delayedSignal = init?.signal ?? undefined;
+        }
+        return origFetch(input, init);
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    findButton("Run dry-run sync").click();
+    await vi.waitFor(() => {
+      expect(polledNewJob).toBe(1);
+      expect(document.body.textContent).toContain("new-job-1");
+    });
+
+    // Launching invalidated the mount refreshJobs request.
+    expect(delayedSignal?.aborted).toBe(true);
+
+    // Even when the stale response resolves afterwards with another job, new-job-1 stays active and keeps polling.
+    resolveDelayedActive(jsonResponse({ jobs: [otherActiveJob], count: 1 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(polledNewJob).toBe(2);
+      expect(document.body.textContent).toContain("new-job-1");
+      expect(document.body.textContent).not.toContain("stale-other-job");
+    });
+  });
+
+  it("handles refreshJobs 500/503/404/network errors, preserves active jobs, and deduplicates terminal jobs", async () => {
+    setStoredToken("jobs-token");
+    const runningJob: SyncJobResponse = {
+      job_id: "dup-job",
+      provider: "costco",
+      status: "running",
+      dry_run: true,
+      started_at: "2026-12-26T12:00:00Z",
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 0,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:00Z",
+      },
+    };
+    const completedDup: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dup-job",
+    };
+
+    // Case 1: activeRes says running while allRes already has completed -> appears only in Job reports.
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [runningJob], count: 1 }),
+        allJobs: async () => jsonResponse({ jobs: [completedDup], count: 1 }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.textContent).toContain("ORD-100");
+    });
+
+    // Case 2: 500 and network error preserve existing active job and surface alert.
+    unmount();
+    let refreshAttempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => {
+          refreshAttempt++;
+          if (refreshAttempt === 1) {
+            return jsonResponse({ jobs: [runningJob], count: 1 });
+          }
+          if (refreshAttempt === 2) {
+            return jsonResponse({ code: "internal_error", message: "db boom" }, 500);
+          }
+          throw new TypeError("network down");
+        },
+        allJobs: async () => {
+          if (refreshAttempt === 1) {
+            return jsonResponse({ jobs: [runningJob], count: 1 });
+          }
+          if (refreshAttempt === 2) {
+            return jsonResponse({ code: "internal_error", message: "db boom" }, 500);
+          }
+          return jsonResponse({ code: "service_unavailable", message: "sync paused" }, 503);
+        },
+        startSync: async () =>
+          jsonResponse({ code: "sync_conflict", message: "already running" }, 409),
+        getJob: async () => jsonResponse(runningJob),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("dup-job");
+    });
+
+    // Trigger 409 sync_conflict -> calls refreshJobs() (attempt 2: 500).
+    findButton("Run dry-run sync").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load jobs: db boom");
+      expect(document.body.textContent).toContain("dup-job");
+    });
+
+    // Trigger manual Refresh active jobs -> calls refreshJobs() (attempt 3: network + 503).
+    findButton("Refresh active jobs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load jobs: network down");
+      expect(document.body.textContent).toContain("Sync status unavailable: sync paused");
+      expect(document.body.textContent).toContain("dup-job");
+    });
+    expect(getStoredToken()).toBe("jobs-token");
+
+    // Case 3: 404 unmounted /api/sync endpoints notice.
+    unmount();
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ code: "not_found", message: "not found" }, 404),
+        allJobs: async () => jsonResponse({ code: "not_found", message: "not found" }, 404),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Sync endpoints are not mounted on this server.");
+    });
+  });
+
+  it("handles pollOnce 500 transient errors and 404 job disappearance", async () => {
+    vi.useFakeTimers();
+    let getAttempts = 0;
+    const activeJob: SyncJobResponse = {
+      job_id: "job-transient",
+      provider: "walmart",
+      status: "running",
+      dry_run: true,
+      started_at: "2026-12-26T12:00:00Z",
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 0,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:00Z",
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [activeJob], count: 1 }),
+        getJob: async () => {
+          getAttempts++;
+          if (getAttempts === 1) {
+            return jsonResponse({ code: "internal_error", message: "temporary failure" }, 500);
+          }
+          return jsonResponse({ code: "not_found", message: "missing" }, 404);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(getAttempts).toBe(1);
+      expect(document.body.textContent).toContain("Polling error: temporary failure");
+      expect(document.body.textContent).toContain("job-transient");
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(getAttempts).toBe(2);
+      expect(document.body.textContent).toContain(
+        "Polling error: Job job-transient is no longer available.",
+      );
+      expect(document.body.textContent).toContain("No active sync jobs.");
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("handles loadRuns 500, empty total, and past-end empty pagination without inverted ranges", async () => {
+    let scenario: "error" | "zero" | "past_end" = "error";
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        runs: async () => {
+          if (scenario === "error") {
+            return jsonResponse({ code: "internal_error", message: "runs query failed" }, 500);
+          }
+          if (scenario === "zero") {
+            return jsonResponse(makeRunList([], 0, 0, 20));
+          }
+          return jsonResponse(makeRunList([], 20, 20, 20));
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: runs query failed");
+    });
+
+    scenario = "zero";
+    findButton("Refresh runs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("0 runs");
+      expect(document.body.textContent).toContain("No sync runs match the current filters.");
+    });
+
+    scenario = "past_end";
+    findButton("Refresh runs").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 0 of 20");
+      expect(document.body.textContent).not.toContain("21–20");
+    });
+  });
+
+  it("handles listProviders 500 and cancelSyncJob 500 without clearing API token", async () => {
+    setStoredToken("stay-token");
+    const activeJob: SyncJobResponse = {
+      job_id: "job-cancel-500",
+      provider: "walmart",
+      status: "running",
+      dry_run: true,
+      started_at: "2026-12-26T12:00:00Z",
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 0,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:00Z",
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        providers: async () =>
+          jsonResponse({ code: "internal_error", message: "provider lookup broke" }, 500),
+        activeJobs: async () => jsonResponse({ jobs: [activeJob], count: 1 }),
+        getJob: async () => jsonResponse(activeJob),
+        cancelJob: async () =>
+          jsonResponse({ code: "internal_error", message: "cancel exploded" }, 500),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    expect(document.body.textContent).toContain("Could not load providers: provider lookup broke");
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Cancel");
+    });
+
+    findButton("Cancel").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("cancel exploded");
+    });
+    expect(getStoredToken()).toBe("stay-token");
+  });
+
+  it("propagates 401 from refreshJobs, pollOnce, loadRuns, and cancelSyncJob and recovers on unlock", async () => {
+    const activeJob: SyncJobResponse = {
+      job_id: "job-auth",
+      provider: "walmart",
+      status: "running",
+      dry_run: true,
+      started_at: "2026-12-26T12:00:00Z",
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 0,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:00Z",
+      },
+    };
+
+    // 1. refreshJobs 401 -> TokenPrompt -> unlock recovery unmounts alert and loads launcher.
+    let unlocked = false;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () =>
+          unlocked
+            ? jsonResponse({ jobs: [], count: 0 })
+            : jsonResponse({ code: ErrCodeUnauthorized, message: "auth needed" }, 401),
+      }),
+    );
+
+    mountAt("/sync");
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+
+    unlocked = true;
+    setInputValue(
+      document.body.querySelector("#api-token-input") as HTMLInputElement,
+      "valid-new-token",
+    );
+    flush();
+    findButton("Unlock").click();
+    await waitForLauncher();
+    expect(document.body.textContent).not.toContain("API token required");
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+
+    // 2. pollOnce 401
+    unmount();
+    setStoredToken("expired");
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [activeJob], count: 1 }),
+        getJob: async () =>
+          jsonResponse({ code: ErrCodeUnauthorized, message: "poll denied" }, 401),
+      }),
+    );
+    mountAt("/sync");
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+
+    // 3. loadRuns 401
+    unmount();
+    setStoredToken("expired-runs");
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        runs: async () => jsonResponse({ code: ErrCodeUnauthorized, message: "runs denied" }, 401),
+      }),
+    );
+    mountAt("/sync");
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+
+    // 4. cancelSyncJob 401
+    unmount();
+    setStoredToken("expired-cancel");
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [activeJob], count: 1 }),
+        getJob: async () => jsonResponse(activeJob),
+        cancelJob: async () =>
+          jsonResponse({ code: ErrCodeUnauthorized, message: "cancel denied" }, 401),
+      }),
+    );
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Cancel");
+    });
+    findButton("Cancel").click();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("falls back to comma-separated multi-target inputs when providerTargets is empty", async () => {
+    let submittedBody: unknown;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        providers: async () => jsonResponse({ providers: [], count: 0 }),
+        startMultiSync: async (init) => {
+          submittedBody = JSON.parse(String(init?.body));
+          return jsonResponse(
+            { job_id: "multi-fallback", provider: "all", status: "pending" },
+            202,
+          );
+        },
+        getJob: async (jobId) => jsonResponse({ ...multiCompletedJob, job_id: jobId }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    findButton("Multi-target").click();
+    flush();
+    setInputValue(
+      document.body.querySelector("#sync-multi-providers") as HTMLInputElement,
+      "costco, amazon:MyAcct",
+    );
+    setInputValue(
+      document.body.querySelector("#sync-multi-exclude") as HTMLInputElement,
+      "walmart, target",
+    );
+    flush();
+
+    findButton("Run multi dry-run sync").click();
+    await vi.waitFor(() => {
+      expect(submittedBody).toEqual({
+        providers: ["costco", "amazon:MyAcct"],
+        exclude: ["walmart", "target"],
+        dry_run: true,
+        force: false,
+        no_cache: false,
+        fail_fast: false,
+        verbose: false,
+      });
+    });
+  });
+
+  it("resets liveConfirmed when changing mode, provider, account, or enabling force", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    const dryRunBox = document.body.querySelector("#sync-dry-run") as HTMLInputElement;
+    setCheckbox(dryRunBox, false);
+    flush();
+
+    // Switching mode clears live confirmation.
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(false);
+    findButton("Multi-target").click();
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(true);
+
+    // Switching back to Single target clears live confirmation too.
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start multi live sync").disabled).toBe(false);
+    findButton("Single target").click();
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+
+    // Changing provider clears live confirmation.
+    findButton("Confirm live sync").click();
+    flush();
+    setInputValue(document.body.querySelector("#sync-provider") as HTMLSelectElement, "costco");
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+
+    // Changing account clears live confirmation and hides borrowed metadata for unmatched accounts.
+    findButton("Confirm live sync").click();
+    flush();
+    expect(document.body.textContent).toContain("owner: Alice");
+    setInputValue(document.body.querySelector("#sync-account") as HTMLInputElement, "business");
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+    expect(document.body.textContent).not.toContain("owner: Alice");
+
+    // Enabling force clears live confirmation.
+    findButton("Confirm live sync").click();
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(false);
+    setCheckbox(document.body.querySelector("#sync-force") as HTMLInputElement, true);
+    flush();
+    expect(findButton("Start live sync").disabled).toBe(true);
+  });
+
+  it("preserves mixed-case account prefill and ignores account when provider is missing or unknown", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    mountAt("/sync?provider=amazon:MyAccount");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "amazon",
+    );
+    expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe(
+      "MyAccount",
+    );
+
+    // Fallback to costco (supports_accounts: true) so #sync-account renders and proves no leak.
+    const costcoOnly: ProvidersResponse = {
+      count: 1,
+      providers: sampleProviders.providers.filter((p) => p.provider === "costco"),
+    };
+    unmount();
+    vi.stubGlobal("fetch", createBaseFetch({ providers: async () => jsonResponse(costcoOnly) }));
+    mountAt("/sync?provider=unknown_shop&account=wife");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "costco",
+    );
+    expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("");
+
+    unmount();
+    mountAt("/sync?account=wife");
+    await waitForLauncher();
+    expect((document.body.querySelector("#sync-provider") as HTMLSelectElement).value).toBe(
+      "costco",
+    );
+    expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("");
   });
 });

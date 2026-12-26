@@ -111,20 +111,20 @@ function parseInitialPrefill(search: string): InitialPrefill {
   const params = new URLSearchParams(search);
   const prefill: InitialPrefill = {};
 
-  const rawProvider = params.get("provider")?.trim().toLowerCase() ?? "";
+  const rawProvider = params.get("provider")?.trim() ?? "";
   let rawAccount = params.get("account")?.trim() ?? "";
   if (rawProvider) {
     const colon = rawProvider.indexOf(":");
-    const base = colon >= 0 ? rawProvider.slice(0, colon) : rawProvider;
+    const base = (colon >= 0 ? rawProvider.slice(0, colon) : rawProvider).trim().toLowerCase();
     const fromProvider = colon >= 0 ? rawProvider.slice(colon + 1).trim() : "";
-    if (/^[a-z0-9_-]+$/.test(base)) {
+    if ((KNOWN_PROVIDERS as readonly string[]).includes(base)) {
       prefill.provider = base;
       if (!rawAccount && fromProvider) {
         rawAccount = fromProvider;
       }
     }
   }
-  if (rawAccount && !/[\r\n]/.test(rawAccount)) {
+  if (prefill.provider && rawAccount && !/[\r\n]/.test(rawAccount)) {
     prefill.account = rawAccount;
   }
 
@@ -659,6 +659,7 @@ export function SyncView() {
   const [recentJobs, setRecentJobs] = createSignal<SyncJobResponse[]>([]);
   const [selectedJobId, setSelectedJobId] = createSignal<string | null>(null);
   const [jobsUnavailable, setJobsUnavailable] = createSignal<string | null>(null);
+  const [jobsError, setJobsError] = createSignal<string | null>(null);
   const [pollError, setPollError] = createSignal<string | null>(null);
   const [cancellingJobIds, setCancellingJobIds] = createSignal<Record<string, boolean>>({});
   const [cancelErrors, setCancelErrors] = createSignal<Record<string, string>>({});
@@ -676,7 +677,8 @@ export function SyncView() {
   let pollGeneration = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let pollAbort: AbortController | undefined;
-  let initAbort: AbortController | undefined;
+  let jobsAbort: AbortController | undefined;
+  let jobsSeq = 0;
   let runsAbort: AbortController | undefined;
   let runsSeq = 0;
   let activeJobsSnapshot: SyncJobResponse[] = [];
@@ -789,7 +791,7 @@ export function SyncView() {
     }
     const acct = account().trim();
     if (acct) {
-      return matches.find((t) => (t.account ?? "") === acct) ?? matches[0];
+      return matches.find((t) => (t.account ?? "") === acct);
     }
     return matches[0];
   });
@@ -811,6 +813,12 @@ export function SyncView() {
       clearTimeout(pollTimer);
       pollTimer = undefined;
     }
+  }
+
+  function invalidateJobsRefresh() {
+    jobsSeq++;
+    jobsAbort?.abort();
+    jobsAbort = undefined;
   }
 
   function stopPolling() {
@@ -919,12 +927,17 @@ export function SyncView() {
     void pollOnce(gen);
   }
 
-  async function refreshJobs(signal?: AbortSignal) {
+  async function refreshJobs() {
+    invalidateJobsRefresh();
+    const controller = new AbortController();
+    jobsAbort = controller;
+    const seq = jobsSeq;
+
     const [activeRes, allRes] = await Promise.allSettled([
-      listActiveSyncJobs(signal),
-      listSyncJobs(signal),
+      listActiveSyncJobs(controller.signal),
+      listSyncJobs(controller.signal),
     ]);
-    if (disposed || signal?.aborted) {
+    if (disposed || seq !== jobsSeq || controller.signal.aborted) {
       return;
     }
 
@@ -946,11 +959,31 @@ export function SyncView() {
     }
 
     let unavailableMsg: string | null = null;
+    let loadErrorMsg: string | null = null;
+    const recordFailure = (reason: unknown) => {
+      if (isAbortError(reason)) {
+        return;
+      }
+      if (reason instanceof ApiError && reason.status === 503) {
+        unavailableMsg = reason.message;
+      } else if (reason instanceof ApiError && reason.status === 404) {
+        unavailableMsg = "Sync endpoints are not mounted on this server.";
+      } else {
+        loadErrorMsg = reason instanceof Error ? reason.message : String(reason);
+      }
+    };
+
+    const anyFailed = allRes.status === "rejected" || activeRes.status === "rejected";
     const nextActive = new Map<string, SyncJobResponse>();
     const nextRecent = new Map<string, SyncJobResponse>();
 
     for (const existing of recentJobsSnapshot) {
       nextRecent.set(existing.job_id, existing);
+    }
+    if (anyFailed) {
+      for (const existing of activeJobsSnapshot) {
+        nextActive.set(existing.job_id, existing);
+      }
     }
 
     if (allRes.status === "fulfilled") {
@@ -961,12 +994,8 @@ export function SyncView() {
           nextActive.set(job.job_id, job);
         }
       }
-    } else if (!isAbortError(allRes.reason)) {
-      if (allRes.reason instanceof ApiError && allRes.reason.status === 503) {
-        unavailableMsg = allRes.reason.message;
-      } else if (allRes.reason instanceof ApiError && allRes.reason.status === 404) {
-        unavailableMsg = "Sync endpoints are not mounted on this server.";
-      }
+    } else {
+      recordFailure(allRes.reason);
     }
 
     if (activeRes.status === "fulfilled") {
@@ -977,15 +1006,16 @@ export function SyncView() {
           nextActive.set(job.job_id, job);
         }
       }
-    } else if (!isAbortError(activeRes.reason)) {
-      if (activeRes.reason instanceof ApiError && activeRes.reason.status === 503) {
-        unavailableMsg = activeRes.reason.message;
-      } else if (activeRes.reason instanceof ApiError && activeRes.reason.status === 404) {
-        unavailableMsg = "Sync endpoints are not mounted on this server.";
-      }
+    } else {
+      recordFailure(activeRes.reason);
+    }
+
+    for (const id of nextRecent.keys()) {
+      nextActive.delete(id);
     }
 
     setJobsUnavailable(unavailableMsg);
+    setJobsError(loadErrorMsg);
 
     const activeList = sortJobsNewestFirst([...nextActive.values()]);
     const recentList = sortJobsNewestFirst([...nextRecent.values()]);
@@ -1049,16 +1079,13 @@ export function SyncView() {
   }
 
   onSettled(() => {
-    const controller = new AbortController();
-    initAbort = controller;
-    void refreshJobs(controller.signal);
+    void refreshJobs();
     void loadRuns();
 
     return () => {
       disposed = true;
       stopPolling();
-      initAbort?.abort();
-      initAbort = undefined;
+      invalidateJobsRefresh();
       runsAbort?.abort();
       runsAbort = undefined;
     };
@@ -1073,6 +1100,7 @@ export function SyncView() {
   function handleProviderChange(nextProvider: string) {
     setSelectedProvider(nextProvider);
     setAccount("");
+    setLiveConfirmed(false);
     setValidationError(null);
     if (nextProvider === "walmart") {
       setOrderId("");
@@ -1169,9 +1197,11 @@ export function SyncView() {
             last_update: new Date().toISOString(),
           },
         };
+        invalidateJobsRefresh();
         commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
         commitSelectedJobId(started.job_id);
         setJobsUnavailable(null);
+        setJobsError(null);
         setPollError(null);
         startPollingNow();
       } catch (err) {
@@ -1247,9 +1277,11 @@ export function SyncView() {
           last_update: new Date().toISOString(),
         },
       };
+      invalidateJobsRefresh();
       commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
       commitSelectedJobId(started.job_id);
       setJobsUnavailable(null);
+      setJobsError(null);
       setPollError(null);
       startPollingNow();
     } catch (err) {
@@ -1330,6 +1362,9 @@ export function SyncView() {
     if (data.total_count === 0) {
       return "0 runs";
     }
+    if (data.runs.length === 0) {
+      return `Showing 0 of ${data.total_count}`;
+    }
     const start = data.offset + 1;
     const end = Math.min(data.offset + data.runs.length, data.total_count);
     return `Showing ${start}–${end} of ${data.total_count}`;
@@ -1359,6 +1394,7 @@ export function SyncView() {
               aria-selected={mode() === "single" ? "true" : "false"}
               onClick={() => {
                 setMode("single");
+                setLiveConfirmed(false);
                 setValidationError(null);
                 setLaunchError(null);
                 setLaunchConflict(false);
@@ -1373,6 +1409,7 @@ export function SyncView() {
               aria-selected={mode() === "multi" ? "true" : "false"}
               onClick={() => {
                 setMode("multi");
+                setLiveConfirmed(false);
                 setValidationError(null);
                 setLaunchError(null);
                 setLaunchConflict(false);
@@ -1517,7 +1554,10 @@ export function SyncView() {
                     list="sync-account-options"
                     placeholder="Default account"
                     value={account()}
-                    onInput={(e) => setAccount(e.currentTarget.value)}
+                    onInput={(e) => {
+                      setAccount(e.currentTarget.value);
+                      setLiveConfirmed(false);
+                    }}
                   />
                   <datalist id="sync-account-options">
                     <For each={discoveredAccounts()}>{(acct) => <option value={acct} />}</For>
@@ -1635,7 +1675,13 @@ export function SyncView() {
                 id="sync-force"
                 type="checkbox"
                 checked={force()}
-                onChange={(e) => setForce(e.currentTarget.checked)}
+                onChange={(e) => {
+                  const checked = e.currentTarget.checked;
+                  setForce(checked);
+                  if (checked) {
+                    setLiveConfirmed(false);
+                  }
+                }}
               />
               <span>Force reprocess</span>
             </label>
@@ -1746,6 +1792,14 @@ export function SyncView() {
             <span class="meta-label tabular">{activeJobs().length} running</span>
           </Show>
         </div>
+
+        <Show when={jobsError()}>
+          {(msg) => (
+            <p role="alert" class="error-banner">
+              Could not load jobs: {msg()}
+            </p>
+          )}
+        </Show>
 
         <Show when={pollError()}>
           {(msg) => (
