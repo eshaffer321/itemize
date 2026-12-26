@@ -114,7 +114,10 @@ func TestReturnHistoryClient_FetchesWithSavedAmazonCookies(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie, err := r.Cookie("session-id")
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		assert.Equal(t, "saved-session", cookie.Value)
 		if r.URL.Path == "/spr/returns/cart" {
 			amount := "$11.36"
