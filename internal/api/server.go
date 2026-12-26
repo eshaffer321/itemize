@@ -357,7 +357,8 @@ func (s *Server) setupMiddleware() {
 // because it targets /api/auth/* or /api/connect/* (all non-OPTIONS methods,
 // blocking cross-site reads and local discovery probes) or triggers live
 // authenticated upstream calls (GET /api/doctor?offline=false,
-// GET /api/categories, GET /api/undo/plan, or GET /api/owners).
+// GET /api/categories, GET /api/undo/plan, GET /api/owners,
+// GET /api/transactions, or GET /api/transactions/{id}).
 func requiresSameSiteAdmission(r *http.Request) bool {
 	if isAuthRoute(r.URL.Path) || isConnectRoute(r.URL.Path) {
 		return r.Method != http.MethodOptions
@@ -366,13 +367,13 @@ func requiresSameSiteAdmission(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/categories", "/api/undo/plan", "/api/owners":
+	case "/api/categories", "/api/undo/plan", "/api/owners", "/api/transactions":
 		return true
 	case "/api/doctor":
 		offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
 		return err == nil && !offline
 	default:
-		return false
+		return strings.HasPrefix(r.URL.Path, "/api/transactions/")
 	}
 }
 

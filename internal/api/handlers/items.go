@@ -22,6 +22,11 @@ func NewItemsHandler(repo storage.Repository) *ItemsHandler {
 
 // Search handles GET /api/items/search - searches for items across orders.
 func (h *ItemsHandler) Search(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("search query 'q' is required"))

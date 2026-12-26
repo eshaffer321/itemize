@@ -26,6 +26,11 @@ func NewStatsHandler(repo storage.Repository) *StatsHandler {
 
 // Get handles GET /api/stats - returns aggregate statistics.
 func (h *StatsHandler) Get(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	daysBack := defaultStatsDaysBack
 	if raw := r.URL.Query().Get("days_back"); raw != "" {
 		parsed, err := strconv.Atoi(raw)

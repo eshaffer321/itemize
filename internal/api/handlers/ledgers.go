@@ -25,6 +25,11 @@ func NewLedgersHandler(repo storage.Repository) *LedgersHandler {
 
 // List handles GET /api/ledgers - returns paginated list of ledgers.
 func (h *LedgersHandler) List(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	filters := storage.LedgerFilters{
 		OrderID:  r.URL.Query().Get("order_id"),
 		Provider: r.URL.Query().Get("provider"),
@@ -62,6 +67,11 @@ func (h *LedgersHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Get handles GET /api/ledgers/{id} - returns a single ledger by ID.
 func (h *LedgersHandler) Get(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
 	idStr := chi.URLParam(r, "id")
 	if idStr == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("ledger ID is required"))
@@ -91,7 +101,16 @@ func (h *LedgersHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 // GetByOrderID handles GET /api/orders/{orderID}/ledger - returns the latest ledger for an order.
 func (h *LedgersHandler) GetByOrderID(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "orderID")
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	orderID, ok := decodePathParam(r, "orderID")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return
@@ -114,7 +133,16 @@ func (h *LedgersHandler) GetByOrderID(w http.ResponseWriter, r *http.Request) {
 
 // GetHistoryByOrderID handles GET /api/orders/{orderID}/ledgers - returns all ledgers for an order.
 func (h *LedgersHandler) GetHistoryByOrderID(w http.ResponseWriter, r *http.Request) {
-	orderID := chi.URLParam(r, "orderID")
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	orderID, ok := decodePathParam(r, "orderID")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	if orderID == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("order ID is required"))
 		return
