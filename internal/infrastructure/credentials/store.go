@@ -962,9 +962,11 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 	if keyringConfirmedAbsent {
 		var idx keyringIndex
 		idx, idxErr = s.loadKeyringIndexLocked()
+		idxLoaded := idxErr == nil
+		legacyOtherActive := normalizeProvider(idx.ActiveProvider)
 		if idxErr == nil {
 			filtered := removeString(idx.Providers, key)
-			activeChanged := normalizeProvider(idx.ActiveProvider) == key
+			activeChanged := legacyOtherActive == key
 			if len(filtered) != len(idx.Providers) || activeChanged {
 				idx.Providers = filtered
 				if activeChanged {
@@ -993,8 +995,7 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 					activeClearErr = s.saveKeyringActiveLocked("", s.now().UTC(), clearSeq, fileMeta.WriteID)
 				}
 			}
-		} else if idxErr == nil {
-			legacyOtherActive := normalizeProvider(idx.ActiveProvider)
+		} else if idxLoaded {
 			if legacyOtherActive != "" && legacyOtherActive != key &&
 				fileActiveErr == nil && fileMeta.Provider == key && fileMeta.UpdatedAt.IsZero() {
 				keyringHasNewerOtherActive = true

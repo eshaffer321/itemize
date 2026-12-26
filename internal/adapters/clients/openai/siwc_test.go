@@ -1064,6 +1064,10 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		assert.Nil(t, c.refresh.pendingRefresh)
 		assert.Empty(t, c.refresh.pendingFromGen)
 		assert.Contains(t, logBuf.String(), "level=WARN")
+		got1, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-1", got1.AccessToken)
+		assert.Equal(t, "rotated-ref-1", got1.RefreshToken)
 
 		// Pending retry: first Set fails hard to populate pendingRefresh, then retry returns FallbackCleanupError.
 		logBuf.Reset()
@@ -1091,6 +1095,43 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		assert.Nil(t, c.refresh.pendingRefresh)
 		assert.Empty(t, c.refresh.pendingFromGen)
 		assert.Contains(t, logBuf.String(), "level=WARN")
+		got2, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-2", got2.AccessToken)
+		assert.Equal(t, "rotated-ref-2", got2.RefreshToken)
+
+		// Pending retry where Set returns FallbackCleanupError AND reload Get fails:
+		// falls back to the committed saved record without re-exchanging.
+		logBuf.Reset()
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok-3",
+			RefreshToken: "ref-3",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		fStore.failSet.Store(true)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(3), refreshCalls.Load())
+		require.NotNil(t, c.refresh.pendingRefresh)
+
+		fStore.failSet.Store(false)
+		fStore.returnCleanupErr.Store(true)
+		fStore.armGetFailAfterSet.Store(true)
+		tok3, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-3", tok3)
+		assert.Equal(t, int32(3), refreshCalls.Load())
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
+		assert.Contains(t, logBuf.String(), "level=WARN")
+		got3, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-3", got3.AccessToken)
+		assert.Equal(t, "rotated-ref-3", got3.RefreshToken)
 	})
 
 	t.Run("shared SIWCRefreshState serializes concurrent refresh and recovers failed save across clients", func(t *testing.T) {

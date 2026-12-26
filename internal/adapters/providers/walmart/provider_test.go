@@ -80,6 +80,7 @@ type fakeWalmartClient struct {
 	historyPages   []*walmartclient.PurchaseHistoryResponse
 	historyErr     error
 	historyErrAt   int // 1-indexed call number to fail; 0 fails all calls
+	historyFn      func()
 	historyReqs    []walmartclient.PurchaseHistoryRequest
 	detailErr      error
 	detailCalls    []detailCall
@@ -87,6 +88,9 @@ type fakeWalmartClient struct {
 
 func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
 	f.historyReqs = append(f.historyReqs, req)
+	if f.historyFn != nil {
+		f.historyFn()
+	}
 	callNum := len(f.historyReqs)
 	if f.historyErr != nil && (f.historyErrAt == 0 || callNum == f.historyErrAt) {
 		return nil, f.historyErr
@@ -461,6 +465,19 @@ func TestProvider_FetchOrders_ValidationAndPagination(t *testing.T) {
 		require.Len(t, res.PartialErrors, 1)
 		assert.Contains(t, res.PartialErrors[0].Error(), "2 pages")
 		require.Len(t, client.historyReqs, 2)
+	})
+
+	t.Run("caller ctx canceled while GetPurchaseHistory reports deadline exceeded wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+		defer cancel()
+		client := &fakeWalmartClient{
+			historyErr: context.DeadlineExceeded,
+			historyFn:  cancel,
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
 	})
 }
 

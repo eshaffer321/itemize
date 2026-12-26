@@ -93,6 +93,19 @@ func (p *Provider) DisplayName() string {
 	return "Walmart"
 }
 
+func cancelledFetchError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("cancelled during order fetch: %w", err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("cancelled during order fetch: %w", err)
+		}
+		return fmt.Errorf("cancelled during order fetch: %w", ctxErr)
+	}
+	return nil
+}
+
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, cleanup, err := p.openClient("walmart sync")
@@ -128,8 +141,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		}
 		resp, err := client.GetPurchaseHistory(ctx, req)
 		if err != nil {
-			if ctx.Err() != nil {
-				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
+			if cancelErr := cancelledFetchError(ctx, err); cancelErr != nil {
+				return providers.FetchResult{}, cancelErr
 			}
 			return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
 		}
@@ -208,14 +221,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		isInStore := summary.FulfillmentType == "IN_STORE"
 		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				if errors.Is(err, ctxErr) {
-					return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
-				}
-				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", ctxErr)
+			if cancelErr := cancelledFetchError(ctx, err); cancelErr != nil {
+				return providers.FetchResult{}, cancelErr
 			}
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return providers.FetchResult{}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
