@@ -151,7 +151,16 @@ func newInterruptedSplit(t *testing.T, confidence string, setup func(*interrupte
 	}
 
 	f.store.saveRecordErr = errors.New("interrupted")
-	f.run(t, Options{})
+	firstRes := f.run(t, Options{})
+	assert.Equal(t, 0, firstRes.ProcessedCount)
+	assert.Equal(t, 1, firstRes.ErrorCount)
+	require.Len(t, firstRes.OrderReports, 1)
+	assert.Equal(t, OutcomeError, firstRes.OrderReports[0].Outcome)
+	if f.txSvc.lostSplitReply == nil {
+		assert.Equal(t, "CREDIT", firstRes.OrderReports[0].TransactionID)
+		assert.Len(t, firstRes.OrderReports[0].Splits, 2)
+		assert.Contains(t, firstRes.OrderReports[0].Reason, "monarch updated")
+	}
 	f.store.saveRecordErr = nil
 	f.txSvc.lostSplitReply = nil
 	require.Len(t, f.txSvc.splits["CREDIT"], 2)

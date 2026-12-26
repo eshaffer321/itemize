@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Failed SQLite ledger saves after Monarch writes still reported a successful sync
+
+**Description** After a successful Monarch write, `recordSuccessWithResult` (`internal/application/sync/recording.go`) logged `SaveRecord` failures and returned `false`, and `recordOrderTransactions` logged `ReplaceOrderTransactions` failures and returned nothing. Callers (`orchestrator.go`, `amazon_returns.go`, and `split_recovery.go`) still incremented `ProcessedCount` / `RefundProcessedCount`, left `ErrorCount` at `0`, emitted `OutcomeProcessed` / `OutcomeRefund`, and exited `0`.
+
+**Regression tests** `TestLedgerSaveError_NormalOrderSaveRecordFailsAndRecovers`, `TestLedgerSaveError_SaveRecordFailurePreservesClaimAndReview`, `TestLedgerSaveError_ReplaceOrderTransactionsFails`, `TestLedgerSaveError_DryRunSaveRecordFails`, `TestLedgerSaveError_FinishRecoveredSplitReplaceOrderTransactionsFails`, and `TestLedgerSaveError_AmazonRefundGroupSaveFails` in `internal/application/sync/ledger_save_error_test.go`, plus `TestLedgerSaveFailure_ExitCodeAndJSON` in `internal/cli/ledger_save_exit_test.go`. Updated `newInterruptedSplit` (`split_recovery_test.go`) and `TestProcessAmazonReturnsReleasesEarlierCreditOnlyWhenSaved` (`amazon_returns_test.go`).
+
+**Fix** Changed `recordSuccessWithResult`, `recordOrderTransactions`, and `persistCommittedResult` to return wrapped errors. Callers now match the existing partial-error precedent: increment `ErrorCount`, append the wrapped error (prefixing live failures with `"monarch updated, but ..."` and dry-run failures with `"record dry-run result: ..."`), leave `ProcessedCount` / `RefundProcessedCount` unchanged, emit `OutcomeError` while preserving committed transaction/split/refund metadata on `OrderReport`, keep `TransactionClaims` holds and `unmatched_orders` open, and still persist user review overrides when Monarch was updated.
+
+**Reference** Branch `fix/ledger-save-error-propagation`.
+
+---
+
 ### 2026-12-26: Reconciliation overwrote manual split edits and finalized orders after failed metadata updates
 
 **Description** In `reconcileStoredOrder` (`internal/application/sync/reconciliation.go`), two safety defects affected provisional and redirected posted orders. First, the guard against overwriting differing splits only ran when `resolved.inferred` was true, so a same-ID posted transaction (hidden parent fetched by ID or listed parent with `HasSplits=true`) or a Monarch-redirected posted transaction had its manually edited split categories/notes overwritten by `applyCachedState`, and a single-category provisional order that was manually split did not check `HasSplits`. Second, the error returned by `ensureReconciledMetadata` was discarded (`_`), so a failed owner, review-flag, or sync-tag write still saved `status="success"` and was permanently skipped on subsequent syncs.

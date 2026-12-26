@@ -2,6 +2,7 @@ package sync
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -200,14 +201,14 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 }
 
 // recordSuccessWithResult records a successful processing with optional handler result.
-// It reports whether the record was saved.
+// It returns a non-nil error if saving the processing record or its owned transactions fails.
 func (o *Orchestrator) recordSuccessWithResult(
 	order providers.Order,
 	transaction *monarch.Transaction,
 	splits []*monarch.TransactionSplit,
 	dryRun bool,
 	result *handlers.ProcessResult,
-) bool {
+) error {
 	if o.storage != nil {
 		itemsToRecord := order.GetItems()
 		if result != nil && len(result.RecordedItems) > 0 {
@@ -277,13 +278,15 @@ func (o *Orchestrator) recordSuccessWithResult(
 			if o.claims != nil {
 				o.claims.unsaved[order.GetID()] = true
 			}
-			return false // what the order owns must agree with its record
+			return fmt.Errorf("save processing record: %w", err) // what the order owns must agree with its record
 		}
 		if !dryRun {
-			o.recordOrderTransactions(order, record, result)
+			if err := o.recordOrderTransactions(order, record, result); err != nil {
+				return err
+			}
 		}
 	}
-	return true
+	return nil
 }
 
 func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storage.ProcessingRecord) {
@@ -300,9 +303,9 @@ func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storag
 
 // recordOrderTransactions saves what the order owns now, in place of what an
 // earlier match recorded.
-func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *storage.ProcessingRecord, result *handlers.ProcessResult) {
+func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *storage.ProcessingRecord, result *handlers.ProcessResult) error {
 	if o.storage == nil || result == nil {
-		return
+		return nil
 	}
 	var txns []storage.OrderTransaction
 	add := func(txn *monarch.Transaction, role, categoryID, categoryName, notes string) {
@@ -339,7 +342,9 @@ func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *st
 		if o.claims != nil {
 			o.claims.unsaved[order.GetID()] = true
 		}
+		return fmt.Errorf("save order transactions: %w", err)
 	}
+	return nil
 }
 
 // extractFeesBreakdown extracts fee breakdown from provider-specific order data

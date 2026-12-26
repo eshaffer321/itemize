@@ -1341,6 +1341,16 @@ func (s failingSaves) SaveRecord(record *storage.ProcessingRecord) error {
 	return s.Repository.SaveRecord(record)
 }
 
+func (f *claimFixture) syncWithErrors(opts Options, orders ...providers.Order) *Result {
+	f.t.Helper()
+	f.prov.orders, f.txSvc.calls = orders, nil
+	opts.LookbackDays = 14
+	res, err := f.orch.Run(context.Background(), opts)
+	require.NoError(f.t, err)
+	require.NotEmpty(f.t, res.Errors)
+	return res
+}
+
 // If a re-match cannot be saved, the order keeps what its record names.
 func TestClaims_FailedSaveKeepsEarlierTransaction(t *testing.T) {
 	f := newClaimFixture(t)
@@ -1348,7 +1358,9 @@ func TestClaims_FailedSaveKeepsEarlierTransaction(t *testing.T) {
 	f.sync(Options{}, f.order("A", 3))
 	f.addTx("TX-2", 3, false)
 	f.orch.storage = failingSaves{f.store, "A"}
-	f.sync(Options{Force: true}, f.order("A", 3), f.order("B", 0))
+	res := f.syncWithErrors(Options{Force: true}, f.order("A", 3), f.order("B", 0))
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Contains(t, res.Errors[0].Error(), "save processing record")
 	assert.Equal(t, "TX-1", f.owner("A"))
 	assert.Empty(t, f.owner("B"))
 }
@@ -1413,7 +1425,9 @@ func TestClaims_FailedRowsKeepEarlierTransactions(t *testing.T) {
 	f.addTx("TX-2", 3, false)
 	f.orch.storage = failingReplace{f.store}
 	claims := NewTransactionClaims()
-	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3))
+	res := f.syncWithErrors(Options{Force: true, Claims: claims}, f.order("A", 3))
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Contains(t, res.Errors[0].Error(), "save order transactions")
 	assert.True(t, claims.owners["TX-1"]["A"])
 	assert.True(t, claims.owners["TX-2"]["A"])
 }
@@ -1438,7 +1452,9 @@ func TestClaims_LaterSaveReleasesEarlierTransaction(t *testing.T) {
 	f.addTx("TX-2", 3, false)
 	claims := NewTransactionClaims()
 	f.orch.storage = failingSaves{f.store, "A"}
-	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3))
+	res := f.syncWithErrors(Options{Force: true, Claims: claims}, f.order("A", 3))
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Contains(t, res.Errors[0].Error(), "save processing record")
 	f.orch.storage = f.store
 	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3), f.order("B", 0))
 	assert.Equal(t, "TX-2", f.owner("A"))
@@ -1451,7 +1467,9 @@ func TestClaims_FailedSaveLeavesOrderUnmatched(t *testing.T) {
 	f.sync(Options{}, f.order("NEW", 0))
 	f.addTx("TX", 0, false)
 	f.orch.storage = failingSaves{f.store, "NEW"}
-	f.sync(Options{}, f.order("NEW", 0))
+	res := f.syncWithErrors(Options{}, f.order("NEW", 0))
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Contains(t, res.Errors[0].Error(), "save processing record")
 	entry, err := f.store.GetUnmatchedOrder("NEW")
 	require.NoError(t, err)
 	require.NotNil(t, entry)
