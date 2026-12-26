@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Walmart `FetchOrders` silently truncated purchase history at default `Limit: 10` without following `NextPageCursor`
+
+**Description** In `internal/adapters/providers/walmart/provider.go`, `FetchOrders` called `GetPurchaseHistory` only once with `Limit: 0` (which `walmart-client-go` defaults to `10`), ignored `PageInfo.NextPageCursor`, and did not validate `resp` or `OrderHistoryV2.OrderGroups` via `connectadapter.ValidateWalmartHistoryResponse`. Accounts with more than 10 order groups in the requested window silently dropped older orders (or split-fulfillment groups on later pages), a `nil` response panicked, and HTTP 200 GraphQL errors (with `resp != nil` and `OrderGroups == nil`) silently truncated results as empty.
+
+**Regression tests** `TestProvider_FetchOrders_PurchaseHistoryPagination` in `internal/adapters/providers/walmart/provider_test.go` covering multi-page cursor pagination (`Limit: 20`) with cross-page split-fulfillment collapsing, `MaxOrders` early stop, `maxHistoryPages` cap, repeated cursor (including whitespace), stalled empty page with non-empty cursor, `nil` response and `nil` `OrderGroups` on page 1 vs page 2, transient error on page 2 with/without usable orders, `ErrBotChallenge` and context cancellation/deadline fail-fast on page 2, non-wrapping error under canceled context, incomplete history with only active orders, and `MaxOrders` suppressing `ErrPurchaseHistoryIncomplete` and warnings when satisfied.
+
+**Fix** Added exported `ErrPurchaseHistoryIncomplete`, defaults `defaultHistoryPageSize = 20` and `defaultMaxHistoryPages = 50`, optional `historyPageSize`/`maxHistoryPages` fields on `Provider`, `fetchPurchaseHistory`, and pure `countCompletedOrders` (using `collapseOrderSummaries` without duplicate logging). The loop checks `ctx.Err()` before pages `> 1`, fails fast on page 1 errors or invalid `orderHistoryV2` responses and on cancellation, deadline exceeded, or `walmartclient.ErrBotChallenge` on any page, validates each page with `connectadapter.ValidateWalmartHistoryResponse`, records page `> 1` transient errors and invalid responses (`ErrPurchaseHistoryIncomplete` + validation error), empty pages with a cursor, repeated cursors, and the page cap in `historyErrs` (`PartialErrors`), stops early right after checking `nextCursor == ""` when `opts.MaxOrders` completed unique orders are accumulated (avoiding spurious warnings/errors once `-max` is satisfied), and generalizes the zero-usable-orders fatal return to wrap `errors.Join(partialErrors...)`.
+
+**Reference** Branch `fix/walmart-purchase-history-pagination`.
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.
