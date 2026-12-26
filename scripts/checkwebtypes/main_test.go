@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"os"
 	"os/exec"
@@ -67,8 +68,18 @@ func TestRewriteTygoConfigValidation(t *testing.T) {
 		outputs["web/src/.dot.generated.ts"] != ".dot.generated.ts" {
 		t.Fatalf("unexpected outputs map: %v", outputs)
 	}
-	if !strings.Contains(string(rewritten), filepath.Join(outDir, "types.generated.ts")) {
-		t.Fatalf("rewritten YAML missing redirected path:\n%s", rewritten)
+	var decoded struct {
+		Packages []struct {
+			OutputPath string `yaml:"output_path"`
+		} `yaml:"packages"`
+	}
+	if err := yaml.Unmarshal(rewritten, &decoded); err != nil {
+		t.Fatalf("unmarshal rewritten YAML: %v", err)
+	}
+	if len(decoded.Packages) != 2 ||
+		decoded.Packages[0].OutputPath != filepath.Join(outDir, "types.generated.ts") ||
+		decoded.Packages[1].OutputPath != filepath.Join(outDir, ".dot.generated.ts") {
+		t.Fatalf("unexpected rewritten output paths: %+v", decoded.Packages)
 	}
 
 	invalidCases := []struct {
@@ -151,6 +162,21 @@ func TestRewriteTygoConfigValidation(t *testing.T) {
 			yaml:    "packages:\n  - path: p\n    output_path: \"web/src/a.generated.ts\"\n    output_path: \"web/src/b.generated.ts\"\n",
 			wantErr: "duplicate output_path",
 		},
+		{
+			name:    "duplicate packages key",
+			yaml:    "packages:\n  - path: p\n    output_path: \"web/src/a.generated.ts\"\npackages:\n  - path: p2\n    output_path: \"web/src/b.generated.ts\"\n",
+			wantErr: "duplicate packages key",
+		},
+		{
+			name:    "bare dot-generated filename",
+			yaml:    "packages:\n  - path: p\n    output_path: \"web/src/.generated.ts\"\n",
+			wantErr: "unsupported output_path",
+		},
+		{
+			name:    "non-canonical double slash",
+			yaml:    "packages:\n  - path: p\n    output_path: \"web/src//types.generated.ts\"\n",
+			wantErr: "unsupported output_path",
+		},
 	}
 
 	for _, tc := range invalidCases {
@@ -164,6 +190,52 @@ func TestRewriteTygoConfigValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIndexAndBatchParsingHelpers(t *testing.T) {
+	t.Run("parseStagedIndexOutput handles valid and malformed records", func(t *testing.T) {
+		entries, err := parseStagedIndexOutput([]byte("100644 deadbeef 0\tweb/tygo.yaml\x00"))
+		if err != nil || entries["web/tygo.yaml"].oid != "deadbeef" {
+			t.Fatalf("got entries=%v err=%v", entries, err)
+		}
+		if _, err := parseStagedIndexOutput([]byte("missing-tab\x00")); err == nil {
+			t.Fatal("expected missing tab error")
+		}
+		if _, err := parseStagedIndexOutput([]byte("100644 deadbeef\tweb/tygo.yaml\x00")); err == nil {
+			t.Fatal("expected bad metadata field count error")
+		}
+		if _, err := parseStagedIndexOutput([]byte("100644 deadbeef 2\tweb/tygo.yaml\x00")); err == nil || !strings.Contains(err.Error(), "unmerged") {
+			t.Fatalf("expected unmerged stage error, got %v", err)
+		}
+	})
+
+	t.Run("readBatchBlob handles valid and malformed batch streams", func(t *testing.T) {
+		got, err := readBatchBlob(bufio.NewReader(strings.NewReader("abc blob 5\nhello\n")), "f.txt")
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("got %q err=%v", got, err)
+		}
+		for _, stream := range []string{
+			"",
+			"abc missing\n",
+			"abc blob -1\n",
+			"abc blob 5\nhi",
+			"abc blob 5\nhelloX",
+		} {
+			if _, err := readBatchBlob(bufio.NewReader(strings.NewReader(stream)), "f.txt"); err == nil {
+				t.Fatalf("expected error for batch stream %q", stream)
+			}
+		}
+	})
+
+	t.Run("safeSnapshotPath rejects traversal outside snapshot root", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "snap")
+		if got, err := safeSnapshotPath(root, "web/tygo.yaml"); err != nil || got != filepath.Join(root, "web", "tygo.yaml") {
+			t.Fatalf("got %q err=%v", got, err)
+		}
+		if _, err := safeSnapshotPath(root, "../escape"); err == nil || !strings.Contains(err.Error(), "unsafe index path") {
+			t.Fatalf("expected unsafe path error, got %v", err)
+		}
+	})
 }
 
 func TestRunEndToEnd(t *testing.T) {
@@ -501,6 +573,28 @@ done
 		errBuf.Reset()
 		if err := run(repoDir, []string{noopTygo}, &outBuf, &errBuf); err == nil || !strings.Contains(errBuf.String(), "was not produced by tygo") {
 			t.Fatalf("expected missing output error, got err=%v stderr=%q", err, errBuf.String())
+		}
+	})
+
+	t.Run("cleans up git cat-file without hanging on early export failure", func(t *testing.T) {
+		repoDir, _ := initRepo(t)
+		scrubProcessGitEnv(t)
+		// Empty entries is a clean no-op.
+		if err := exportRawIndexBlobs(repoDir, map[string]indexEntry{}, t.TempDir()); err != nil {
+			t.Fatalf("empty entries export failed: %v", err)
+		}
+		// Trigger an early write error by pointing snapshotDir at a regular file
+		// so MkdirAll fails while git cat-file still has buffered entries.
+		entries, err := readStagedIndex(repoDir)
+		if err != nil {
+			t.Fatalf("readStagedIndex: %v", err)
+		}
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+			t.Fatalf("write blocker: %v", err)
+		}
+		if err := exportRawIndexBlobs(repoDir, entries, blocker); err == nil {
+			t.Fatal("expected export failure when snapshotDir is a file")
 		}
 	})
 

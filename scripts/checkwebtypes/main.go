@@ -220,7 +220,10 @@ func readStagedIndex(repoDir string) (map[string]indexEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("git ls-files --stage: %w", err)
 	}
+	return parseStagedIndexOutput(out)
+}
 
+func parseStagedIndexOutput(out []byte) (map[string]indexEntry, error) {
 	entries := make(map[string]indexEntry)
 	for _, rec := range bytes.Split(out, []byte{0}) {
 		if len(rec) == 0 {
@@ -246,6 +249,40 @@ func readStagedIndex(repoDir string) (map[string]indexEntry, error) {
 
 func isRegularMode(mode string) bool {
 	return mode == "100644" || mode == "100755"
+}
+
+func readBatchBlob(reader *bufio.Reader, relPath string) ([]byte, error) {
+	header, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, fmt.Errorf("read git cat-file header for %s: %w", relPath, err)
+	}
+	header = strings.TrimSuffix(header, "\n")
+	fields := strings.Fields(header)
+	if len(fields) != 3 || fields[1] != "blob" {
+		return nil, fmt.Errorf("unexpected git cat-file header for %s: %q", relPath, header)
+	}
+	size, err := strconv.Atoi(fields[2])
+	if err != nil || size < 0 {
+		return nil, fmt.Errorf("invalid blob size for %s: %q", relPath, header)
+	}
+	content := make([]byte, size)
+	if _, err := io.ReadFull(reader, content); err != nil {
+		return nil, fmt.Errorf("read blob content for %s: %w", relPath, err)
+	}
+	delim, err := reader.ReadByte()
+	if err != nil || delim != '\n' {
+		return nil, fmt.Errorf("missing blob delimiter for %s", relPath)
+	}
+	return content, nil
+}
+
+func safeSnapshotPath(cleanSnapshot, relPath string) (string, error) {
+	dst := filepath.Join(cleanSnapshot, filepath.FromSlash(relPath))
+	relCheck, err := filepath.Rel(cleanSnapshot, dst)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("refusing to export unsafe index path %q", relPath)
+	}
+	return dst, nil
 }
 
 func exportRawIndexBlobs(repoDir string, entries map[string]indexEntry, snapshotDir string) error {
@@ -278,45 +315,29 @@ func exportRawIndexBlobs(repoDir string, entries map[string]indexEntry, snapshot
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start git cat-file --batch: %w", err)
 	}
+	waited := false
+	defer func() {
+		if !waited {
+			_ = stdoutPipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+		}
+	}()
 
 	reader := bufio.NewReader(stdoutPipe)
 	cleanSnapshot := filepath.Clean(snapshotDir)
 	for _, relPath := range paths {
-		header, err := reader.ReadString('\n')
+		content, err := readBatchBlob(reader, relPath)
 		if err != nil {
-			_ = cmd.Wait()
-			return fmt.Errorf("read git cat-file header for %s: %w (%s)", relPath, err, strings.TrimSpace(stderrBuf.String()))
+			return fmt.Errorf("%w (%s)", err, strings.TrimSpace(stderrBuf.String()))
 		}
-		header = strings.TrimSuffix(header, "\n")
-		fields := strings.Fields(header)
-		if len(fields) != 3 || fields[1] != "blob" {
-			_ = cmd.Wait()
-			return fmt.Errorf("unexpected git cat-file header for %s: %q", relPath, header)
-		}
-		size, err := strconv.Atoi(fields[2])
-		if err != nil || size < 0 {
-			_ = cmd.Wait()
-			return fmt.Errorf("invalid blob size for %s: %q", relPath, header)
-		}
-		content := make([]byte, size)
-		if _, err := io.ReadFull(reader, content); err != nil {
-			_ = cmd.Wait()
-			return fmt.Errorf("read blob content for %s: %w", relPath, err)
-		}
-		delim, err := reader.ReadByte()
-		if err != nil || delim != '\n' {
-			_ = cmd.Wait()
-			return fmt.Errorf("missing blob delimiter for %s", relPath)
-		}
-
-		dst := filepath.Join(cleanSnapshot, filepath.FromSlash(relPath))
-		relCheck, err := filepath.Rel(cleanSnapshot, dst)
-		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-			_ = cmd.Wait()
-			return fmt.Errorf("refusing to export unsafe index path %q", relPath)
+		dst, err := safeSnapshotPath(cleanSnapshot, relPath)
+		if err != nil {
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			_ = cmd.Wait()
 			return fmt.Errorf("mkdir for %s: %w", relPath, err)
 		}
 		perm := os.FileMode(0o644)
@@ -324,11 +345,11 @@ func exportRawIndexBlobs(repoDir string, entries map[string]indexEntry, snapshot
 			perm = 0o755
 		}
 		if err := os.WriteFile(dst, content, perm); err != nil {
-			_ = cmd.Wait()
 			return fmt.Errorf("write snapshot %s: %w", relPath, err)
 		}
 	}
 
+	waited = true
 	if err := cmd.Wait(); err != nil {
 		return fmt.Errorf("git cat-file --batch: %w (%s)", err, strings.TrimSpace(stderrBuf.String()))
 	}
