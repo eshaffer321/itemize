@@ -218,6 +218,11 @@ func (o *Orchestrator) reconcileStoredOrder(
 			"redirected", redirected,
 			"dry_run", dryRun)
 	} else if !stateMatches && !dryRun {
+		if redirected {
+			if retargetErr := o.storage.RetargetTransactionSnapshot(order.GetID(), record.TransactionID, transaction.ID, false); retargetErr != nil {
+				return true, false, false, nil, fmt.Errorf("retarget transaction snapshot before reconciliation write: %w", retargetErr)
+			}
+		}
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
 			return true, false, false, nil, applyErr
 		}
@@ -358,6 +363,17 @@ func (o *Orchestrator) applyCachedState(
 				total,
 				transaction.Amount,
 			)
+		}
+		if diff := math.Round((transaction.Amount-total)*100) / 100; diff != 0 {
+			largestIdx := 0
+			largestAmount := 0.0
+			for i, split := range splits {
+				if math.Abs(split.Amount) > largestAmount {
+					largestAmount = math.Abs(split.Amount)
+					largestIdx = i
+				}
+			}
+			splits[largestIdx].Amount = math.Round((splits[largestIdx].Amount+diff)*100) / 100
 		}
 		needsReview := handlers.ShouldReviewOrder(cats, true, meta)
 		if err := handlers.ApplySplitTransaction(

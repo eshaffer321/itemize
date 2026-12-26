@@ -133,7 +133,7 @@ func (a *MonarchAdapter) UpdateTransaction(ctx context.Context, id string, param
 		a.emitCompleted(ctx, id, "Transactions.Update", updated, err, time.Since(start))
 		return err
 	})
-	wrapped, _ := wrapRawMonarchAuth(err)
+	wrapped, _ := WrapRawMonarchAuth(err)
 	return wrapped
 }
 
@@ -152,7 +152,7 @@ func (a *MonarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*
 			"split_count": len(splits),
 		}, err, time.Since(start))
 	}
-	wrapped, _ := wrapRawMonarchAuth(err)
+	wrapped, _ := WrapRawMonarchAuth(err)
 	return wrapped
 }
 
@@ -167,7 +167,7 @@ func (a *MonarchAdapter) SetTransactionTags(ctx context.Context, id string, tagI
 	if tagIDs == nil {
 		tagIDs = []string{}
 	}
-	return a.doWithRetry(ctx, a.retry.SetTransactionTags, "transaction tag update", []any{"transaction_id", id}, func() error {
+	err := a.doWithRetry(ctx, a.retry.SetTransactionTags, "transaction tag update", []any{"transaction_id", id}, func() error {
 		if a.onCall != nil {
 			a.emitIntent(ctx, id, "Tags.SetTransactionTags", map[string]any{"tagIds": tagIDs})
 		}
@@ -181,6 +181,8 @@ func (a *MonarchAdapter) SetTransactionTags(ctx context.Context, id string, tagI
 		}
 		return err
 	})
+	wrapped, _ := WrapRawMonarchAuth(err)
+	return wrapped
 }
 
 // ListTags lists household transaction tags.

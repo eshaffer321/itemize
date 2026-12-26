@@ -72,12 +72,14 @@ order finds no match and is reported as unmatched instead of "transaction alread
 Either way nothing is written. Layer 2 catches the cases where Monarch does list the parent with
 `HasSplits: true`.
 
-**Limit (interrupted runs):** a Walmart or Amazon run that wrote splits but stopped before
-recording the order is skipped as "transaction already has splits" on later runs. Itemize can't tell
-its own unrecorded splits from splits it must not touch. Split recovery (`findStartedSplit`)
-confirms its own splits only for single-transaction providers. For a Walmart order, any refund
-that run hadn't reached yet is skipped too. The splits stay as written. To redo the order, remove
-its splits in Monarch and sync again.
+**Limit (interrupted runs):** split recovery (`findStartedSplit`) confirms `itemize`'s own
+unrecorded splits for single-transaction providers, for Amazon/Walmart orders whose recorded
+unfinished merge has no undeleted leftovers left, and for single-transaction Amazon/Walmart orders
+with a single active `matched` snapshot. It still skips multi-snapshot orders and merges with
+undeleted leftovers. For a single-transaction Walmart order that also has refund charges
+(`GetRefundCharges`), recovery holds the split transaction as `"transaction already has splits"`
+instead of marking the order `success` and silently skipping inline refunds; remove the splits in
+Monarch and sync again to redo it.
 
 **Limit:** an order whose items all fall in one category is applied as a category change, not
 splits, so its transaction has `HasSplits: false`. Re-running it after a database reset re-applies

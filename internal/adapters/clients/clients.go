@@ -73,9 +73,9 @@ func (e *monarchUpstreamError) Unwrap() []error {
 	return []error{ErrMonarchUpstream, e.err}
 }
 
-// wrapRawMonarchAuth wraps raw Monarch auth errors with ErrMonarchAuth while
+// WrapRawMonarchAuth wraps raw Monarch auth errors with ErrMonarchAuth while
 // leaving already-wrapped auth errors and non-auth errors untouched.
-func wrapRawMonarchAuth(err error) (error, bool) {
+func WrapRawMonarchAuth(err error) (error, bool) {
 	if err == nil {
 		return nil, false
 	}
@@ -95,7 +95,7 @@ func WrapMonarchError(action string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if wrapped, ok := wrapRawMonarchAuth(err); ok {
+	if wrapped, ok := WrapRawMonarchAuth(err); ok {
 		return wrapped
 	}
 	return &monarchUpstreamError{action: action, err: err}

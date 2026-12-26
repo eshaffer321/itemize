@@ -123,10 +123,11 @@ func TestApplySingleTransaction_PreservesTagsAndSkipsNoopTagWrite(t *testing.T) 
 		assert.Empty(t, mc.tagsByTxnID)
 	})
 
-	t.Run("logs warning without failing when SetTransactionTags errors", func(t *testing.T) {
+	t.Run("logs warning and returns error when SetTransactionTags errors", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
-		mc := &simpleTestMonarch{setTagsErr: errors.New("tag api down")}
+		tagErr := errors.New("tag api down")
+		mc := &simpleTestMonarch{setTagsErr: tagErr}
 		tx := &monarch.Transaction{ID: "txn-3"}
 
 		err := ApplySingleTransaction(
@@ -136,7 +137,7 @@ func TestApplySingleTransaction_PreservesTagsAndSkipsNoopTagWrite(t *testing.T) 
 			SyncMetadataConfig{SyncTagID: "sync-tag"},
 			logger, "ORD-3",
 		)
-		require.NoError(t, err)
+		require.ErrorIs(t, err, tagErr)
 		assert.Contains(t, logBuf.String(), "Failed to apply sync tag")
 	})
 }
@@ -208,19 +209,55 @@ func TestApplySplitTransaction_ParentAndChildrenMetadata(t *testing.T) {
 		assert.Equal(t, []string{"user-vacation"}, mc.tagsByTxnID["child-1"])
 	})
 
-	t.Run("warns gracefully when GetSplits or secondary updates fail after UpdateSplits succeeds", func(t *testing.T) {
+	t.Run("warns and returns joined errors when GetSplits or secondary updates fail after UpdateSplits succeeds", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		getSplitsErr := errors.New("get splits failed")
+		setTagsErr := errors.New("set tags failed")
 		mc := &simpleTestMonarch{
-			getSplitsErr: errors.New("get splits failed"),
-			setTagsErr:   errors.New("set tags failed"),
+			getSplitsErr: getSplitsErr,
+			setTagsErr:   setTagsErr,
 		}
 		tx := &monarch.Transaction{ID: "parent-err"}
 
 		err := ApplySplitTransaction(ctx, mc, tx, splits, true, SyncMetadataConfig{SyncTagID: "sync-tag"}, logger, "ORD-ERR")
-		require.NoError(t, err)
+		require.ErrorIs(t, err, setTagsErr)
+		require.ErrorIs(t, err, getSplitsErr)
 		assert.Contains(t, logBuf.String(), "Failed to apply sync tag to split parent transaction")
 		assert.Contains(t, logBuf.String(), "Failed to load split children for metadata sync")
+	})
+
+	t.Run("joins parent and all child metadata errors without short-circuiting", func(t *testing.T) {
+		parentErr := errors.New("update failed")
+		tagErr := errors.New("tag failed")
+		mc := &simpleTestMonarch{
+			updateErr:  parentErr,
+			setTagsErr: tagErr,
+			splitsByTxnID: map[string][]*monarch.TransactionSplit{
+				"parent-all": {
+					{ID: "child-1"},
+					{ID: "child-2"},
+				},
+			},
+		}
+		tx := &monarch.Transaction{ID: "parent-all"}
+
+		err := ApplySplitTransaction(ctx, mc, tx, splits, true, SyncMetadataConfig{SyncTagID: "sync-tag"}, nil, "ORD-ALL")
+		require.ErrorIs(t, err, parentErr)
+		require.ErrorIs(t, err, tagErr)
+		assert.Len(t, mc.updateCalls, 3, "parent and both children must be attempted")
+	})
+
+	t.Run("returns parent metadata error even when GetSplits is skipped", func(t *testing.T) {
+		parentErr := errors.New("parent review update failed")
+		mc := &simpleTestMonarch{
+			updateErr:    parentErr,
+			getSplitsErr: errors.New("should not call GetSplits"),
+		}
+		tx := &monarch.Transaction{ID: "parent-no-children"}
+
+		err := ApplySplitTransaction(ctx, mc, tx, splits, false, SyncMetadataConfig{}, nil, "ORD-PARENT-ONLY")
+		require.ErrorIs(t, err, parentErr)
 	})
 }
 
@@ -396,19 +433,24 @@ func TestApply_NilLoggerWarningPathsDoNotPanic(t *testing.T) {
 	splits := []*monarch.TransactionSplit{{CategoryID: "a", Amount: -25}, {CategoryID: "b", Amount: -20}}
 
 	t.Run("ApplySingleTransaction with nil logger and failing tag write", func(t *testing.T) {
-		mc := &simpleTestMonarch{setTagsErr: errors.New("tag api down")}
+		tagErr := errors.New("tag api down")
+		mc := &simpleTestMonarch{setTagsErr: tagErr}
 		cfg := SyncMetadataConfig{SyncTagID: "tag-sync"}
-		require.NoError(t, ApplySingleTransaction(ctx, mc, tx, nil, false, cfg, nil, "ORD-WARN-1"))
+		require.ErrorIs(t, ApplySingleTransaction(ctx, mc, tx, nil, false, cfg, nil, "ORD-WARN-1"), tagErr)
 		assert.True(t, mc.updateCalled)
 	})
 
 	t.Run("ApplySplitTransaction with nil logger and failing metadata/tag/GetSplits writes", func(t *testing.T) {
+		tagErr := errors.New("tag api down")
+		splitsErr := errors.New("splits fetch down")
 		mc := &simpleTestMonarch{
-			setTagsErr:   errors.New("tag api down"),
-			getSplitsErr: errors.New("splits fetch down"),
+			setTagsErr:   tagErr,
+			getSplitsErr: splitsErr,
 		}
 		cfg := SyncMetadataConfig{SyncTagID: "tag-sync"}
-		require.NoError(t, ApplySplitTransaction(ctx, mc, tx, splits, true, cfg, nil, "ORD-WARN-2"))
+		err := ApplySplitTransaction(ctx, mc, tx, splits, true, cfg, nil, "ORD-WARN-2")
+		require.ErrorIs(t, err, tagErr)
+		require.ErrorIs(t, err, splitsErr)
 		assert.True(t, mc.updateSplitsCaled)
 		assert.True(t, mc.updateCalled)
 	})
