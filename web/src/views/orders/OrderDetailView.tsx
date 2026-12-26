@@ -1,0 +1,1170 @@
+import { createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
+import { ApiError, isUnauthorizedError } from "../../api";
+import { formatCurrency, formatTimestamp } from "../../format";
+import { Link } from "../../router";
+import {
+  ErrCodeMonarchAuthFailed,
+  ErrCodeOrderAlreadyReverted,
+  ErrCodeOrderNotRevertible,
+  ErrCodeUndoConflict,
+  type LedgerListResponse,
+  type OrderDetailResponse,
+  type UndoPlanResponse,
+  type UndoResponse,
+  type UndoSnapshotsResponse,
+} from "../../types.generated";
+import {
+  applyUndo,
+  getOrder,
+  getOrderLedgers,
+  getUndoPlan,
+  getUndoSnapshots,
+  orderHref,
+  orderStatusClass,
+} from "./api";
+import "./orders.css";
+
+type LoadResult<T> =
+  | { kind: "ok"; data: T }
+  | { kind: "not_found"; message: string }
+  | { kind: "unavailable"; message: string }
+  | { kind: "error"; message: string };
+
+interface UndoErrorState {
+  message: string;
+  clearPlan: boolean;
+}
+
+async function fetchSafe<T>(fn: () => Promise<T>): Promise<LoadResult<T>> {
+  try {
+    return { kind: "ok", data: await fn() };
+  } catch (err) {
+    if (isUnauthorizedError(err)) {
+      throw err;
+    }
+    if (err instanceof ApiError) {
+      if (err.status === 404) {
+        return { kind: "not_found", message: err.message };
+      }
+      if (err.status === 503) {
+        return { kind: "unavailable", message: err.message };
+      }
+      if (err.status === 502) {
+        return { kind: "error", message: `${err.message} (local API token preserved)` };
+      }
+      return { kind: "error", message: err.message };
+    }
+    return { kind: "error", message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function mapUndoError(err: unknown): UndoErrorState {
+  if (err instanceof ApiError) {
+    if (err.status === 404) {
+      return {
+        message: `Order or undo snapshot not found: ${err.message}`,
+        clearPlan: true,
+      };
+    }
+    if (err.status === 409) {
+      switch (err.code) {
+        case ErrCodeUndoConflict:
+          return {
+            message: `Undo conflict: ${err.message}`,
+            clearPlan: false,
+          };
+        case ErrCodeOrderAlreadyReverted:
+          return {
+            message: `Order already reverted: ${err.message}`,
+            clearPlan: true,
+          };
+        case ErrCodeOrderNotRevertible:
+          return {
+            message: `Order not revertible: ${err.message}`,
+            clearPlan: true,
+          };
+        default:
+          return {
+            message: `Conflict: ${err.message}`,
+            clearPlan: false,
+          };
+      }
+    }
+    if (err.status === 502) {
+      const prefix =
+        err.code === ErrCodeMonarchAuthFailed ? "Monarch authentication failed" : "Monarch error";
+      return {
+        message: `${prefix}: ${err.message}. Local API token preserved.`,
+        clearPlan: false,
+      };
+    }
+    if (err.status === 503) {
+      return {
+        message: `Undo service unavailable: ${err.message}`,
+        clearPlan: false,
+      };
+    }
+    return { message: err.message, clearPlan: false };
+  }
+  return {
+    message: err instanceof Error ? err.message : String(err),
+    clearPlan: false,
+  };
+}
+
+function formatConfidence(value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) {
+    return "—";
+  }
+  return `${Math.round(value * 100)}%`;
+}
+
+function formatActionKind(kind: string): string {
+  return kind.replace(/_/g, " ");
+}
+
+function actionBadgeClass(kind: string): string {
+  switch (kind) {
+    case "restore":
+      return "badge-ok";
+    case "legacy_unsplit_only":
+    case "legacy_no_snapshot":
+    case "missing_in_monarch":
+      return "badge-warn";
+    case "cannot_restore_deleted":
+    case "owned_by_other_order":
+      return "badge-fail";
+    default:
+      return "badge-muted";
+  }
+}
+
+export function OrderDetailView(props: { params: Record<string, string> }) {
+  const orderId = () => props.params.id ?? "";
+
+  // Initial loads are strictly offline (order detail, ledger history, undo snapshots).
+  // Live Monarch calls (GET /api/undo/plan, POST /api/undo) only fire on explicit clicks.
+  const initialOrder = createMemo(() => fetchSafe(() => getOrder(orderId())));
+  const initialLedgers = createMemo(() => fetchSafe(() => getOrderLedgers(orderId())));
+  const initialSnapshots = createMemo(() => fetchSafe(() => getUndoSnapshots(orderId())));
+
+  const [refreshedOrder, setRefreshedOrder] = createSignal<LoadResult<OrderDetailResponse> | null>(
+    null,
+  );
+  const [refreshedLedgers, setRefreshedLedgers] =
+    createSignal<LoadResult<LedgerListResponse> | null>(null);
+  const [refreshedSnapshots, setRefreshedSnapshots] =
+    createSignal<LoadResult<UndoSnapshotsResponse> | null>(null);
+
+  const [undoPlan, setUndoPlan] = createSignal<UndoPlanResponse | null>(null);
+  const [confirmingUndo, setConfirmingUndo] = createSignal(false);
+  const [undoBusy, setUndoBusy] = createSignal<"preview" | "apply" | null>(null);
+  const [undoError, setUndoError] = createSignal<string | null>(null);
+  const [undoResult, setUndoResult] = createSignal<UndoResponse | null>(null);
+  const [authError, setAuthError] = createSignal<ApiError | null>(null);
+
+  let disposed = false;
+  let undoSeq = 0;
+  let refreshSeq = 0;
+
+  onSettled(() => {
+    return () => {
+      disposed = true;
+    };
+  });
+
+  // Propagate 401 unauthorized from imperative undo/refresh actions to App's <Errored>.
+  const authGuard = createMemo(() => {
+    const err = authError();
+    if (err) {
+      throw err;
+    }
+    return null;
+  });
+
+  const orderResult = () => refreshedOrder() ?? initialOrder();
+  const ledgerResult = () => refreshedLedgers() ?? initialLedgers();
+  const snapshotResult = () => refreshedSnapshots() ?? initialSnapshots();
+
+  const orderData = createMemo(() => {
+    const res = orderResult();
+    return res.kind === "ok" ? res.data : undefined;
+  });
+  const orderNotFound = createMemo(() => {
+    const res = orderResult();
+    return res.kind === "not_found" ? res.message : undefined;
+  });
+  const orderUnavailable = createMemo(() => {
+    const res = orderResult();
+    return res.kind === "unavailable" ? res.message : undefined;
+  });
+  const orderError = createMemo(() => {
+    const res = orderResult();
+    return res.kind === "error" ? res.message : undefined;
+  });
+
+  const ledgerData = createMemo(() => {
+    const res = ledgerResult();
+    return res.kind === "ok" ? res.data : undefined;
+  });
+  const ledgerUnavailable = createMemo(() => {
+    const res = ledgerResult();
+    return res.kind === "unavailable" ? res.message : undefined;
+  });
+  const ledgerError = createMemo(() => {
+    const res = ledgerResult();
+    return res.kind === "error" || res.kind === "not_found" ? res.message : undefined;
+  });
+
+  const snapshotData = createMemo(() => {
+    const res = snapshotResult();
+    return res.kind === "ok" ? res.data : undefined;
+  });
+  const snapshotNotFound = createMemo(() => {
+    const res = snapshotResult();
+    return res.kind === "not_found" ? res.message : undefined;
+  });
+  const snapshotUnavailable = createMemo(() => {
+    const res = snapshotResult();
+    return res.kind === "unavailable" ? res.message : undefined;
+  });
+  const snapshotError = createMemo(() => {
+    const res = snapshotResult();
+    return res.kind === "error" ? res.message : undefined;
+  });
+
+  async function refreshAfterUndo(targetOrderId: string) {
+    const seq = ++refreshSeq;
+    const [nextOrder, nextLedgers, nextSnapshots] = await Promise.allSettled([
+      fetchSafe(() => getOrder(targetOrderId)),
+      fetchSafe(() => getOrderLedgers(targetOrderId)),
+      fetchSafe(() => getUndoSnapshots(targetOrderId)),
+    ]);
+    if (disposed || seq !== refreshSeq) {
+      return;
+    }
+    for (const outcome of [nextOrder, nextLedgers, nextSnapshots]) {
+      if (outcome.status === "rejected" && isUnauthorizedError(outcome.reason)) {
+        setAuthError(outcome.reason);
+        return;
+      }
+    }
+    if (nextOrder.status === "fulfilled") {
+      setRefreshedOrder(nextOrder.value);
+    }
+    if (nextLedgers.status === "fulfilled") {
+      setRefreshedLedgers(nextLedgers.value);
+    }
+    if (nextSnapshots.status === "fulfilled") {
+      setRefreshedSnapshots(nextSnapshots.value);
+    }
+  }
+
+  async function handlePreviewUndo() {
+    if (undoBusy() !== null) {
+      return;
+    }
+    const targetOrderId = orderId();
+    const seq = ++undoSeq;
+    setUndoBusy("preview");
+    setUndoError(null);
+    setConfirmingUndo(false);
+    setUndoResult(null);
+    try {
+      const plan = await getUndoPlan(targetOrderId);
+      if (disposed || seq !== undoSeq) {
+        return;
+      }
+      setUndoPlan(plan);
+    } catch (err) {
+      if (disposed || seq !== undoSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const mapped = mapUndoError(err);
+      setUndoError(mapped.message);
+      if (mapped.clearPlan) {
+        setUndoPlan(null);
+      }
+    } finally {
+      if (!disposed && seq === undoSeq) {
+        setUndoBusy(null);
+      }
+    }
+  }
+
+  async function handleConfirmUndo() {
+    if (undoBusy() !== null || undoPlan() === null) {
+      return;
+    }
+    const targetOrderId = orderId();
+    const seq = ++undoSeq;
+    setUndoBusy("apply");
+    setUndoError(null);
+    try {
+      const res = await applyUndo(targetOrderId, false);
+      if (disposed || seq !== undoSeq) {
+        return;
+      }
+      setUndoResult(res);
+      setUndoPlan(null);
+      setConfirmingUndo(false);
+      void refreshAfterUndo(targetOrderId);
+    } catch (err) {
+      if (disposed || seq !== undoSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const mapped = mapUndoError(err);
+      setUndoError(mapped.message);
+      setConfirmingUndo(false);
+      if (mapped.clearPlan) {
+        setUndoPlan(null);
+      }
+    } finally {
+      if (!disposed && seq === undoSeq) {
+        setUndoBusy(null);
+      }
+    }
+  }
+
+  return (
+    <div class="orders-stack">
+      {authGuard()}
+
+      <Link href="/orders" class="back-link">
+        ← Back to Orders
+      </Link>
+
+      <Show when={orderNotFound()}>
+        {(msg) => (
+          <section class="not-found" aria-labelledby="order-missing-heading">
+            <h2 id="order-missing-heading">Order not found</h2>
+            <p class="empty-state">
+              Could not find order <code class="mono">{orderId()}</code> ({msg()}).
+            </p>
+            <Link href="/orders" class="btn-secondary">
+              Back to Orders
+            </Link>
+          </section>
+        )}
+      </Show>
+
+      <Show when={orderUnavailable()}>
+        {(msg) => (
+          <p role="status" class="notice-banner">
+            Order details unavailable: {msg()}
+          </p>
+        )}
+      </Show>
+
+      <Show when={orderError()}>
+        {(msg) => (
+          <p role="alert" class="error-banner">
+            Could not load order: {msg()}
+          </p>
+        )}
+      </Show>
+
+      <Show when={orderData()}>
+        {(o) => (
+          <>
+            <header class="detail-header">
+              <div class="detail-title-row">
+                <h2 class="mono">{o().order_id}</h2>
+                <span class="badge badge-muted">{o().provider}</span>
+                <span class={["badge", orderStatusClass(o().status)]}>{o().status}</span>
+                <Show when={o().dry_run}>
+                  <span class="badge badge-muted">dry-run</span>
+                </Show>
+              </div>
+              <Show when={o().error_message}>
+                {(msg) => (
+                  <p role="alert" class="error-banner">
+                    {msg()}
+                  </p>
+                )}
+              </Show>
+            </header>
+
+            <section class="detail-section" aria-labelledby="order-meta-heading">
+              <h3 id="order-meta-heading">Order summary</h3>
+              <dl class="meta-grid">
+                <div class="meta-item">
+                  <dt>Order date</dt>
+                  <dd class="tabular">{o().order_date}</dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Processed at</dt>
+                  <dd class="tabular">
+                    <time datetime={o().processed_at}>{formatTimestamp(o().processed_at)}</time>
+                  </dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Order total</dt>
+                  <dd class="tabular">{formatCurrency(o().order_total)}</dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Subtotal</dt>
+                  <dd class="tabular">{formatCurrency(o().order_subtotal)}</dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Tax</dt>
+                  <dd class="tabular">{formatCurrency(o().order_tax)}</dd>
+                </div>
+                <Show when={o().order_tip !== undefined}>
+                  <div class="meta-item">
+                    <dt>Tip</dt>
+                    <dd class="tabular">{formatCurrency(o().order_tip ?? 0)}</dd>
+                  </div>
+                </Show>
+                <div class="meta-item">
+                  <dt>Transaction amount</dt>
+                  <dd class="tabular">{formatCurrency(o().transaction_amount)}</dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Items / Splits</dt>
+                  <dd class="tabular">
+                    {o().item_count} / {o().split_count}
+                  </dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Category</dt>
+                  <dd>{o().category_name || o().category_id || "—"}</dd>
+                </div>
+                <div class="meta-item">
+                  <dt>Primary transaction</dt>
+                  <dd class="mono">{o().transaction_id || "—"}</dd>
+                </div>
+                <Show when={o().monarch_notes}>
+                  {(notes) => (
+                    <div class="meta-item meta-span-full">
+                      <dt>Monarch notes</dt>
+                      <dd>{notes()}</dd>
+                    </div>
+                  )}
+                </Show>
+              </dl>
+
+              <Show when={o().multi_delivery_data?.is_multi_delivery}>
+                <div class="card">
+                  <div class="cell-badges">
+                    <strong>Multi-delivery consolidation</strong>
+                    <span class="badge badge-muted">
+                      {o().multi_delivery_data?.charge_count ?? 0} charges
+                    </span>
+                    <Show when={o().multi_delivery_data?.unfinished_merge}>
+                      <span class="badge badge-warn">Unfinished merge</span>
+                    </Show>
+                  </div>
+                  <Show when={o().multi_delivery_data?.consolidated_transaction_id}>
+                    {(txnId) => (
+                      <p class="cell-subtext">
+                        Consolidated txn: <code class="mono">{txnId()}</code>
+                      </p>
+                    )}
+                  </Show>
+                  <Show when={(o().multi_delivery_data?.original_transaction_ids?.length ?? 0) > 0}>
+                    <p class="cell-subtext">
+                      Original txns:{" "}
+                      <code class="mono">
+                        {o().multi_delivery_data?.original_transaction_ids?.join(", ")}
+                      </code>
+                    </p>
+                  </Show>
+                  <Show when={o().multi_delivery_data?.merged_total !== undefined}>
+                    <p class="cell-subtext tabular">
+                      Merged total: {formatCurrency(o().multi_delivery_data?.merged_total ?? 0)}
+                    </p>
+                  </Show>
+                </div>
+              </Show>
+            </section>
+
+            <section class="detail-section" aria-labelledby="order-items-heading">
+              <h3 id="order-items-heading">Items ({o().items?.length ?? 0})</h3>
+              <Show
+                when={(o().items?.length ?? 0) > 0}
+                fallback={<p class="empty-state">No items recorded.</p>}
+              >
+                <div class="table-wrap">
+                  <table class="runs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Item</th>
+                        <th scope="col">SKU</th>
+                        <th scope="col" class="num">
+                          Qty
+                        </th>
+                        <th scope="col" class="num">
+                          Unit price
+                        </th>
+                        <th scope="col" class="num">
+                          Total
+                        </th>
+                        <th scope="col">Category</th>
+                        <th scope="col">Source</th>
+                        <th scope="col" class="num">
+                          Confidence
+                        </th>
+                        <th scope="col">Flags</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={o().items ?? []}>
+                        {(item) => (
+                          <tr>
+                            <td>{item.name}</td>
+                            <td class="mono">{item.sku || "—"}</td>
+                            <td class="num tabular">{item.quantity}</td>
+                            <td class="num tabular">{formatCurrency(item.unit_price)}</td>
+                            <td class="num tabular">{formatCurrency(item.total_price)}</td>
+                            <td>{item.category || item.category_id || "—"}</td>
+                            <td>
+                              {item.source || "—"}
+                              <Show when={item.cache_source}>
+                                {(cs) => <span class="cell-subtext">cache: {cs()}</span>}
+                              </Show>
+                            </td>
+                            <td class="num tabular">{formatConfidence(item.confidence)}</td>
+                            <td>
+                              <span class="cell-badges">
+                                <Show when={item.needs_review}>
+                                  <span class="badge badge-warn">Needs review</span>
+                                </Show>
+                                <Show when={item.unmapped}>
+                                  <span class="badge badge-fail">Unmapped</span>
+                                </Show>
+                                <Show when={!item.needs_review && !item.unmapped}>
+                                  <span class="meta-label">—</span>
+                                </Show>
+                              </span>
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </Show>
+            </section>
+
+            <section class="detail-section" aria-labelledby="order-splits-heading">
+              <h3 id="order-splits-heading">Splits ({o().splits?.length ?? 0})</h3>
+              <Show
+                when={(o().splits?.length ?? 0) > 0}
+                fallback={<p class="empty-state">No splits recorded.</p>}
+              >
+                <div class="table-wrap">
+                  <table class="runs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Category</th>
+                        <th scope="col" class="num">
+                          Amount
+                        </th>
+                        <th scope="col" class="num">
+                          Items
+                        </th>
+                        <th scope="col">Notes</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={o().splits ?? []}>
+                        {(split) => (
+                          <tr>
+                            <td>{split.category_name || split.category_id}</td>
+                            <td class="num tabular">{formatCurrency(split.amount)}</td>
+                            <td class="num tabular">{split.items?.length ?? 0}</td>
+                            <td>{split.notes || "—"}</td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </Show>
+            </section>
+
+            <section class="detail-section" aria-labelledby="order-txns-heading">
+              <h3 id="order-txns-heading">Monarch transactions ({o().transactions.length})</h3>
+              <Show
+                when={o().transactions.length > 0}
+                fallback={<p class="empty-state">No Monarch transaction links recorded.</p>}
+              >
+                <div class="table-wrap">
+                  <table class="runs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Transaction ID</th>
+                        <th scope="col">Role</th>
+                        <th scope="col" class="num">
+                          Amount
+                        </th>
+                        <th scope="col">Category</th>
+                        <th scope="col">Observed</th>
+                        <th scope="col">State</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={o().transactions}>
+                        {(txn) => (
+                          <tr>
+                            <td class="mono">
+                              {txn.transaction_id}
+                              <Show when={txn.notes}>
+                                {(notes) => <span class="cell-subtext">{notes()}</span>}
+                              </Show>
+                            </td>
+                            <td>{txn.role}</td>
+                            <td class="num tabular">{formatCurrency(txn.amount)}</td>
+                            <td>{txn.category_name || txn.category_id || "—"}</td>
+                            <td class="tabular">
+                              {txn.observed_at ? formatTimestamp(txn.observed_at) : "—"}
+                            </td>
+                            <td>
+                              <Show
+                                when={txn.superseded_at}
+                                fallback={<span class="badge badge-ok">Active</span>}
+                              >
+                                {(ts) => (
+                                  <span class="badge badge-muted">
+                                    Superseded {formatTimestamp(ts())}
+                                  </span>
+                                )}
+                              </Show>
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </Show>
+            </section>
+
+            <section class="detail-section" aria-labelledby="order-attempts-heading">
+              <h3 id="order-attempts-heading">Processing attempts ({o().attempts.length})</h3>
+              <Show
+                when={o().attempts.length > 0}
+                fallback={<p class="empty-state">No processing attempts recorded.</p>}
+              >
+                <div class="table-wrap">
+                  <table class="runs-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Attempt</th>
+                        <th scope="col">Run</th>
+                        <th scope="col">Timestamp</th>
+                        <th scope="col">Status</th>
+                        <th scope="col" class="num">
+                          Total
+                        </th>
+                        <th scope="col">Transaction</th>
+                        <th scope="col">Error</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={o().attempts}>
+                        {(attempt) => (
+                          <tr>
+                            <td class="tabular">#{attempt.id}</td>
+                            <td class="tabular">{attempt.run_id ?? "—"}</td>
+                            <td class="tabular">
+                              {formatTimestamp(attempt.created_at || attempt.processed_at)}
+                            </td>
+                            <td>
+                              <span class="cell-badges">
+                                <span class={["badge", orderStatusClass(attempt.status)]}>
+                                  {attempt.status}
+                                </span>
+                                <Show when={attempt.dry_run}>
+                                  <span class="badge badge-muted">dry-run</span>
+                                </Show>
+                              </span>
+                            </td>
+                            <td class="num tabular">{formatCurrency(attempt.order_total)}</td>
+                            <td class="mono">{attempt.transaction_id || "—"}</td>
+                            <td>{attempt.error_message || "—"}</td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                </div>
+              </Show>
+            </section>
+
+            <section class="detail-section" aria-labelledby="order-ledgers-heading">
+              <h3 id="order-ledgers-heading">Payment charge / ledger history</h3>
+              <Loading fallback={<p class="loading-state">Loading ledgers…</p>}>
+                <Show when={ledgerUnavailable()}>
+                  {(msg) => (
+                    <p role="status" class="notice-banner">
+                      Ledger history unavailable: {msg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={ledgerError()}>
+                  {(msg) => (
+                    <p role="alert" class="error-banner">
+                      Could not load ledger history: {msg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={ledgerData()}>
+                  {(data) => (
+                    <Show
+                      when={data().ledgers.length > 0}
+                      fallback={
+                        <p class="empty-state">No payment ledgers recorded for this order.</p>
+                      }
+                    >
+                      <div class="ledger-list">
+                        <For each={data().ledgers}>
+                          {(ledger) => (
+                            <div class="card">
+                              <div class="ledger-card-head">
+                                <span class="cell-badges">
+                                  <strong>Version {ledger.ledger_version}</strong>
+                                  <span class="badge badge-muted">{ledger.ledger_state}</span>
+                                  <span
+                                    class={[
+                                      "badge",
+                                      {
+                                        "badge-ok": ledger.is_valid,
+                                        "badge-fail": !ledger.is_valid,
+                                      },
+                                    ]}
+                                  >
+                                    {ledger.is_valid ? "Valid" : "Invalid"}
+                                  </span>
+                                  <Show when={ledger.has_refunds}>
+                                    <span class="badge badge-warn">Has refunds</span>
+                                  </Show>
+                                </span>
+                                <span class="tabular">{formatCurrency(ledger.total_charged)}</span>
+                              </div>
+                              <div class="ledger-meta">
+                                <span>Fetched: {formatTimestamp(ledger.fetched_at)}</span>
+                                <span class="tabular">
+                                  {ledger.charge_count} charge
+                                  {ledger.charge_count === 1 ? "" : "s"}
+                                </span>
+                                <Show when={ledger.payment_method_types}>
+                                  {(pm) => <span>Methods: {pm()}</span>}
+                                </Show>
+                                <Show when={ledger.sync_run_id !== undefined}>
+                                  <span>Run #{ledger.sync_run_id}</span>
+                                </Show>
+                              </div>
+                              <Show when={ledger.validation_notes}>
+                                {(notes) => <p class="cell-subtext">{notes()}</p>}
+                              </Show>
+                              <Show when={(ledger.charges?.length ?? 0) > 0}>
+                                <div class="table-wrap">
+                                  <table class="runs-table">
+                                    <thead>
+                                      <tr>
+                                        <th scope="col" class="num">
+                                          Seq
+                                        </th>
+                                        <th scope="col">Charged at</th>
+                                        <th scope="col">Type</th>
+                                        <th scope="col" class="num">
+                                          Amount
+                                        </th>
+                                        <th scope="col">Payment method</th>
+                                        <th scope="col">Card</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      <For each={ledger.charges ?? []}>
+                                        {(charge) => (
+                                          <tr>
+                                            <td class="num tabular">{charge.charge_sequence}</td>
+                                            <td class="tabular">
+                                              {charge.charged_at
+                                                ? formatTimestamp(charge.charged_at)
+                                                : "—"}
+                                            </td>
+                                            <td>{charge.charge_type}</td>
+                                            <td class="num tabular">
+                                              {formatCurrency(charge.charge_amount)}
+                                            </td>
+                                            <td>{charge.payment_method || "—"}</td>
+                                            <td>
+                                              {charge.card_type || charge.card_last_four
+                                                ? `${charge.card_type ?? "Card"}${charge.card_last_four ? ` •••• ${charge.card_last_four}` : ""}`
+                                                : "—"}
+                                            </td>
+                                          </tr>
+                                        )}
+                                      </For>
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </Show>
+                            </div>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  )}
+                </Show>
+              </Loading>
+            </section>
+
+            <section class="card undo-workbench" aria-labelledby="undo-workbench-heading">
+              <div class="undo-head">
+                <div>
+                  <h3 id="undo-workbench-heading">Two-step Undo Workbench</h3>
+                  <span class="meta-label">
+                    Offline snapshots load on mount. Live Monarch access only runs when you click
+                    Preview Undo or Confirm Undo.
+                  </span>
+                </div>
+              </div>
+
+              <Show when={undoResult()}>
+                {(res) => (
+                  <div role="status" class="ok-banner">
+                    <p>
+                      Undo applied for <code class="mono">{res().order_id}</code>: restored{" "}
+                      {res().transactions_restored} transaction
+                      {res().transactions_restored === 1 ? "" : "s"}, unsplit{" "}
+                      {res().transactions_unsplit}
+                      {res().local_state_reset ? ", local state reset." : "."}
+                    </p>
+                    <Show when={(res().warnings?.length ?? 0) > 0}>
+                      <ul class="warning-list">
+                        <For each={res().warnings ?? []}>{(w) => <li>{w}</li>}</For>
+                      </ul>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={undoError()}>
+                {(msg) => (
+                  <p role="alert" class="error-banner">
+                    {msg()}
+                  </p>
+                )}
+              </Show>
+
+              <Loading fallback={<p class="loading-state">Loading offline snapshots…</p>}>
+                <Show when={snapshotUnavailable()}>
+                  {(msg) => (
+                    <p role="status" class="notice-banner">
+                      Undo snapshots unavailable: {msg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={snapshotNotFound()}>
+                  {(msg) => (
+                    <p role="status" class="notice-banner">
+                      No undo snapshot record found: {msg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={snapshotError()}>
+                  {(msg) => (
+                    <p role="alert" class="error-banner">
+                      Could not load undo snapshots: {msg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={snapshotData()}>
+                  {(s) => (
+                    <>
+                      <div class="cell-badges">
+                        <span
+                          class={[
+                            "badge",
+                            {
+                              "badge-ok": s().revertible,
+                              "badge-muted": !s().revertible,
+                            },
+                          ]}
+                        >
+                          {s().revertible ? "Revertible" : "Not revertible"}
+                        </span>
+                        <span
+                          class={[
+                            "badge",
+                            {
+                              "badge-ok": s().has_snapshots,
+                              "badge-warn": !s().has_snapshots,
+                            },
+                          ]}
+                        >
+                          {s().has_snapshots
+                            ? `${s().snapshots.length} snapshot${s().snapshots.length === 1 ? "" : "s"}`
+                            : "No snapshots"}
+                        </span>
+                        <span class="meta-label">Status: {s().status}</span>
+                        <Show
+                          when={s().snapshot_order_id && s().snapshot_order_id !== s().order_id}
+                        >
+                          <span class="meta-label">
+                            Snapshot owner:{" "}
+                            <Link href={orderHref(s().snapshot_order_id)} class="order-link mono">
+                              {s().snapshot_order_id}
+                            </Link>
+                          </span>
+                        </Show>
+                      </div>
+
+                      <Show when={(s().related_order_ids?.length ?? 0) > 0}>
+                        <div class="related-links">
+                          <span class="meta-label">Related orders:</span>
+                          <For each={s().related_order_ids ?? []}>
+                            {(relId) => (
+                              <Link href={orderHref(relId)} class="order-link mono">
+                                {relId}
+                              </Link>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+
+                      <Show when={s().snapshots.length > 0}>
+                        <div class="table-wrap">
+                          <table class="runs-table">
+                            <thead>
+                              <tr>
+                                <th scope="col">Transaction ID</th>
+                                <th scope="col">Role</th>
+                                <th scope="col" class="num">
+                                  Orig amount
+                                </th>
+                                <th scope="col">Orig date</th>
+                                <th scope="col">Orig merchant</th>
+                                <th scope="col">Orig category</th>
+                                <th scope="col">Flags</th>
+                                <th scope="col">Captured</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <For each={s().snapshots}>
+                                {(item) => (
+                                  <tr>
+                                    <td class="mono">{item.transaction_id}</td>
+                                    <td>{item.role}</td>
+                                    <td class="num tabular">
+                                      {formatCurrency(item.original_amount)}
+                                    </td>
+                                    <td class="tabular">{item.original_date || "—"}</td>
+                                    <td>{item.original_merchant_name || "—"}</td>
+                                    <td>
+                                      {item.original_category_name ||
+                                        item.original_category_id ||
+                                        "—"}
+                                    </td>
+                                    <td>
+                                      <span class="cell-badges">
+                                        <Show when={item.was_split}>
+                                          <span class="badge badge-muted">was split</span>
+                                        </Show>
+                                        <Show when={item.was_consolidated}>
+                                          <span class="badge badge-warn">consolidated</span>
+                                        </Show>
+                                        <Show when={item.owner_modified}>
+                                          <span class="badge badge-muted">owner modified</span>
+                                        </Show>
+                                        <Show when={item.original_needs_review}>
+                                          <span class="badge badge-warn">needs review</span>
+                                        </Show>
+                                      </span>
+                                    </td>
+                                    <td class="tabular">{formatTimestamp(item.captured_at)}</td>
+                                  </tr>
+                                )}
+                              </For>
+                            </tbody>
+                          </table>
+                        </div>
+                      </Show>
+
+                      <Show when={!s().revertible && !undoResult()}>
+                        <p class="meta-label">
+                          This order cannot be reverted (status: {s().status}).
+                        </p>
+                      </Show>
+
+                      <div class="undo-actions">
+                        <button
+                          type="button"
+                          class="btn-primary"
+                          disabled={!s().revertible || undoBusy() !== null || undoResult() !== null}
+                          onClick={() => void handlePreviewUndo()}
+                        >
+                          {undoBusy() === "preview" ? "Previewing…" : "Preview Undo"}
+                        </button>
+                        <Show when={undoPlan() !== null && !confirmingUndo()}>
+                          <button
+                            type="button"
+                            class="btn-danger"
+                            disabled={undoBusy() !== null}
+                            onClick={() => setConfirmingUndo(true)}
+                          >
+                            Apply Undo
+                          </button>
+                        </Show>
+                      </div>
+                    </>
+                  )}
+                </Show>
+              </Loading>
+
+              <Show when={undoPlan()}>
+                {(plan) => (
+                  <div class="undo-plan">
+                    <div class="cell-badges">
+                      <strong>Undo preview</strong>
+                      <span class="meta-label tabular">
+                        {plan().actions.length} action
+                        {plan().actions.length === 1 ? "" : "s"}
+                      </span>
+                    </div>
+
+                    <Show when={(plan().warnings?.length ?? 0) > 0}>
+                      <div role="status" class="warn-banner">
+                        <ul class="warning-list">
+                          <For each={plan().warnings ?? []}>{(w) => <li>{w}</li>}</For>
+                        </ul>
+                      </div>
+                    </Show>
+
+                    <Show
+                      when={plan().actions.length > 0}
+                      fallback={
+                        <p class="empty-state">No Monarch transaction changes are planned.</p>
+                      }
+                    >
+                      <For each={plan().actions}>
+                        {(action) => (
+                          <div class="undo-action-card">
+                            <div class="undo-action-head">
+                              <span class="cell-badges">
+                                <span class={["badge", actionBadgeClass(action.kind)]}>
+                                  {formatActionKind(action.kind)}
+                                </span>
+                                <span class="mono">{action.transaction_id}</span>
+                                <span class="meta-label">{action.role}</span>
+                              </span>
+                              <span class="tabular">
+                                {formatCurrency(action.amount)}
+                                {action.date ? ` · ${action.date}` : ""}
+                              </span>
+                            </div>
+                            <Show when={action.merchant_name}>
+                              {(name) => <span class="meta-label">Merchant: {name()}</span>}
+                            </Show>
+                            <Show when={action.target_transaction_id}>
+                              {(target) => (
+                                <span class="meta-label">
+                                  Target txn: <code class="mono">{target()}</code>
+                                </span>
+                              )}
+                            </Show>
+                            <Show when={action.need_unsplit}>
+                              <span class="meta-label">
+                                Will unsplit ({action.current_split_count} current splits)
+                              </span>
+                            </Show>
+                            <Show when={(action.warnings?.length ?? 0) > 0}>
+                              <div role="status" class="warn-banner">
+                                <ul class="warning-list">
+                                  <For each={action.warnings ?? []}>{(w) => <li>{w}</li>}</For>
+                                </ul>
+                              </div>
+                            </Show>
+                            <Show when={action.changes.length > 0}>
+                              <div class="table-wrap">
+                                <table class="runs-table">
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">Field</th>
+                                      <th scope="col">Before</th>
+                                      <th scope="col">After</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    <For each={action.changes}>
+                                      {(change) => (
+                                        <tr>
+                                          <td class="mono">{change.field}</td>
+                                          <td>
+                                            <span
+                                              class={{
+                                                "diff-empty": change.before === "",
+                                              }}
+                                            >
+                                              {change.before === "" ? "(empty)" : change.before}
+                                            </span>
+                                          </td>
+                                          <td>
+                                            <span
+                                              class={{
+                                                "diff-empty": change.after === "",
+                                              }}
+                                            >
+                                              {change.after === "" ? "(empty)" : change.after}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      )}
+                                    </For>
+                                  </tbody>
+                                </table>
+                              </div>
+                            </Show>
+                          </div>
+                        )}
+                      </For>
+                    </Show>
+
+                    <Show when={confirmingUndo()}>
+                      <div class="inline-confirm" role="alertdialog" aria-label="Confirm undo">
+                        <span>
+                          Restore Monarch transaction(s) for <code class="mono">{orderId()}</code>{" "}
+                          and reset local order state to <strong>reverted</strong>?
+                        </span>
+                        <div class="inline-confirm-actions">
+                          <button
+                            type="button"
+                            class="btn-danger"
+                            disabled={undoBusy() !== null}
+                            onClick={() => void handleConfirmUndo()}
+                          >
+                            {undoBusy() === "apply" ? "Applying…" : "Confirm Undo"}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-secondary"
+                            disabled={undoBusy() !== null}
+                            onClick={() => setConfirmingUndo(false)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+            </section>
+          </>
+        )}
+      </Show>
+    </div>
+  );
+}
