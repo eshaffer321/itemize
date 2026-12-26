@@ -27,7 +27,7 @@ GREEN=\033[0;32m
 YELLOW=\033[1;33m
 NC=\033[0m # No Color
 
-.PHONY: all build build-go web web-types clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
+.PHONY: all build build-go web web-types check-web-types-staged clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
 
 ## help: Display this help message
 help:
@@ -129,6 +129,10 @@ check-fmt-staged:
 	fi
 	@echo "$(GREEN)Staged formatting check passed!$(NC)"
 
+## check-web-types-staged: Verify staged web TypeScript API types match Go DTOs without modifying files
+check-web-types-staged:
+	@$(GOCMD) run ./scripts/checkwebtypes $(TYGO)
+
 ## lint: Run golangci-lint (pinned version, same as CI) using the repo config
 lint:
 	@echo "$(GREEN)Running golangci-lint $(GOLANGCI_LINT_VERSION)...$(NC)"
@@ -150,7 +154,7 @@ deps:
 	@echo "$(GREEN)Dependencies updated!$(NC)"
 
 ## pre-commit-local: Run local pre-commit checks without modifying files
-pre-commit-local: check-fmt-staged lint vet
+pre-commit-local: check-fmt-staged check-web-types-staged lint vet
 	@echo "$(GREEN)Running tests...$(NC)"
 	$(GOTEST) ./...
 	@echo "$(GREEN)Pre-commit checks passed!$(NC)"

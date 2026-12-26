@@ -437,6 +437,22 @@ func TestSecurityDocsAndReleaseVerificationPresent(t *testing.T) {
 	}
 }
 
+func TestPreCommitChecksStagedWebTypes(t *testing.T) {
+	root := repoRoot(t)
+
+	makefileBytes, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	makefile := string(makefileBytes)
+	if !strings.Contains(makefile, "pre-commit-local: check-fmt-staged check-web-types-staged lint vet") {
+		t.Fatal("Makefile pre-commit-local must include check-web-types-staged")
+	}
+	if !strings.Contains(makefile, "$(GOCMD) run ./scripts/checkwebtypes $(TYGO)") {
+		t.Fatal("Makefile check-web-types-staged target must invoke $(GOCMD) run ./scripts/checkwebtypes $(TYGO)")
+	}
+}
+
 func repoRoot(t *testing.T) string {
 	t.Helper()
 
