@@ -2,8 +2,67 @@
   color-scheme: light dark;
   font-family: system-ui, sans-serif;
 }
+
 main {
   max-width: 56rem;
   margin: 2rem auto;
   padding: 0 1rem;
+}
+
+.app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.app-header h1 {
+  margin: 0;
+}
+
+.token-card {
+  max-width: 28rem;
+  padding: 1.25rem;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+  border-radius: 0.5rem;
+}
+
+.token-card h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}
+
+.token-hint {
+  margin: 0 0 1rem;
+  opacity: 0.85;
+  line-height: 1.4;
+}
+
+.token-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.token-form input {
+  font: inherit;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-radius: 0.35rem;
+}
+
+.token-form button,
+.app-header button {
+  align-self: flex-start;
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+  cursor: pointer;
+}
+
+.error-banner {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border-left: 3px solid #c62828;
+  background: color-mix(in srgb, #c62828 12%, transparent);
 }
