@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
+import { formatDuration, formatTimestamp } from "./format";
 import type {
   DoctorCheckGroup,
   DoctorCheckResponse,
@@ -65,31 +66,6 @@ function runStatusClass(status: string): string {
     default:
       return "badge-muted";
   }
-}
-
-function formatDuration(ms: number): string {
-  if (ms < 1) {
-    return "<1 ms";
-  }
-  if (ms >= 1000) {
-    return `${(ms / 1000).toFixed(2)} s`;
-  }
-  return `${ms} ms`;
-}
-
-function formatTimestamp(raw: string): string {
-  if (!raw) {
-    return "—";
-  }
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) {
-    return raw;
-  }
-  return date
-    .toISOString()
-    .replace("T", " ")
-    .replace(/\.\d+Z$/, " UTC")
-    .replace("Z", " UTC");
 }
 
 function formatWindow(status: StatusResponse): string {

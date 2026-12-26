@@ -2,11 +2,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   clearStoredToken,
+  deleteJSON,
   getDoctor,
   getJSON,
   getStatus,
   getStoredToken,
   isUnauthorizedError,
+  postJSON,
+  putJSON,
+  requestJSON,
   setStoredToken,
   subscribeTokenChange,
   validateApiToken,
@@ -15,6 +19,8 @@ import {
   type DoctorCheckGroup,
   type DoctorCheckStatus,
   type DoctorResponse,
+  ErrCodeConflict,
+  ErrCodeForbidden,
   ErrCodeMonarchAuthFailed,
   ErrCodeServiceUnavailable,
   ErrCodeUnauthorized,
@@ -576,5 +582,206 @@ describe("api", () => {
     expect(result.summary.failed).toBe(1);
     expect(result.checks[1]?.status).toBe("fail");
     expect(result.checks[1]?.fix).toBe("Run itemize connect monarch");
+  });
+
+  it("postJSON and putJSON always send Content-Type: application/json including empty bodies", async () => {
+    setStoredToken("mut-token");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ started: true }))
+      .mockResolvedValueOnce(jsonResponse({ updated: true }))
+      .mockResolvedValueOnce(jsonResponse({ cleared: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(postJSON("/api/learn")).resolves.toEqual({ ok: true });
+    await expect(postJSON("/api/sync", { provider: "costco", dry_run: true })).resolves.toEqual({
+      started: true,
+    });
+    await expect(putJSON("/api/owners/costco", { owner: "Shared" })).resolves.toEqual({
+      updated: true,
+    });
+    await expect(putJSON("/api/owners/costco")).resolves.toEqual({ cleared: true });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/learn", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer mut-token",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/sync", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer mut-token",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ provider: "costco", dry_run: true }),
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/owners/costco", {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer mut-token",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ owner: "Shared" }),
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(4, "/api/owners/costco", {
+      method: "PUT",
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer mut-token",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+  });
+
+  it("deleteJSON omits Content-Type by default and includes JSON when a body is supplied", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ deleted: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ deleted: 2 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(deleteJSON("/api/cache?key=milk")).resolves.toEqual({ deleted: 1 });
+    await expect(deleteJSON("/api/cache", { body: { key: "eggs" } })).resolves.toEqual({
+      deleted: 2,
+    });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/cache?key=milk", {
+      method: "DELETE",
+      headers: { Accept: "application/json" },
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/cache", {
+      method: "DELETE",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ key: "eggs" }),
+    });
+  });
+
+  it("forwards AbortSignal and propagates abort errors untouched", async () => {
+    const controller = new AbortController();
+    const abortErr = new DOMException("aborted", "AbortError");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(abortErr);
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      postJSON("/api/learn", { dry_run: true }, { signal: controller.signal }),
+    ).resolves.toEqual({
+      ok: true,
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/learn", {
+      method: "POST",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ dry_run: true }),
+      signal: controller.signal,
+    });
+
+    const err = await requestJSON("/api/status", { signal: controller.signal }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).toBe(abortErr);
+    expect(err).not.toBeInstanceOf(ApiError);
+  });
+
+  it("handles 204 No Content and empty 200 responses when allowEmpty is enabled", async () => {
+    const noContent = new Response(null, { status: 204 });
+    const jsonSpy = vi.spyOn(noContent, "json");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(noContent)
+      .mockResolvedValueOnce(new Response("", { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(deleteJSON<void>("/api/sync/job-1")).resolves.toBeUndefined();
+    expect(jsonSpy).not.toHaveBeenCalled();
+    await expect(
+      postJSON<void>("/api/cache/clear", {}, { allowEmpty: true }),
+    ).resolves.toBeUndefined();
+    await expect(
+      postJSON<{ ok: boolean }>("/api/cache/clear", {}, { allowEmpty: true }),
+    ).resolves.toEqual({ ok: true });
+  });
+
+  it("clears token on mutation 401 unauthorized while preserving it on 403, 409, 502, and 503", async () => {
+    setStoredToken("active-token");
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: ErrCodeForbidden, message: "loopback required" },
+          { status: 403, statusText: "Forbidden" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: ErrCodeConflict, message: "sync already running" },
+          { status: 409, statusText: "Conflict" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: ErrCodeMonarchAuthFailed, message: "Monarch expired" },
+          { status: 502, statusText: "Bad Gateway" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: ErrCodeServiceUnavailable, message: "unavailable" },
+          { status: 503, statusText: "Service Unavailable" },
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { code: ErrCodeUnauthorized, message: "authentication required" },
+          { status: 401, statusText: "Unauthorized" },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const err403 = (await postJSON("/api/auth/openai/start").catch((e: unknown) => e)) as ApiError;
+    expect(err403.status).toBe(403);
+    expect(err403.code).toBe(ErrCodeForbidden);
+    expect(err403.tokenRejected).toBe(false);
+    expect(getStoredToken()).toBe("active-token");
+
+    const err409 = (await postJSON("/api/sync").catch((e: unknown) => e)) as ApiError;
+    expect(err409.status).toBe(409);
+    expect(err409.code).toBe(ErrCodeConflict);
+    expect(err409.tokenRejected).toBe(false);
+    expect(getStoredToken()).toBe("active-token");
+
+    const err502 = (await putJSON("/api/owners/costco", { owner: "Shared" }).catch(
+      (e: unknown) => e,
+    )) as ApiError;
+    expect(err502.status).toBe(502);
+    expect(err502.code).toBe(ErrCodeMonarchAuthFailed);
+    expect(isUnauthorizedError(err502)).toBe(false);
+    expect(getStoredToken()).toBe("active-token");
+
+    const err503 = (await deleteJSON("/api/cache").catch((e: unknown) => e)) as ApiError;
+    expect(err503.status).toBe(503);
+    expect(err503.code).toBe(ErrCodeServiceUnavailable);
+    expect(getStoredToken()).toBe("active-token");
+
+    const err401 = (await postJSON("/api/learn").catch((e: unknown) => e)) as ApiError;
+    expect(err401.status).toBe(401);
+    expect(err401.tokenRejected).toBe(true);
+    expect(getStoredToken()).toBeNull();
   });
 });

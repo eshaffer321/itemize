@@ -17,12 +17,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
-// PreflightSummary captures upfront Monarch validation results before running targets.
-type PreflightSummary struct {
-	TotalCategories    int `json:"total_categories"`
-	EligibleCategories int `json:"eligible_categories"`
-}
-
 // HasData reports whether Monarch preflight populated category counts.
 func (p PreflightSummary) HasData() bool {
 	return p.TotalCategories > 0 || p.EligibleCategories > 0

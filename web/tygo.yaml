@@ -10,14 +10,99 @@ packages:
     fallback_type: "unknown"
     indent: "  "
 
+  - path: "github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+    output_path: "web/src/types.credentials.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    enum_style: "union"
+    indent: "  "
+
+  - path: "github.com/eshaffer321/itemize/internal/application/unmatched"
+    output_path: "web/src/types.unmatched.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    indent: "  "
+
+  - path: "github.com/eshaffer321/itemize/internal/application/learn"
+    output_path: "web/src/types.learn.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    indent: "  "
+
+  - path: "github.com/eshaffer321/itemize/internal/application/sync"
+    output_path: "web/src/types.sync.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    indent: "  "
+
+  - path: "github.com/eshaffer321/itemize/internal/application/targets"
+    output_path: "web/src/types.targets.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    enum_style: "union"
+    indent: "  "
+
   - path: "github.com/eshaffer321/itemize/internal/api/dto"
     output_path: "web/src/types.generated.ts"
     frontmatter: |
+      import type { AuthKind, RedactedStatus } from "./types.credentials.generated";
+      import type {
+        ProjectedProposal,
+        ProjectedSkip,
+        Summary as LearnSummary,
+      } from "./types.learn.generated";
       import type { FormattedOrderSummary, ProviderRunStatus } from "./types.status.generated";
-      export type { FormattedOrderSummary, ProviderRunStatus };
+      import type {
+        FormattedItemReport,
+        FormattedOrderReport,
+        FormattedSplitReport,
+        PreflightSummary,
+        SourceCounts,
+      } from "./types.sync.generated";
+      import type { SkipReason, SkippedTarget } from "./types.targets.generated";
+      import type {
+        Order as UnmatchedOrder,
+        SuggestedRetry as UnmatchedSuggestedRetry,
+        Summary as UnmatchedSummary,
+      } from "./types.unmatched.generated";
+      export type {
+        AuthKind,
+        FormattedItemReport,
+        FormattedOrderReport,
+        FormattedOrderSummary,
+        FormattedSplitReport,
+        LearnSummary,
+        PreflightSummary,
+        ProjectedProposal,
+        ProjectedSkip,
+        ProviderRunStatus,
+        RedactedStatus,
+        SkipReason,
+        SkippedTarget,
+        SourceCounts,
+        UnmatchedOrder,
+        UnmatchedSuggestedRetry,
+        UnmatchedSummary,
+      };
     type_mappings:
+      credentials.RedactedStatus: "RedactedStatus"
+      learnsvc.ProjectedProposal: "ProjectedProposal"
+      learnsvc.ProjectedSkip: "ProjectedSkip"
+      learnsvc.Summary: "LearnSummary"
       status.ProviderRunStatus: "ProviderRunStatus"
       status.FormattedOrderSummary: "FormattedOrderSummary"
+      appsync.SourceCounts: "SourceCounts"
+      appsync.FormattedOrderReport: "FormattedOrderReport"
+      appsync.PreflightSummary: "PreflightSummary"
+      targets.SkippedTarget: "SkippedTarget"
+      appunmatched.Order: "UnmatchedOrder"
+      appunmatched.Summary: "UnmatchedSummary"
+      appunmatched.SuggestedRetry: "UnmatchedSuggestedRetry"
     fallback_type: "unknown"
     enum_style: "union"
     indent: "  "
