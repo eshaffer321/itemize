@@ -95,6 +95,19 @@ func (p *Provider) DisplayName() string {
 	return "Walmart"
 }
 
+func cancelledFetchError(ctx context.Context, err error, prefix string) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		return fmt.Errorf("%s: %w", prefix, ctxErr)
+	}
+	return nil
+}
+
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, cleanup, err := p.openClient("walmart sync")
@@ -164,8 +177,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		isInStore := summary.FulfillmentType == "IN_STORE"
 		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
+			if cancelErr := cancelledFetchError(ctx, err, "cancelled during order fetch"); cancelErr != nil {
+				return providers.FetchResult{}, cancelErr
 			}
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return providers.FetchResult{}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
@@ -231,13 +244,16 @@ func (p *Provider) fetchPurchaseHistory(ctx context.Context, client walmartAPI, 
 		resp, err := client.GetPurchaseHistory(ctx, req)
 		if err != nil {
 			if page == 1 {
+				if cancelErr := cancelledFetchError(ctx, err, "cancelled during purchase history fetch"); cancelErr != nil {
+					return nil, nil, cancelErr
+				}
 				return nil, nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", err)
+			if cancelErr := cancelledFetchError(ctx, err, "cancelled during purchase history fetch"); cancelErr != nil {
+				return nil, nil, cancelErr
 			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", ctxErr)
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", err)
 			}
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return nil, nil, fmt.Errorf("walmart session rejected while fetching purchase history (page %d): %w", page, err)

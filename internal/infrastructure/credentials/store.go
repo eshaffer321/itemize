@@ -993,6 +993,12 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 					activeClearErr = s.saveKeyringActiveLocked("", s.now().UTC(), clearSeq, fileMeta.WriteID)
 				}
 			}
+		} else if idxErr == nil {
+			legacyOtherActive := normalizeProvider(idx.ActiveProvider)
+			if legacyOtherActive != "" && legacyOtherActive != key &&
+				fileActiveErr == nil && fileMeta.Provider == key && fileMeta.UpdatedAt.IsZero() {
+				keyringHasNewerOtherActive = true
+			}
 		}
 	}
 

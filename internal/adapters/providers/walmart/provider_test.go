@@ -324,6 +324,63 @@ func TestProvider_FetchOrders_PartialDetailFailures(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.Empty(t, res.Orders)
 	})
+
+	t.Run("per-request deadline exceeded while caller ctx is live degrades to partial error", func(t *testing.T) {
+		perReqTimeout := fmt.Errorf("request timed out: %w", context.DeadlineExceeded)
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "slow-1", GroupID: "g1"},
+					{OrderID: "ok-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"slow-1": perReqTimeout},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "ok-1", res.Orders[0].GetID())
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], context.DeadlineExceeded)
+	})
+
+	t.Run("caller ctx canceled while detail reports deadline exceeded is fatal", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+		defer cancel()
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "ok-1", GroupID: "g1"},
+					{OrderID: "slow-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"slow-1": context.DeadlineExceeded},
+			fn: func(orderID string) {
+				if orderID == "slow-1" {
+					cancel()
+				}
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+	})
+
+	t.Run("caller ctx canceled while GetPurchaseHistory reports deadline exceeded wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+		defer cancel()
+		client := &fakeWalmartClient{
+			historyFn: func(_ context.Context, _ walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
+				cancel()
+				return nil, context.DeadlineExceeded
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+	})
 }
 
 func TestDedupeOrderSummariesByID(t *testing.T) {

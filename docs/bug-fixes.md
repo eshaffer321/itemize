@@ -12,6 +12,28 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Provider timeout handling, Return Center security, cookie clobber, SIWC refresh cleanup, and legacy keyring active pointer fixes
+
+**Description**
+- **Walmart `FetchOrders` (F3):** Treated per-request `context.DeadlineExceeded` timeouts on detail fetches as fatal cancellations even when the caller context was still live, and could wrap `context.DeadlineExceeded` instead of `context.Canceled` when the caller canceled during `GetPurchaseHistory`. (GraphQL validation and cursor pagination landed separately in #399.)
+- **Amazon Return Center & cookie save race (F2):** `returnHistoryClient.Fetch` did not wrap `amazongo.ErrSignInRequired` on sign-in pages (degrading exit code 3 to a non-order error), `resolveReturnURL` and the Return Center HTTP client did not restrict URLs/redirects to HTTPS `amazon.com` / `*.amazon.com` hosts, RMA detail fetches had no context-cancellable pacing, and `Provider.saveCookies` could overwrite newer cookies written by a concurrent `connect amazon` after `getClient` loaded an older snapshot.
+- **Target `FetchOrders` (F3):** Treated per-request `context.DeadlineExceeded` timeouts as fatal when caller `ctx` was live. (Incomplete history `PartialErrors` and `MaxOrders` invoice capping landed separately in #396.)
+- **OpenAI SIWC token refresh (F5):** Treated `credentials.IsFallbackCleanupError` from `store.Set` as a hard failure, caching `pendingRefresh` and failing the LLM call despite the rotated token already being committed in the keyring.
+- **Legacy keyring active pointer on `Delete` (F6, #373):** When `keyringActiveUser` was missing (`ErrKeyringNotFound`) and the legacy keyring index had a distinct `ActiveProvider`, deleting a fallback-file provider whose active pointer had a zero timestamp stamped a newer clear timestamp that masked the legacy active provider.
+
+**Regression tests** `TestProvider_FetchOrders_PartialDetailFailures` in `internal/adapters/providers/walmart/provider_test.go`; `TestReturnHistoryClient_RejectsAmazonSignInPage`, `TestReturnHistoryClientRejectsSignInOnReturnDetail`, `TestReturnParsingRejectsIncompleteRecordsAndHandlesURLVariants`, `TestReturnHistoryClient_RedirectSecurityAndPacing` in `internal/adapters/providers/amazon/returns_test.go`; `TestProvider_SaveCookiesRespectsDisconnectLeaseAndRemovedFile` in `internal/adapters/providers/amazon/provider_test.go`; `TestFetchOrdersErrors` in `internal/adapters/providers/target/provider_test.go`; `TestSIWCClient_HealthCheck_AndEdgeCases/FallbackCleanupError_on_refresh_or_pending_retry_counts_as_committed_save_with_Warn_log` in `internal/adapters/clients/openai/siwc_test.go`; `TestStore_DeletePreservesLegacyKeyringActivePointer` in `internal/infrastructure/credentials/store_test.go`.
+
+**Fix**
+- Added `cancelledFetchError(ctx, err, prefix)` in Walmart `FetchOrders`/`fetchPurchaseHistory` so per-request `context.DeadlineExceeded` timeouts on detail fetches degrade to `PartialErrors` when caller `ctx` is live while caller cancellations wrap `context.Canceled`.
+- Wrapped `amazongo.ErrSignInRequired` on Return Center sign-in HTML and sign-in redirects (and `amazongo.ErrBlocked` on captcha redirects), enforced HTTPS `amazon.com` / `*.amazon.com` (default/443 port, no userinfo or trailing dot) in `resolveReturnURL` and a `httpsec.WrapSafeClient`-backed `CheckRedirect` guard, paced RMA detail fetches with `llmretry.SleepWithContext`, and recorded/checked a SHA-256 cookie file digest across `getClient` and `saveCookies` (under the Amazon cookie lease, refreshing the digest after a successful save).
+- Updated Target `FetchOrders` to use `fatalFetchError(ctx, err)` (matching Amazon/Costco) so per-request timeouts when caller `ctx` is live degrade to `PartialErrors` while caller cancellation/deadline aborts fatally.
+- Treated `credentials.IsFallbackCleanupError` as a committed save with a `slog.Warn` log in both OpenAI SIWC fresh-refresh and pending-retry paths (clearing `pendingRefresh` and falling back to the committed record if reload `Get` fails on cleanup error).
+- In `credentials.fallbackStore.deleteLocked`, avoided stamping a clear timestamp on the fallback file when `loadKeyringActiveLocked` returns `ErrKeyringNotFound`, the legacy keyring index names a distinct `ActiveProvider`, and the fallback file's `"key"` active pointer has a zero timestamp.
+
+**Reference** Issue #373; branch `fix/provider-and-credential-reliability`.
+
+---
+
 ### 2026-12-26: Walmart `FetchOrders` silently truncated purchase history at default `Limit: 10` without following `NextPageCursor`
 
 **Description** In `internal/adapters/providers/walmart/provider.go`, `FetchOrders` called `GetPurchaseHistory` only once with `Limit: 0` (which `walmart-client-go` defaults to `10`), ignored `PageInfo.NextPageCursor`, and did not validate `resp` or `OrderHistoryV2.OrderGroups` via `connectadapter.ValidateWalmartHistoryResponse`. Accounts with more than 10 order groups in the requested window silently dropped older orders (or split-fulfillment groups on later pages), a `nil` response panicked, and HTTP 200 GraphQL errors (with `resp != nil` and `OrderGroups == nil`) silently truncated results as empty.

@@ -1003,4 +1003,45 @@ func TestProvider_SaveCookiesRespectsDisconnectLeaseAndRemovedFile(t *testing.T)
 	providerRemoved.saveCookies(clientRemoved)
 	assert.False(t, clientRemoved.cookiesSaved, "saveCookies must not resurrect a cookie snapshot removed by disconnect")
 	assert.NoFileExists(t, cookieFile)
+
+	// 4. When connect refreshes the cookie file after getClient loaded the old
+	// snapshot, saveCookies must skip overwriting the newer cookies.
+	oldCookies := []*amazongo.Cookie{
+		{Name: "session-id", Value: "old-session", Domain: ".amazon.com", Path: "/"},
+		{Name: "session-token", Value: "old-token", Domain: ".amazon.com", Path: "/"},
+		{Name: "ubid-main", Value: "old-ubid", Domain: ".amazon.com", Path: "/"},
+		{Name: "at-main", Value: "old-at", Domain: ".amazon.com", Path: "/"},
+	}
+	newCookies := []*amazongo.Cookie{
+		{Name: "session-id", Value: "new-session", Domain: ".amazon.com", Path: "/"},
+		{Name: "session-token", Value: "new-token", Domain: ".amazon.com", Path: "/"},
+		{Name: "ubid-main", Value: "new-ubid", Domain: ".amazon.com", Path: "/"},
+		{Name: "at-main", Value: "new-at", Domain: ".amazon.com", Path: "/"},
+	}
+	writeAmazonCookieFile(t, cookieFile, oldCookies)
+	providerLoaded := NewProvider(nil, &ProviderConfig{CookieFile: cookieFile})
+	loadedClient, err := providerLoaded.getClient()
+	require.NoError(t, err)
+
+	// Simulate concurrent `itemize connect amazon` replacing cookies.json on disk.
+	writeAmazonCookieFile(t, cookieFile, newCookies)
+	refreshedBytes, err := os.ReadFile(cookieFile)
+	require.NoError(t, err)
+
+	providerLoaded.saveCookies(loadedClient)
+	afterBytes, err := os.ReadFile(cookieFile)
+	require.NoError(t, err)
+	assert.Equal(t, refreshedBytes, afterBytes, "saveCookies must not clobber cookies refreshed on disk since load")
+
+	// 5. When the file has NOT changed since load, saveCookies persists and
+	// refreshes its recorded digest so a second save also succeeds.
+	providerUnchanged := NewProvider(nil, &ProviderConfig{CookieFile: cookieFile})
+	_, err = providerUnchanged.getClient()
+	require.NoError(t, err)
+	fakeSaved := &fakeAmazonClient{}
+	providerUnchanged.saveCookies(fakeSaved)
+	assert.True(t, fakeSaved.cookiesSaved)
+	fakeSaved2 := &fakeAmazonClient{}
+	providerUnchanged.saveCookies(fakeSaved2)
+	assert.True(t, fakeSaved2.cookiesSaved)
 }
