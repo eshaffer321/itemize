@@ -21,17 +21,6 @@ type CacheCommandOptions struct {
 	ReviewThreshold float64
 }
 
-// RunCacheCommand executes `itemize cache <list|delete|clear|suggest-rules>` against repo.
-func RunCacheCommand(repo storage.CategoryCacheRepository, args []string, out io.Writer) error {
-	return RunCacheCommandWithOptions(repo, CacheCommandOptions{}, args, out)
-}
-
-// RunCacheCommandWithRules executes `itemize cache` subcommands while accounting
-// for existing deterministic config rules when suggesting new rules.
-func RunCacheCommandWithRules(repo storage.CategoryCacheRepository, existingRules []config.CategorizationRule, args []string, out io.Writer) error {
-	return RunCacheCommandWithOptions(repo, CacheCommandOptions{ExistingRules: existingRules}, args, out)
-}
-
 // RunCacheCommandWithOptions executes `itemize cache` subcommands with explicit rules and threshold options.
 func RunCacheCommandWithOptions(repo storage.CategoryCacheRepository, opts CacheCommandOptions, args []string, out io.Writer) error {
 	if len(args) == 0 {

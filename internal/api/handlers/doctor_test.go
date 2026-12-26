@@ -291,7 +291,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 		var sawOwner string
 		deps := doctor.Deps{
 			CheckMonarch: func(_ context.Context, c *config.Config, _ bool) (doctor.MonarchStatus, error) {
-				sawOwner = c.ResolveOwner("walmart", "")
+				sawOwner = c.ResolveTargetOwner("walmart", "", false)
 				return doctor.MonarchStatus{CredentialSource: clients.CredentialSourceEnv}, nil
 			},
 		}

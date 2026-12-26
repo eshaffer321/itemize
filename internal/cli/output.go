@@ -55,19 +55,6 @@ func (s outputStyler) wrap(code, text string) string {
 	return code + text + ansiReset
 }
 
-// FprintStartupBanner prints a compact one-line banner immediately before
-// external fetches start so slow provider scrapes never look hung.
-func FprintStartupBanner(
-	w io.Writer,
-	providerName string,
-	dryRun bool,
-	lookbackDays, maxOrders int,
-	force, noCache bool,
-	account, orderID string,
-) {
-	FprintStartupBannerWithOwner(w, providerName, dryRun, lookbackDays, maxOrders, force, noCache, account, orderID, "")
-}
-
 // FprintStartupBannerWithOwner prints a compact one-line startup banner with
 // an optional configured Monarch transaction owner.
 func FprintStartupBannerWithOwner(
@@ -414,11 +401,6 @@ func pluralize(n int, singular, plural string) string {
 		return singular
 	}
 	return plural
-}
-
-// PrintSyncSummary prints the sync result summary to stdout.
-func PrintSyncSummary(result *sync.Result, store storage.Repository, dryRun bool) {
-	FprintSyncSummary(os.Stdout, result, store, dryRun, false)
 }
 
 // FprintSyncSummary prints the sync result summary to w. When inlineOrderReports

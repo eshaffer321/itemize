@@ -715,10 +715,10 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		}
 		return errorf(stderr, "%v", err)
 	}
-	failProviderMsg := func(code int, account, owner, cookieFile, format string, args ...any) int {
+	failProviderMsg := func(code int, owner, cookieFile, format string, args ...any) int {
 		msg := fmt.Sprintf(format, args...)
 		if flags.JSON {
-			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, owner, flags, cookieFile, errors.New(msg), time.Now()))
+			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, "", owner, flags, cookieFile, errors.New(msg), time.Now()))
 			return code
 		}
 		return errorCodef(code, stderr, "%s", msg)
@@ -733,7 +733,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	}
 
 	if flags.CookieFileSet && providerName != "amazon" && providerName != "homedepot" {
-		return failProviderMsg(ExitCodeUsage, "", "", "", "-cookie-file is only supported for the amazon and homedepot providers")
+		return failProviderMsg(ExitCodeUsage, "", "", "-cookie-file is only supported for the amazon and homedepot providers")
 	}
 	cfg := r.deps.LoadConfig()
 	if flags.CookieFile != "" && providerName == "homedepot" {
@@ -745,7 +745,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	defer cleanup()
 
 	if providerName != "amazon" && len(flags.ExtraArgs) > 0 {
-		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Unexpected positional arguments are only supported for the amazon provider")
+		return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "Unexpected positional arguments are only supported for the amazon provider")
 	}
 
 	amazonAccount := ""
@@ -756,10 +756,10 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			amazonAccount, err = ResolveAmazonAccount(cfg, flags.Account, flags.ExtraArgs)
 		}
 		if err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
+			return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
 		}
 		if err := targets.ValidateAccountName(providerName, amazonAccount); err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
+			return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
 		}
 	}
 
@@ -767,7 +767,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if providerName == "target" {
 		targetAccount = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
 		if err := targets.ValidateAccountName(providerName, targetAccount); err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
+			return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
 		}
 	}
 
@@ -775,12 +775,12 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if providerName == "costco" {
 		costcoAccount = config.ResolveDefaultAccount(cfg, targets.ProviderCostco, flags.Account)
 		if err := targets.ValidateAccountName(providerName, costcoAccount); err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
+			return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
 		}
 	}
 
 	if !targets.SupportsAccounts(providerName) && flags.Account != "" {
-		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon, target, and costco providers")
+		return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon, target, and costco providers")
 	}
 
 	switch targetSubcommand {
@@ -804,13 +804,13 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.ListAccounts {
 		if providerName != "amazon" && providerName != "costco" {
 			if flags.JSON {
-				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon and costco providers")
+				return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon and costco providers")
 			}
 			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon and costco providers")
 			return ExitCodeUsage
 		}
 		if len(flags.ExtraArgs) > 0 {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
+			return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
 		}
 		var (
 			accounts        []string
@@ -830,7 +830,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			usageHint = "Use with: itemize amazon -account <name>"
 		}
 		if err != nil {
-			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to list %s accounts: %v", targets.ProviderTitle(providerName), err)
+			return failProviderMsg(ExitCodeError, "", targets.FixCookieFile(cfg, providerName), "Failed to list %s accounts: %v", targets.ProviderTitle(providerName), err)
 		}
 		if err := renderListAccounts(stdout, cfg, providerName, accounts, hasNamedDefault, flags.JSON, emptyHint, usageHint); err != nil {
 			return failProvider(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), err)
@@ -914,14 +914,14 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if providerName == targets.ProviderCostco && (rawAccount == "" || rawAccount == "default") {
 		costcoAccounts, hasNamedDefault, discErr := r.deps.ListCostcoAccounts()
 		if discErr != nil {
-			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to discover Costco accounts: %v", discErr)
+			return failProviderMsg(ExitCodeError, "", targets.FixCookieFile(cfg, providerName), "Failed to discover Costco accounts: %v", discErr)
 		}
 		singleDisc.CostcoAccounts = costcoAccounts
 		singleDisc.CostcoHasNamedDefault = hasNamedDefault
 	}
 	singleTarget, targetErr := targets.ResolveSingleTarget(cfg, singleDisc, providerName, rawAccount)
 	if targetErr != nil {
-		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", targetErr.Error())
+		return failProviderMsg(ExitCodeUsage, "", targets.FixCookieFile(cfg, providerName), "%s", targetErr.Error())
 	}
 
 	flush := r.deps.InitTelemetry()
@@ -1223,30 +1223,32 @@ func defaultRunHistory(cfg *config.Config, flags HistoryFlags, out io.Writer) er
 	return RunHistoryCommand(store, flags, out)
 }
 
-func defaultRunMultiSync(
-	ctx context.Context,
+func initSyncRuntime(
 	cfg *config.Config,
-	flags MultiSyncFlags,
 	rootLogger *slog.Logger,
-	out io.Writer,
-) (*sync.MultiRunResult, error) {
-	if !flags.DryRun {
-		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, "sync")
+	dryRun, noCache bool,
+	lockOp string,
+) (*storage.Storage, *clients.Clients, *slog.Logger, func(), error) {
+	var lock *procguard.Guard
+	if !dryRun {
+		var err error
+		lock, err = procguard.TryAcquire(cfg.Storage.DatabasePath, lockOp)
 		if err != nil {
-			return nil, &stagedError{stage: "lock", err: err}
+			return nil, nil, nil, nil, &stagedError{stage: "lock", err: err}
 		}
-		defer lock.Release()
 	}
 
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
-		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
+		if lock != nil {
+			lock.Release()
+		}
+		return nil, nil, nil, nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
 	}
-	defer func() { _ = store.Close() }()
 
 	syncLogger := logging.WithSystem(rootLogger, "sync")
 	var catCache categorizer.Cache
-	if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
+	if cfg.Categorizer.IsCacheEnabled() && !noCache {
 		catCache = clients.NewStorageCache(store, syncLogger)
 	}
 	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
@@ -1254,8 +1256,34 @@ func defaultRunMultiSync(
 		Logger: rootLogger,
 	})
 	if err != nil {
-		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize clients: %w", err)}
+		_ = store.Close()
+		if lock != nil {
+			lock.Release()
+		}
+		return nil, nil, nil, nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize clients: %w", err)}
 	}
+
+	cleanup := func() {
+		_ = store.Close()
+		if lock != nil {
+			lock.Release()
+		}
+	}
+	return store, serviceClients, syncLogger, cleanup, nil
+}
+
+func defaultRunMultiSync(
+	ctx context.Context,
+	cfg *config.Config,
+	flags MultiSyncFlags,
+	rootLogger *slog.Logger,
+	out io.Writer,
+) (*sync.MultiRunResult, error) {
+	store, serviceClients, _, cleanup, err := initSyncRuntime(cfg, rootLogger, flags.DryRun, flags.NoCache, "sync")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 
 	return RunMultiSyncCommand(ctx, cfg, flags, serviceClients, store, rootLogger, out)
 }
@@ -1328,37 +1356,15 @@ func defaultRunProviderSync(
 ) (*sync.Result, error) {
 	providerName := target.Provider
 	account := target.Account
-	if !flags.DryRun {
-		op := providerName
-		if account != "" {
-			op += ":" + account
-		}
-		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, op)
-		if err != nil {
-			return nil, &stagedError{stage: "lock", err: err}
-		}
-		defer lock.Release()
+	op := providerName
+	if account != "" {
+		op += ":" + account
 	}
-
-	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	store, serviceClients, syncLogger, cleanup, err := initSyncRuntime(cfg, rootLogger, flags.DryRun, flags.NoCache, op)
 	if err != nil {
-		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
+		return nil, err
 	}
-	defer func() { _ = store.Close() }()
-
-	syncLogger := logging.WithSystem(rootLogger, "sync")
-
-	var catCache categorizer.Cache
-	if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
-		catCache = clients.NewStorageCache(store, syncLogger)
-	}
-	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
-		Cache:  catCache,
-		Logger: rootLogger,
-	})
-	if err != nil {
-		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize clients: %w", err)}
-	}
+	defer cleanup()
 
 	var provider providers.OrderProvider
 	switch providerName {

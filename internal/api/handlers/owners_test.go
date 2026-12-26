@@ -379,7 +379,7 @@ func TestOwnersHandler_Set(t *testing.T) {
 	})
 
 	t.Run("returns sanitized 500 on persistence failure", func(t *testing.T) {
-		badOwnersPath := filepath.Join(t.TempDir(), "owners.json") // non-yaml rejected by UpdateOwnersInFile
+		badOwnersPath := filepath.Join(t.TempDir(), "owners.json") // non-yaml rejected by UpdateAndMergeOwnersInFile
 		svc, err := owners.NewService(&config.Config{}, badOwnersPath, nil)
 		require.NoError(t, err)
 		h := NewOwnersHandler(svc, nil, true)
@@ -396,9 +396,10 @@ func TestOwnersHandler_Set(t *testing.T) {
 func TestOwnersHandler_Clear(t *testing.T) {
 	t.Run("rejects non-loopback bind with 403 without modifying owners.yaml", func(t *testing.T) {
 		ownersPath := filepath.Join(t.TempDir(), "owners.yaml")
-		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 			{Provider: "walmart", Owner: "Jane"},
-		}))
+		})
+		require.NoError(t, err)
 		svc, err := owners.NewService(&config.Config{}, ownersPath, nil)
 		require.NoError(t, err)
 
@@ -421,10 +422,11 @@ func TestOwnersHandler_Clear(t *testing.T) {
 
 	t.Run("clears offline without Monarch and reports config.yaml fallback", func(t *testing.T) {
 		ownersPath := filepath.Join(t.TempDir(), "owners.yaml")
-		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 			{Provider: "walmart", Owner: "Jane"},
 			{Provider: "costco", Owner: "Shared"},
-		}))
+		})
+		require.NoError(t, err)
 		baseCfg := &config.Config{
 			Providers: config.ProvidersConfig{
 				Walmart: config.WalmartConfig{Owner: "Erick"},

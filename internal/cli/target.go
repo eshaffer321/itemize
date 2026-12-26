@@ -110,15 +110,6 @@ func OpenTargetSession(account string, base *slog.Logger) (*targetgo.Client, str
 // an expired token, so a token about to expire is waited out first (at most this long).
 const targetRenewWindow = 15 * time.Minute
 
-// NewTargetProvider creates a Target provider from the account's saved session, renewed first if
-// its token wouldn't last through a run. Renewed tokens last 24 hours and runs are daily, so most
-// runs renew; the client saves the renewed login at once (the refresh token rotates on renewal).
-// ITEMIZE_TARGET_DUMP_DIR, if set, keeps a copy of every Target response there.
-func NewTargetProvider(cfg *config.Config, verbose bool, account string) (*target.Provider, error) {
-	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
-	return NewTargetProviderWithLogger(cfg, base, account)
-}
-
 // NewTargetProviderWithLogger creates a Target provider deriving its logger from base.
 func NewTargetProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
 	return NewTargetProviderWithContext(context.Background(), cfg, base, account)

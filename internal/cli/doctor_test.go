@@ -1220,7 +1220,7 @@ func TestCheckLLMRecord(t *testing.T) {
 		assert.Equal(t, int32(1), tagsHits.Load())
 		assert.Equal(t, int32(1), v1ModelsHits.Load())
 
-		status, err = checkLLMRecord(t.Context(), credentials.Record{
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",

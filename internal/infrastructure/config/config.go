@@ -325,18 +325,6 @@ type LoggingConfig struct {
 	FilePath string `yaml:"file_path"` // Optional: path to log file (logs to both stderr and file)
 }
 
-// Load reads and parses the config file
-func Load(path string) (*Config, error) {
-	cfg, err := loadRaw(path)
-	if err != nil {
-		return nil, err
-	}
-	if err := ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold); err != nil {
-		return nil, err
-	}
-	return cfg, nil
-}
-
 func loadRaw(path string) (*Config, error) {
 	rootDir, configPath, err := validateConfigPath(path)
 	if err != nil {
@@ -946,36 +934,12 @@ func ResolveDefaultAccount(cfg *Config, provider, account string) string {
 	}
 }
 
-// ResolveOwner resolves the configured household owner for a provider and
-// optional account, falling back from account-specific mapping to provider
-// default. Returns "" when no owner is configured.
-func (c *Config) ResolveOwner(provider, account string) string {
-	if c == nil {
-		return ""
-	}
-	acct := strings.TrimSpace(account)
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "amazon":
-		return resolveAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, ResolveDefaultAccount(c, "amazon", acct), true)
-	case "target":
-		return resolveAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, ResolveDefaultAccount(c, "target", acct), true)
-	case "walmart":
-		return strings.TrimSpace(c.Providers.Walmart.Owner)
-	case "costco":
-		return resolveAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, ResolveDefaultAccount(c, "costco", acct), false)
-	case "homedepot":
-		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
-	default:
-		return ""
-	}
-}
-
 // ResolveTargetOwner resolves the configured household owner for an already-
-// resolved target. Unlike ResolveOwner, it never substitutes AccountName when
-// account is empty, and when distinctLegacy is true (provider-level target or
-// legacy ~/.costco/ coexisting with named ~/.costco/accounts/default/) it
-// returns only the provider-level fallback owner so legacy orders stay distinct
-// from per-account mappings (including "default").
+// resolved target. It never substitutes AccountName when account is empty, and
+// when distinctLegacy is true (provider-level target or legacy ~/.costco/
+// coexisting with named ~/.costco/accounts/default/) it returns only the
+// provider-level fallback owner so legacy orders stay distinct from per-account
+// mappings (including "default").
 func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
 	if c == nil {
 		return ""

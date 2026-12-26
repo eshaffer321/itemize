@@ -55,25 +55,6 @@ type UnmatchedClearJSONOutput struct {
 	DismissedCount int64  `json:"dismissed_count"`
 }
 
-// RunUnmatchedCommand executes `itemize unmatched [list|dismiss|clear]` against repo.
-func RunUnmatchedCommand(repo storage.UnmatchedOrderRepository, args []string, out io.Writer) error {
-	return runUnmatchedCommandAt(repo, args, out, time.Now())
-}
-
-func runUnmatchedCommandAt(
-	repo storage.UnmatchedOrderRepository,
-	args []string,
-	out io.Writer,
-	now time.Time,
-) error {
-	return runUnmatchedWithOpener(func() (storage.UnmatchedOrderRepository, func(), error) {
-		if repo == nil {
-			return nil, nil, fmt.Errorf("unmatched: storage repository is not configured")
-		}
-		return repo, func() {}, nil
-	}, args, out, now)
-}
-
 type unmatchedRepoOpener func() (storage.UnmatchedOrderRepository, func(), error)
 
 func runUnmatchedWithOpener(

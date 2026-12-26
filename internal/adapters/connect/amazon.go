@@ -592,15 +592,6 @@ func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazo
 	return refreshed.Cookies, nil
 }
 
-// ReplaceAmazonCookieSnapshot durably and atomically writes an Amazon cookie
-// snapshot to destination using credentials.WriteFileAtomic (0600 permissions,
-// fsync + parent-dir sync) with symlink refusal and without altering permissions
-// on pre-existing parent directories.
-func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
-	now := time.Now().UTC()
-	return replaceAmazonCookieSnapshotAt(destination, prepareAmazonCookies(cookies, now), fingerprint, now)
-}
-
 func prepareAmazonCookies(cookies []*amazon.Cookie, now time.Time) []*amazon.Cookie {
 	nowUnix := now.Unix()
 	dedup := make(map[string]*amazon.Cookie, len(cookies))

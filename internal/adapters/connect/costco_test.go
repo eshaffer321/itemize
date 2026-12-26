@@ -1541,7 +1541,7 @@ func TestCostcoConnector_MultiAccountStorageDiscoveryConnectAndDisconnect(t *tes
 	assert.Equal(t, legacyDir, resolvedLegacy.ConfigDir)
 
 	// Discovery & Status list all accounts and pick earliest expiry.
-	named, err := ListCostcoAccounts()
+	named, err := listNamedCostcoAccountsIn(costcoDir)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"partner", "second"}, named)
 	all, err := ListAllCostcoAccounts()
@@ -1616,7 +1616,7 @@ func TestCostcoConnector_MultiAccountEdgeCasesAndLeases(t *testing.T) {
 	costcoDir := setIsolatedCostcoDir(t)
 
 	// Missing accounts directory returns empty slice with no error.
-	named, err := ListCostcoAccounts()
+	named, err := listNamedCostcoAccountsIn(costcoDir)
 	require.NoError(t, err)
 	assert.Empty(t, named)
 

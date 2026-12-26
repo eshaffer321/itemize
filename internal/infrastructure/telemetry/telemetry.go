@@ -224,11 +224,6 @@ type CommandMeta struct {
 	Extras map[string]any
 }
 
-// CaptureSync records a successful (or dry-run) sync to usage analytics (PostHog).
-func CaptureSync(provider string, opts sync.Options, result *sync.Result) {
-	CaptureSyncWithMeta(provider, opts, result, SyncMeta{})
-}
-
 // CaptureSyncWithMeta records a sync_complete usage event enriched with SyncMeta
 // to PostHog (never to Sentry).
 func CaptureSyncWithMeta(provider string, opts sync.Options, result *sync.Result, meta SyncMeta) {
@@ -306,11 +301,6 @@ func CaptureCommand(command string, meta CommandMeta) {
 	props["command"] = command
 
 	ph.Capture("command_run", props)
-}
-
-// ClassifyErrorKind categorizes an error into a low-cardinality error_kind tag.
-func ClassifyErrorKind(err error) string {
-	return ClassifyErrorKindForProvider(err, "")
 }
 
 // ClassifyErrorKindForProvider categorizes an error into a low-cardinality

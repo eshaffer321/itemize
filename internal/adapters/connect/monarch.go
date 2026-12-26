@@ -356,7 +356,7 @@ func (c *MonarchConnector) connectPaste(
 		return nil, fmt.Errorf("monarch rejected the pasted session cookie: %w", err)
 	}
 
-	return c.persistMonarchCookie(ctx, cookieHeader, time.Time{}, catCount, 0, commit)
+	return c.persistMonarchCookie(cookieHeader, time.Time{}, catCount, 0, commit)
 }
 
 func (c *MonarchConnector) connectBrowser(
@@ -425,7 +425,7 @@ func (c *MonarchConnector) connectBrowser(
 	// Close the ephemeral browser before entering StateCommitting so Wait
 	// reports the settled credential write without blocking on teardown.
 	_ = sess.Close()
-	summary, err := c.persistMonarchCookie(ctx, cand.cookieHeader, cand.expiresAt, catCount, cand.count, commit)
+	summary, err := c.persistMonarchCookie(cand.cookieHeader, cand.expiresAt, catCount, cand.count, commit)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +433,6 @@ func (c *MonarchConnector) connectBrowser(
 }
 
 func (c *MonarchConnector) persistMonarchCookie(
-	_ context.Context,
 	cookieHeader string,
 	expiresAt time.Time,
 	catCount int,

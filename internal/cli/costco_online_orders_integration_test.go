@@ -225,7 +225,10 @@ func TestCostcoOnlineOrders_EndToEndPaginationNotesOnlyReconcileAndLearn(t *test
 			Query     string         `json:"query"`
 			Variables map[string]any `json:"variables"`
 		}
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gql))
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&gql)) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 
 		switch {
 		case strings.Contains(gql.Query, "getOnlineOrders"):
@@ -282,13 +285,13 @@ func TestCostcoOnlineOrders_EndToEndPaginationNotesOnlyReconcileAndLearn(t *test
 			default:
 				t.Errorf("unexpected online orders page %d", pageNum)
 			}
-			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"getOnlineOrders": []costcogo.OnlineOrdersResponse{resp},
 				},
 			}))
 		case strings.Contains(gql.Query, "receiptsWithCounts"):
-			require.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"receiptsWithCounts": costcogo.ReceiptsWithCountsResponse{},
 				},

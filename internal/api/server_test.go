@@ -1078,9 +1078,10 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 
 		// Non-loopback bind (0.0.0.0) rejects PUT and DELETE /api/owners/walmart with 403 without modifying owners.yaml.
 		ownersPath := t.TempDir() + "/owners.yaml"
-		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		_, err := config.UpdateAndMergeOwnersInFile(&config.Config{}, ownersPath, []config.OwnerUpdate{
 			{Provider: "walmart", Owner: "Erick"},
-		}))
+		})
+		require.NoError(t, err)
 		ownersSvc, err := owners.NewService(&config.Config{}, ownersPath, nil)
 		require.NoError(t, err)
 

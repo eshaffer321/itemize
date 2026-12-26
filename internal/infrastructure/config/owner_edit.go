@@ -145,15 +145,6 @@ func mergeOwnerMap(dst, src map[string]string) map[string]string {
 	return dst
 }
 
-// UpdateOwnersInFile updates provider and per-account Monarch owner mappings in
-// a YAML config file while preserving existing comments, formatting, key order,
-// and unexpanded ${ENV_VAR} placeholders. The edited YAML is validated against
-// the env-expanding overlay decoder before atomically replacing path.
-func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
-	_, err := updateOwnersInFile(path, updates)
-	return err
-}
-
 // UpdateAndMergeOwnersInFile atomically updates path under its advisory file
 // lock, validates the edited YAML before renaming, and returns an isolated copy
 // of base with the newly persisted overlay applied.

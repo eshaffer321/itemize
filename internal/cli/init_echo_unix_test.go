@@ -129,21 +129,23 @@ func TestReadSecretFD_AndPlatformReader(t *testing.T) {
 
 		var promptCalled atomic.Bool
 		type result struct {
-			secret string
-			err    error
+			secret   string
+			err      error
+			writeErr error
 		}
 		done := make(chan result, 1)
 		go func() {
+			var wErr error
 			got, rErr := readTerminalSecretPlatform(t.Context(), int(r.Fd()), func() {
 				promptCalled.Store(true)
-				_, wErr := w.Write([]byte("sk-platform\n"))
-				require.NoError(t, wErr)
+				_, wErr = w.Write([]byte("sk-platform\n"))
 			})
-			done <- result{secret: got, err: rErr}
+			done <- result{secret: got, err: rErr, writeErr: wErr}
 		}()
 
 		select {
 		case res := <-done:
+			require.NoError(t, res.writeErr)
 			require.NoError(t, res.err)
 			assert.True(t, promptCalled.Load())
 			assert.Equal(t, "sk-platform", res.secret)

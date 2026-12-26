@@ -15,16 +15,16 @@ func TestUpdateOwnersInFile_CreatesNewFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "new_config.yaml")
 
-	err := UpdateOwnersInFile(path, []OwnerUpdate{
+	_, err := updateOwnersInFile(path, []OwnerUpdate{
 		{Provider: "amazon", Account: "wife", Owner: "Jane"},
 		{Provider: "costco", Owner: "Shared"},
 	})
 	require.NoError(t, err)
 
-	cfg, err := Load(path)
+	cfg, err := loadRaw(path)
 	require.NoError(t, err)
-	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("costco", "", false))
 }
 
 func TestUpdateOwnersInFile_PreservesCommentsAndEnvPlaceholders(t *testing.T) {
@@ -47,7 +47,7 @@ openai:
 `
 	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
 
-	err := UpdateOwnersInFile(path, []OwnerUpdate{
+	_, err := updateOwnersInFile(path, []OwnerUpdate{
 		{Provider: "amazon", Account: "personal", Owner: "Erick"},
 		{Provider: "amazon", Account: "wife", Owner: "Jane"},
 		{Provider: "walmart", Owner: "Shared"},
@@ -64,11 +64,11 @@ openai:
 	assert.Contains(t, updated, `"${OPENAI_API_KEY}"`)
 	assert.Contains(t, updated, `"${AMAZON_ACCOUNT_NAME}"`)
 
-	cfg, err := Load(path)
+	cfg, err := loadRaw(path)
 	require.NoError(t, err)
-	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", "personal"))
-	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("amazon", "personal", false))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("walmart", "", false))
 }
 
 func TestUpdateOwnersInFile_ClearsOwnersAndEmptyAccountOwnersMap(t *testing.T) {
@@ -86,7 +86,7 @@ func TestUpdateOwnersInFile_ClearsOwnersAndEmptyAccountOwnersMap(t *testing.T) {
 `
 	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
 
-	err := UpdateOwnersInFile(path, []OwnerUpdate{
+	_, err := updateOwnersInFile(path, []OwnerUpdate{
 		{Provider: "costco", Owner: ""},
 		{Provider: "amazon", Account: "wife", Owner: ""},
 	})
@@ -97,7 +97,7 @@ func TestUpdateOwnersInFile_ClearsOwnersAndEmptyAccountOwnersMap(t *testing.T) {
 	assert.NotContains(t, string(updatedBytes), "account_owners")
 	assert.NotContains(t, string(updatedBytes), "owner:")
 
-	cfg, err := Load(path)
+	cfg, err := loadRaw(path)
 	require.NoError(t, err)
 	assert.False(t, cfg.HasAnyOwnerConfigured())
 }
@@ -126,20 +126,21 @@ func TestDefaultOwnersPath_AndMergeOverlay(t *testing.T) {
 	// Missing owners file is a clean no-op
 	cfg := LoadOrEnv_WithPath(basePath)
 	assert.Empty(t, cfg.LoadWarning)
-	assert.Equal(t, "OldOwner", cfg.ResolveOwner("amazon", "default"))
+	assert.Equal(t, "OldOwner", cfg.ResolveTargetOwner("amazon", "default", false))
 
-	// Write overlay into customOwners via UpdateOwnersInFile
-	require.NoError(t, UpdateOwnersInFile(customOwners, []OwnerUpdate{
+	// Write overlay into customOwners via updateOwnersInFile
+	_, err = updateOwnersInFile(customOwners, []OwnerUpdate{
 		{Provider: "amazon", Account: "default", Owner: "Erick"},
 		{Provider: "amazon", Account: "wife", Owner: "Jane"},
-	}))
+	})
+	require.NoError(t, err)
 
 	merged := LoadOrEnv_WithPath(basePath)
 	assert.Empty(t, merged.LoadWarning)
-	assert.Equal(t, "Shared", merged.ResolveOwner("costco", ""), "non-overridden costco owner preserved")
-	assert.Equal(t, "Erick", merged.ResolveOwner("amazon", "other"), "non-overridden account owner preserved")
-	assert.Equal(t, "Erick", merged.ResolveOwner("amazon", "default"), "overlay overrides matching account")
-	assert.Equal(t, "Jane", merged.ResolveOwner("amazon", "wife"), "overlay adds new account owner")
+	assert.Equal(t, "Shared", merged.ResolveTargetOwner("costco", "", false), "non-overridden costco owner preserved")
+	assert.Equal(t, "Erick", merged.ResolveTargetOwner("amazon", "other", false), "non-overridden account owner preserved")
+	assert.Equal(t, "Erick", merged.ResolveTargetOwner("amazon", "default", false), "overlay overrides matching account")
+	assert.Equal(t, "Jane", merged.ResolveTargetOwner("amazon", "wife", false), "overlay adds new account owner")
 
 	// Empty overlay file is a no-op
 	emptyFile := filepath.Join(dir, "empty.yaml")
@@ -167,24 +168,30 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 	dir := t.TempDir()
 
 	// No-op when updates slice is empty
-	require.NoError(t, UpdateOwnersInFile("", nil))
+	_, err := updateOwnersInFile("", nil)
+	require.NoError(t, err)
 
 	// Invalid paths
-	assert.Error(t, UpdateOwnersInFile("", []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
-	assert.Error(t, UpdateOwnersInFile(filepath.Join(dir, "owners.json"), []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+	_, err = updateOwnersInFile("", []OwnerUpdate{{Provider: "costco", Owner: "Erick"}})
+	assert.Error(t, err)
+	_, err = updateOwnersInFile(filepath.Join(dir, "owners.json"), []OwnerUpdate{{Provider: "costco", Owner: "Erick"}})
+	assert.Error(t, err)
 
 	subDir := filepath.Join(dir, "dir.yaml")
 	require.NoError(t, os.MkdirAll(subDir, 0755))
-	assert.Error(t, UpdateOwnersInFile(subDir, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+	_, err = updateOwnersInFile(subDir, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}})
+	assert.Error(t, err)
 
 	// Invalid providers/accounts
 	validPath := filepath.Join(dir, "edge.yaml")
 	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n  costco: null\n"), 0600))
-	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "walmart", Account: "personal", Owner: "Erick"}}))
-	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "unknown", Owner: "Erick"}}))
+	_, err = updateOwnersInFile(validPath, []OwnerUpdate{{Provider: "walmart", Account: "personal", Owner: "Erick"}})
+	assert.Error(t, err)
+	_, err = updateOwnersInFile(validPath, []OwnerUpdate{{Provider: "unknown", Owner: "Erick"}})
+	assert.Error(t, err)
 
 	// Null mapping nodes expand cleanly and costco/target account_owners + clear missing key work
-	require.NoError(t, UpdateOwnersInFile(validPath, []OwnerUpdate{
+	_, err = updateOwnersInFile(validPath, []OwnerUpdate{
 		{Provider: "amazon", Owner: "Shared"},
 		{Provider: "costco", Owner: "Shared"},
 		{Provider: "costco", Account: "partner", Owner: "Jane"},
@@ -192,35 +199,38 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 		{Provider: "target", Account: "default", Owner: "Erick"},
 		{Provider: "target", Account: "missing", Owner: ""},
 		{Provider: "amazon", Account: "missing", Owner: ""},
-	}))
-	cfg, err := Load(validPath)
+	})
 	require.NoError(t, err)
-	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", ""))
-	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
-	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
-	assert.Equal(t, "Erick", cfg.ResolveOwner("target", "default"))
+	cfg, err := loadRaw(validPath)
+	require.NoError(t, err)
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("amazon", "", false))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "Jane", cfg.ResolveTargetOwner("costco", "partner", false))
+	assert.Equal(t, "Erick", cfg.ResolveTargetOwner("target", "default", false))
 
 	// Overlay Walmart, Costco, Amazon.Owner, Target.Owner, and Target.AccountOwners
 	overlayPath := filepath.Join(dir, "overlay.yaml")
-	require.NoError(t, UpdateOwnersInFile(overlayPath, []OwnerUpdate{
+	_, err = updateOwnersInFile(overlayPath, []OwnerUpdate{
 		{Provider: "walmart", Owner: "Erick"},
 		{Provider: "costco", Owner: "Shared"},
 		{Provider: "amazon", Owner: "Shared"},
 		{Provider: "target", Owner: "Erick"},
 		{Provider: "target", Account: "partner", Owner: "Jane"},
-	}))
+	})
+	require.NoError(t, err)
 	baseCfg := &Config{}
 	require.NoError(t, MergeOwnersFromFile(baseCfg, overlayPath))
-	assert.Equal(t, "Erick", baseCfg.ResolveOwner("walmart", ""))
-	assert.Equal(t, "Shared", baseCfg.ResolveOwner("costco", ""))
-	assert.Equal(t, "Shared", baseCfg.ResolveOwner("amazon", ""))
-	assert.Equal(t, "Erick", baseCfg.ResolveOwner("target", ""))
-	assert.Equal(t, "Jane", baseCfg.ResolveOwner("target", "partner"))
+	assert.Equal(t, "Erick", baseCfg.ResolveTargetOwner("walmart", "", false))
+	assert.Equal(t, "Shared", baseCfg.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "Shared", baseCfg.ResolveTargetOwner("amazon", "", false))
+	assert.Equal(t, "Erick", baseCfg.ResolveTargetOwner("target", "", false))
+	assert.Equal(t, "Jane", baseCfg.ResolveTargetOwner("target", "partner", false))
 
 	// Non-mapping YAML key returns error
 	nonMapPath := filepath.Join(dir, "nonmap.yaml")
 	require.NoError(t, os.WriteFile(nonMapPath, []byte("providers: not-a-map\n"), 0600))
-	assert.Error(t, UpdateOwnersInFile(nonMapPath, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+	_, err = updateOwnersInFile(nonMapPath, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}})
+	assert.Error(t, err)
 }
 
 func TestCloneBaseOwners(t *testing.T) {
@@ -249,9 +259,9 @@ func TestCloneBaseOwners(t *testing.T) {
 		orig.Providers.Amazon.AccountOwners["wife"] = "Mutated"
 		orig.Providers.Amazon.Accounts[0] = "mutated"
 
-		assert.Equal(t, "Erick", cloned.ResolveOwner("walmart", ""))
-		assert.Equal(t, "Jane", cloned.ResolveOwner("amazon", "wife"))
-		assert.Equal(t, "Shared", cloned.ResolveOwner("amazon", "other"))
+		assert.Equal(t, "Erick", cloned.ResolveTargetOwner("walmart", "", false))
+		assert.Equal(t, "Jane", cloned.ResolveTargetOwner("amazon", "wife", false))
+		assert.Equal(t, "Shared", cloned.ResolveTargetOwner("amazon", "other", false))
 		assert.Equal(t, []string{"personal", "wife"}, cloned.Providers.Amazon.Accounts)
 	})
 
@@ -270,22 +280,23 @@ func TestCloneBaseOwners(t *testing.T) {
     account_owners:
       wife: "Erick"
 `), 0600))
-		require.NoError(t, UpdateOwnersInFile(ownersPath, []OwnerUpdate{
+		_, err := updateOwnersInFile(ownersPath, []OwnerUpdate{
 			{Provider: "walmart", Owner: "Jane"},
 			{Provider: "amazon", Account: "wife", Owner: "Jane"},
 			{Provider: "costco", Owner: "Shared"},
-		}))
+		})
+		require.NoError(t, err)
 
 		loaded := LoadOrEnv_WithPath(basePath)
-		assert.Equal(t, "Jane", loaded.ResolveOwner("walmart", ""))
-		assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
-		assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+		assert.Equal(t, "Jane", loaded.ResolveTargetOwner("walmart", "", false))
+		assert.Equal(t, "Jane", loaded.ResolveTargetOwner("amazon", "wife", false))
+		assert.Equal(t, "Shared", loaded.ResolveTargetOwner("costco", "", false))
 
 		base := loaded.CloneBaseOwners()
-		assert.Equal(t, "Erick", base.ResolveOwner("walmart", ""))
-		assert.Equal(t, "Erick", base.ResolveOwner("amazon", "wife"))
-		assert.Equal(t, "Shared", base.ResolveOwner("amazon", "other"))
-		assert.Equal(t, "", base.ResolveOwner("costco", ""))
+		assert.Equal(t, "Erick", base.ResolveTargetOwner("walmart", "", false))
+		assert.Equal(t, "Erick", base.ResolveTargetOwner("amazon", "wife", false))
+		assert.Equal(t, "Shared", base.ResolveTargetOwner("amazon", "other", false))
+		assert.Equal(t, "", base.ResolveTargetOwner("costco", "", false))
 	})
 }
 
@@ -307,7 +318,7 @@ func TestUpdateOwnersInFile_ConcurrentDistinctKeysPreserved(t *testing.T) {
 		wg.Add(1)
 		go func(upd OwnerUpdate) {
 			defer wg.Done()
-			if err := UpdateOwnersInFile(path, []OwnerUpdate{upd}); err != nil {
+			if _, err := updateOwnersInFile(path, []OwnerUpdate{upd}); err != nil {
 				errCh <- err
 			}
 		}(u)
@@ -318,13 +329,13 @@ func TestUpdateOwnersInFile_ConcurrentDistinctKeysPreserved(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	loaded, err := Load(path)
+	loaded, err := loadRaw(path)
 	require.NoError(t, err)
-	assert.Equal(t, "Erick", loaded.ResolveOwner("walmart", ""))
-	assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
-	assert.Equal(t, "Erick", loaded.ResolveOwner("homedepot", ""))
-	assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
-	assert.Equal(t, "Shared", loaded.ResolveOwner("target", "default"))
+	assert.Equal(t, "Erick", loaded.ResolveTargetOwner("walmart", "", false))
+	assert.Equal(t, "Shared", loaded.ResolveTargetOwner("costco", "", false))
+	assert.Equal(t, "Erick", loaded.ResolveTargetOwner("homedepot", "", false))
+	assert.Equal(t, "Jane", loaded.ResolveTargetOwner("amazon", "wife", false))
+	assert.Equal(t, "Shared", loaded.ResolveTargetOwner("target", "default", false))
 }
 
 func TestUpdateOwnersInFile_ValidatesExpandedOverlayBeforeReplace(t *testing.T) {
@@ -360,11 +371,11 @@ func TestUpdateOwnersInFile_ClearingDefaultAlsoRemovesLegacyBlankAccountKey(t *t
 		{Provider: "costco", Account: "default", Owner: ""},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, "", merged.ResolveOwner("amazon", ""))
-	assert.Equal(t, "", merged.ResolveOwner("amazon", "default"))
-	assert.Equal(t, "", merged.ResolveOwner("costco", "default"))
+	assert.Equal(t, "", merged.ResolveTargetOwner("amazon", "", false))
+	assert.Equal(t, "", merged.ResolveTargetOwner("amazon", "default", false))
+	assert.Equal(t, "", merged.ResolveTargetOwner("costco", "default", false))
 
-	reloaded, err := Load(path)
+	reloaded, err := loadRaw(path)
 	require.NoError(t, err)
 	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners, "clearing amazon:default also removes legacy blank key")
 	assert.Equal(t, map[string]string{"": "CostcoBlank"}, reloaded.Providers.Costco.AccountOwners, "clearing costco:default must not delete an unrelated blank Costco key")

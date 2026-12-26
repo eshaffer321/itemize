@@ -1873,7 +1873,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 	t.Run("unmatched -json usage errors exit 2 and execution errors exit 1", func(t *testing.T) {
 		rReal := newTestRouter(t, RouterDeps{
 			RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
-				return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+				return runUnmatchedCommandAt(storage.NewMockRepository(), args, out, time.Time{})
 			},
 		})
 		code, stdout, stderr := runTestCLI(t, rReal, []string{"unmatched", "list", "-json=invalid"}, "")

@@ -188,7 +188,7 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 		assert.Equal(t, "", RedactHomePathsAsToken("", "[path]"))
 		assert.Equal(t, "retry in ~5 days", RedactHomePathsAsToken("retry in ~5 days", "[path]"))
 
-		in := `open /Users/John Doe/.itemize/cookies.json and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json and C:\Users\Alice Smith\.amazon-go\cookies.json and /Users/erick failed`
+		in := `open /Users/John Doe/.itemize/cookies.json and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json and C:\Users\Alice Smith\.amazon-go\cookies.json and /Users/alice failed`
 		got := RedactHomePathsAsToken(in, "[path]")
 		assert.Equal(t, "open [path] and [path] and [path] and [path] and [path] failed", got)
 	})

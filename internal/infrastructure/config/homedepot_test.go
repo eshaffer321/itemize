@@ -59,7 +59,7 @@ providers:
     cookie_file: /tmp/hd.json
     owner: Shared
 `), 0o600))
-	cfg, err := Load(path)
+	cfg, err := loadRaw(path)
 	require.NoError(t, err)
 	hd := cfg.Providers.HomeDepot
 	assert.False(t, hd.IsEnabled())
@@ -67,7 +67,7 @@ providers:
 	assert.Equal(t, 21, hd.LookbackDays)
 	assert.Equal(t, 4, hd.MaxOrders)
 	assert.Equal(t, "/tmp/hd.json", hd.CookieFile)
-	assert.Equal(t, "Shared", cfg.ResolveOwner("homedepot", ""))
+	assert.Equal(t, "Shared", cfg.ResolveTargetOwner("homedepot", "", false))
 	assert.Contains(t, cfg.ConfiguredOwners(), OwnerConfigEntry{Provider: "homedepot", Owner: "Shared"})
 }
 

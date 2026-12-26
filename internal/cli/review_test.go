@@ -270,7 +270,7 @@ func TestConfigureReview(t *testing.T) {
 }
 
 func TestStdinIsTerminal_NotATTYInTests(t *testing.T) {
-	assert.False(t, StdinIsTerminal(), "go test does not attach a terminal to stdin")
+	assert.False(t, isReaderTerminal(os.Stdin), "go test does not attach a terminal to stdin")
 	assert.False(t, isReaderTerminal(strings.NewReader("x")))
 	if f, err := os.Open("/dev/zero"); err == nil {
 		defer f.Close()

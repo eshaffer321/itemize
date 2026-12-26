@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -70,7 +71,7 @@ func TestIssue224CLIContracts(t *testing.T) {
 	t.Run("unmatched dismiss help", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{
 			RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
-				return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+				return runUnmatchedCommandAt(storage.NewMockRepository(), args, out, time.Time{})
 			},
 		})
 		code, out, _ := runTestCLI(t, r, []string{"unmatched", "dismiss", "-h"}, "")
@@ -499,7 +500,7 @@ func TestIssue224JSONHintAfterConsumedTerminatorAcrossCommands(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newTestRouter(t, RouterDeps{
 				RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
-					return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+					return runUnmatchedCommandAt(storage.NewMockRepository(), args, out, time.Time{})
 				},
 			})
 			code, out, stderr := runTestCLI(t, r, tc.args, "")

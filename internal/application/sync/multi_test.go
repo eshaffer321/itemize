@@ -521,7 +521,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "", singleOpts.Account)
 
-		// OwnerResolver overrides a distinct non-empty static cfg.ResolveOwner when supplied,
+		// OwnerResolver overrides a distinct non-empty static cfg.ResolveTargetOwner when supplied,
 		// including when the live resolver returns an empty owner.
 		staticCfg := &config.Config{}
 		staticCfg.Providers.Amazon.AccountOwners = map[string]string{"wife": "Erick"}

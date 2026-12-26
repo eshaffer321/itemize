@@ -172,18 +172,6 @@ func CostcoConfigPathForAccount(account string) (string, error) {
 	return filepath.Join(dir, "config.json"), nil
 }
 
-// ListCostcoAccounts returns the sorted names of saved Costco named accounts
-// discovered under ~/.costco/accounts/<name>/. Accounts with broken or
-// malformed token/config files are included so doctor and sync surface loud
-// failures rather than silently skipping them.
-func ListCostcoAccounts() ([]string, error) {
-	base, err := DefaultCostcoDir()
-	if err != nil {
-		return nil, err
-	}
-	return listNamedCostcoAccountsIn(base)
-}
-
 func listNamedCostcoAccountsIn(base string) ([]string, error) {
 	accountsDir := filepath.Join(base, "accounts")
 	entries, err := os.ReadDir(accountsDir)

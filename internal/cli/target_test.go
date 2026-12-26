@@ -73,14 +73,14 @@ func TestNewTargetProvider(t *testing.T) {
 	t.Setenv("ITEMIZE_TARGET_DIR", dir)
 	cfg := &config.Config{}
 
-	_, err := NewTargetProvider(cfg, false, "partner")
+	_, err := NewTargetProviderWithLogger(cfg, nil, "partner")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "target auth check failed")
 
 	path := filepath.Join(dir, "session-partner.json")
 	valid := &targetgo.Session{Cookie: "accessToken=" + cliTestJWT("1000", time.Now().Add(20*time.Hour)) + "; refreshToken=TGT.old"}
 	require.NoError(t, targetgo.SaveSession(path, valid))
-	provider, err := NewTargetProvider(cfg, false, "partner")
+	provider, err := NewTargetProviderWithContext(t.Context(), cfg, nil, "partner")
 	require.NoError(t, err, "a token good for the run is used without contacting Target")
 	assert.Equal(t, "target", provider.Name())
 }

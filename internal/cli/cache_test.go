@@ -38,7 +38,7 @@ func TestRunCacheCommand_ListDeleteClear(t *testing.T) {
 
 	// List all.
 	var out bytes.Buffer
-	require.NoError(t, RunCacheCommand(repo, []string{"list"}, &out))
+	require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"list"}, &out))
 	assert.Contains(t, out.String(), "SOURCE")
 	assert.Contains(t, out.String(), "Kirkland Dog Food")
 	assert.Contains(t, out.String(), "Organic Whole Milk")
@@ -47,23 +47,23 @@ func TestRunCacheCommand_ListDeleteClear(t *testing.T) {
 
 	// List with filter.
 	out.Reset()
-	require.NoError(t, RunCacheCommand(repo, []string{"list", "dog"}, &out))
+	require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"list", "dog"}, &out))
 	assert.Contains(t, out.String(), "Kirkland Dog Food")
 	assert.NotContains(t, out.String(), "Organic Whole Milk")
 
 	// Delete matching pattern.
 	out.Reset()
-	require.NoError(t, RunCacheCommand(repo, []string{"delete", "dog", "food"}, &out))
+	require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"delete", "dog", "food"}, &out))
 	assert.Contains(t, out.String(), `Deleted 1 cached item(s) matching "dog food".`)
 
 	// Clear remaining.
 	out.Reset()
-	require.NoError(t, RunCacheCommand(repo, []string{"clear"}, &out))
+	require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"clear"}, &out))
 	assert.Contains(t, out.String(), "Cleared 1 cached item(s).")
 
 	// List empty.
 	out.Reset()
-	require.NoError(t, RunCacheCommand(repo, []string{"list"}, &out))
+	require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"list"}, &out))
 	assert.Contains(t, out.String(), "No cached categorizations found.")
 }
 
@@ -71,14 +71,14 @@ func TestRunCacheCommand_ValidationErrors(t *testing.T) {
 	repo := storage.NewMockRepository()
 	var out bytes.Buffer
 
-	require.Error(t, RunCacheCommand(repo, nil, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"unknown"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"delete"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"clear", "extra"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "extra"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "0"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-limit", "0"}, &out))
-	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-bogus"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, nil, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"unknown"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"delete"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"clear", "extra"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "extra"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "-min-hits", "0"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "-limit", "0"}, &out))
+	require.Error(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "-bogus"}, &out))
 }
 
 func TestRunCacheCommand_SuggestRules(t *testing.T) {
@@ -89,7 +89,7 @@ func TestRunCacheCommand_SuggestRules(t *testing.T) {
 		}))
 
 		var out bytes.Buffer
-		require.NoError(t, RunCacheCommand(repo, []string{"suggest-rules"}, &out))
+		require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules"}, &out))
 		assert.Contains(t, out.String(), "No new rule suggestions found")
 	})
 
@@ -123,7 +123,7 @@ func TestRunCacheCommand_SuggestRules(t *testing.T) {
 			{Contains: "cat litter", Category: "Pets"},
 		}
 		var out bytes.Buffer
-		require.NoError(t, RunCacheCommandWithRules(repo, existing, []string{"suggest-rules", "-min-hits", "2", "-limit", "10"}, &out))
+		require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{ExistingRules: existing}, []string{"suggest-rules", "-min-hits", "2", "-limit", "10"}, &out))
 
 		rendered := out.String()
 		assert.Contains(t, rendered, "categorizer:")
@@ -166,12 +166,12 @@ func TestRunCacheCommand_SuggestRules(t *testing.T) {
 		}))
 
 		var out bytes.Buffer
-		require.NoError(t, RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "1"}, &out))
+		require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "-min-hits", "1"}, &out))
 		assert.NotContains(t, out.String(), `contains: "organic blend"`)
 
 		// Write failure must be returned instead of silently dropped.
 		errWriter := failingWriter{err: errors.New("broken pipe")}
-		err := RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "1"}, errWriter)
+		err := RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"suggest-rules", "-min-hits", "1"}, errWriter)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "broken pipe")
 	})
@@ -273,7 +273,7 @@ func TestRunCacheCommand_ListConfidenceAndReviewStatus(t *testing.T) {
 		}
 
 		var out bytes.Buffer
-		require.NoError(t, RunCacheCommand(repo, []string{"list"}, &out))
+		require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{}, []string{"list"}, &out))
 		rendered := out.String()
 
 		header := strings.Split(rendered, "\n")[0]
