@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -511,9 +512,21 @@ func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
 		assert.GreaterOrEqual(t, timestamps[2].Sub(timestamps[1]), 20*time.Millisecond)
 
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var detailCalls atomic.Int32
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 		client.rateLimit = 5 * time.Second
 		client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			cancel()
+			if r.URL.Path != "/spr/returns/history" {
+				detailCalls.Add(1)
+			} else {
+				timer = time.AfterFunc(50*time.Millisecond, cancel)
+			}
 			return &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     make(http.Header),
@@ -523,8 +536,11 @@ func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
 		})
 		start := time.Now()
 		_, err = client.Fetch(ctx)
+		elapsed := time.Since(start)
 		require.ErrorIs(t, err, context.Canceled)
-		assert.Less(t, time.Since(start), time.Second)
+		assert.Zero(t, detailCalls.Load(), "detail fetch must not run after rate-limit sleep is canceled")
+		assert.GreaterOrEqual(t, elapsed, 40*time.Millisecond, "cancel must fire while sleeping inside SleepWithContext")
+		assert.Less(t, elapsed, time.Second)
 	})
 }
 

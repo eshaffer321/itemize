@@ -978,6 +978,7 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 		curActive, krTS, krSeq, krObsFileID, aErr := s.loadKeyringActiveLocked()
 		clearSeq = maxUint64(krSeq, fileMeta.Seq) + 1
 		if aErr != nil && !errors.Is(aErr, ErrKeyringNotFound) {
+			keyringHasNewerOtherActive = true
 			activeClearErr = fmt.Errorf("read active selection during delete for %q: %w", key, aErr)
 		} else {
 			if aErr == nil {
@@ -998,9 +999,10 @@ func (s *fallbackStore) deleteLocked(ctx context.Context, provider string) error
 				}
 			}
 			// Match readKeyringActiveStateLocked: empty/zero-timestamp keyringActiveUser falls back to idx.ActiveProvider.
-			if idxLoaded && (errors.Is(aErr, ErrKeyringNotFound) || (aErr == nil && curActive == "" && krTS.IsZero())) &&
-				legacyOtherActive != "" && legacyOtherActive != key &&
-				fileActiveErr == nil && fileMeta.Provider == key && fileMeta.UpdatedAt.IsZero() {
+			// When the index could not be read, avoid stamping a clear that could mask a distinct legacy active provider.
+			if (errors.Is(aErr, ErrKeyringNotFound) || (aErr == nil && curActive == "" && krTS.IsZero())) &&
+				fileActiveErr == nil && fileMeta.Provider == key && fileMeta.UpdatedAt.IsZero() &&
+				(!idxLoaded || (legacyOtherActive != "" && legacyOtherActive != key)) {
 				keyringHasNewerOtherActive = true
 			}
 		}

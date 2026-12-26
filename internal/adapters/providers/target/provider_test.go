@@ -285,6 +285,65 @@ func TestFetchOrdersErrors(t *testing.T) {
 		require.Len(t, res.PartialErrors, 1)
 		assert.Contains(t, res.PartialErrors[0].Error(), "page limit")
 	})
+
+	t.Run("pagination truncation at maxPages is suppressed when truncated source satisfies MaxOrders", func(t *testing.T) {
+		page := func(id, date string) *targetgo.OrderHistoryResponse {
+			return &targetgo.OrderHistoryResponse{
+				TotalPages: 5,
+				Orders: []targetgo.OrderSummary{
+					{OrderNumber: id, PlacedDate: date, Summary: targetgo.Totals{GrandTotal: 10}},
+				},
+			}
+		}
+		api := &fakeAPI{history: map[string][]*targetgo.OrderHistoryResponse{
+			targetgo.PurchaseOnline: {
+				page("912002749000001", "2026-10-01"),
+				page("912002749000002", "2026-09-25"),
+			},
+		}}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+		opts := window
+		opts.IncludeDetails = false
+		opts.MaxOrders = 1
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("store pagination truncation is preserved when online fills remaining MaxOrders", func(t *testing.T) {
+		api := &fakeAPI{history: map[string][]*targetgo.OrderHistoryResponse{
+			targetgo.PurchaseStore: {
+				{
+					TotalPages: 5,
+					Orders: []targetgo.OrderSummary{
+						{StoreReceiptID: "6032-2290-0172-0001", PlacedDate: "2026-10-01", Summary: targetgo.Totals{GrandTotal: 10}},
+					},
+				},
+			},
+			targetgo.PurchaseOnline: {
+				{
+					TotalPages: 1,
+					Orders: []targetgo.OrderSummary{
+						{OrderNumber: "912002749000001", PlacedDate: "2026-10-01", Summary: targetgo.Totals{GrandTotal: 15}},
+					},
+				},
+			},
+		}}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+		opts := window
+		opts.IncludeDetails = false
+		opts.MaxOrders = 2
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "store")
+	})
 }
 
 func TestGetOrderDetails(t *testing.T) {

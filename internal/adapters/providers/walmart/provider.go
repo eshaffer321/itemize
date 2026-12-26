@@ -130,6 +130,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	cursor := ""
 	seenCursors := make(map[string]bool)
 	maxPages := p.historyPageLimit()
+	hitMaxPages := false
 	for page := 0; page < maxPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
@@ -162,9 +163,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			break
 		}
 		if page+1 >= maxPages {
-			p.logger.Warn("Walmart purchase history reached max page limit; stopping pagination",
-				slog.Int("max_pages", maxPages))
-			partialErrors = append(partialErrors, fmt.Errorf("walmart purchase history stopped after %d pages with more orders remaining", maxPages))
+			hitMaxPages = true
 			break
 		}
 		seenCursors[nextCursor] = true
@@ -204,6 +203,11 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		completedSummaries = append(completedSummaries, entry.summary)
 	}
 	orderSummaries := completedSummaries
+	if hitMaxPages && (opts.MaxOrders <= 0 || len(completedSummaries) < opts.MaxOrders) {
+		p.logger.Warn("Walmart purchase history reached max page limit; stopping pagination",
+			slog.Int("max_pages", maxPages))
+		partialErrors = append(partialErrors, fmt.Errorf("walmart purchase history stopped after %d pages with more orders remaining", maxPages))
+	}
 	if opts.MaxOrders > 0 && len(orderSummaries) > opts.MaxOrders {
 		orderSummaries = orderSummaries[:opts.MaxOrders]
 	}

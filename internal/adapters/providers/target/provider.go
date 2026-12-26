@@ -56,9 +56,6 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		if err != nil {
 			return providers.FetchResult{}, err
 		}
-		if !complete {
-			partialErrors = append(partialErrors, fmt.Errorf("target %s order history stopped at %d-page limit; results may be incomplete", strings.ToLower(purchaseType), p.maxPages))
-		}
 		for _, s := range summaries {
 			if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
 				return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
@@ -85,6 +82,12 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			for _, order := range parts {
 				orders = append(orders, order)
 			}
+		}
+		if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
+			return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
+		}
+		if !complete {
+			partialErrors = append(partialErrors, fmt.Errorf("target %s order history stopped at %d-page limit; results may be incomplete", strings.ToLower(purchaseType), p.maxPages))
 		}
 	}
 	if len(orders) == 0 && detailFailureCount > 0 {

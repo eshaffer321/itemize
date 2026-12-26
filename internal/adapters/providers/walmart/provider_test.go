@@ -467,6 +467,41 @@ func TestProvider_FetchOrders_ValidationAndPagination(t *testing.T) {
 		require.Len(t, client.historyReqs, 2)
 	})
 
+	t.Run("stops at maxHistoryPages without partial error when completed summaries satisfy MaxOrders", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-2", "order-1"),
+				makePage("cursor-3", "order-2"),
+				makePage("", "order-3"),
+			},
+		}
+		p := newProvider(client, nil)
+		p.maxHistoryPages = 2
+		maxOpts := opts
+		maxOpts.MaxOrders = 2
+		res, err := p.FetchOrders(context.Background(), maxOpts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		assert.Empty(t, res.PartialErrors)
+		require.Len(t, client.historyReqs, 2)
+	})
+
+	t.Run("keeps repeated cursor partial error even when completed summaries satisfy MaxOrders", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-loop", "order-1"),
+				makePage("cursor-loop", "order-2"),
+			},
+		}
+		maxOpts := opts
+		maxOpts.MaxOrders = 2
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), maxOpts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "cursor")
+	})
+
 	t.Run("caller ctx canceled while GetPurchaseHistory reports deadline exceeded wraps context.Canceled", func(t *testing.T) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
 		defer cancel()
