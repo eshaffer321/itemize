@@ -281,7 +281,10 @@ func (o *Orchestrator) processOrderWithReport(
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
-		if !opts.Force && o.storage != nil && stored != nil && stored.Status == "pending" && !stored.DryRun {
+		if o.isDismissedUnmatched(order.GetID(), opts.Force) {
+			ctx = handlers.WithSkipUnmatchedRefunds(ctx, true)
+		}
+		if !opts.Force && o.storage != nil && stored != nil && (stored.Status == "pending" || stored.Status == "failed") && !stored.DryRun {
 			orderTxns, txErr := o.storage.GetOrderTransactions(order.GetID())
 			if txErr != nil {
 				r := OrderReport{
@@ -404,6 +407,9 @@ func (o *Orchestrator) processClaimedOrder(
 	rematched := processed && (opts.Force && !claims.contested[order.GetID()] || merging)
 	left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
 	o.warnLeftBehind(opts.DryRun, left, order.GetID())
+	if processed {
+		claims.synced[order.GetID()] = true
+	}
 	claims.processed[order.GetID()] = processed || err == nil
 	if report != nil {
 		claims.reported[recordedKey{orderID: order.GetID()}] = true

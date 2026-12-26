@@ -132,14 +132,14 @@ Only live (`dry_run = 0`) `success` rows satisfy `IsProcessed()`, while `provisi
 |--------|-----------|-----------------|------|
 | `success` | `0` | ❌ No | Already successfully processed and verified |
 | `provisional` | `0` | Reconciled | Synced against a pending transaction; checked on later syncs until it posts and finalizes to `success` |
-| `pending` | `0` | ✅ Yes | Awaiting Monarch charge or bank feed; retried on later syncs |
-| `failed` | `0` | ✅ Yes | Processing failed; retried on later syncs |
+| `pending` | `0` | ✅ Yes | Awaiting Monarch charge or bank feed; retried on later syncs. Active (non-superseded) `role = 'refund'` rows stay claimed in `TransactionClaims` without marking the parent order synced |
+| `failed` | `0` | ✅ Yes | Processing failed; retried on later syncs. Active (non-superseded) `role = 'refund'` rows stay claimed in `TransactionClaims` without marking the parent order synced |
 | `dry-run` | `1` | ✅ Yes | Simulation only, never blocks real syncs or overwrites live `success`/`provisional` rows |
 
 **Why this design?**
 - Allows retrying failed and awaiting-charge orders automatically
 - Dry-run runs never mark an order as processed or overwrite an existing live `success`/`provisional` record
-- Only live (`dry_run = 0`) `success`/`provisional` records claim transactions or prevent future runs (including `-dry-run`) from reprocessing an order
+- Only live (`dry_run = 0`) `success`/`provisional` records prevent future runs (including `-dry-run`) from reprocessing an order or mark an order synced in `prepareClaims` / `expectedCharges()`; live `pending`/`failed` records claim only their active (non-superseded) `role = 'refund'` rows so already-written refund credits cannot be stolen across retries
 
 ## Force Flag Behavior
 
@@ -239,5 +239,5 @@ fi
 
 **Key Takeaway:** Your budget is protected by **two independent layers**:
 
-1. **Database tracking** — Fast, tracks `success` and `provisional` records plus per-order transaction ownership in `order_transactions`. Resetting the database clears transaction claims, the item category cache, and undo snapshots.
+1. **Database tracking** — Fast, tracks `success` and `provisional` records plus per-order transaction ownership in `order_transactions` (including active `role = 'refund'` rows on live `pending`/`failed` mixed orders). Resetting the database clears transaction claims, the item category cache, and undo snapshots.
 2. **Monarch state check** — Built-in safety net (`skipIfAlreadySplit`) that skips matched transactions with `HasSplits: true` and cannot be bypassed with `-force`.

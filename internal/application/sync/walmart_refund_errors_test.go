@@ -901,6 +901,310 @@ func TestRun_WalmartMixedOrder_PendingRefundWaitsUntilPosted_TwoRuns(t *testing.
 	assert.Equal(t, "cat-uncat", txSvc.txns["TXN-REF-POSTED"].Category.ID)
 }
 
+func TestRun_WalmartMixedOrder_PendingRefundClaimRemainsExpectedAndRival(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	oldOrder := newTestWalmartOrder(
+		"WM-OLD-SYNCED",
+		orderDate,
+		50.00,
+		[]float64{50.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 50.00, "")},
+		nil,
+	)
+	pendingMixed := newTestWalmartOrder(
+		"WM-MIXED-PEND",
+		orderDate.AddDate(0, 0, 1),
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i3", "Kettle", 15.00, "ret-1")},
+	)
+
+	txns := map[string]*monarch.Transaction{
+		"TXN-OLD-PEND": {
+			ID: "TXN-OLD-PEND", Date: monarch.Date{Time: orderDate}, Amount: -50.00, Pending: true,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+		"TXN-REF": {
+			ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{oldOrder, pendingMixed}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	// Run 1: WM-OLD-SYNCED syncs provisionally onto TXN-OLD-PEND (-50);
+	// WM-MIXED-PEND writes posted TXN-REF (+15) and remains status='pending'.
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	assert.Equal(t, 1, res1.ProcessedCount)
+	recMixed, err := store.GetRecord("WM-MIXED-PEND")
+	require.NoError(t, err)
+	require.NotNil(t, recMixed)
+	assert.Equal(t, "pending", recMixed.Status)
+
+	// Run 2 (fresh TransactionClaims loaded from SQLite): TXN-OLD-PEND disappears
+	// and a posted -50 transaction appears on WM-MIXED-PEND's date.
+	// WM-MIXED-PEND's refund claim must NOT make expectedCharges/rivalFor treat it as synced.
+	delete(txSvc.txns, "TXN-OLD-PEND")
+	posted := &monarch.Transaction{
+		ID: "TXN-POSTED", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: -50.00, Pending: false,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.txns["TXN-POSTED"] = posted
+	txList := []*monarch.Transaction{posted, txSvc.txns["TXN-REF"]}
+
+	claims := NewTransactionClaims()
+	claims, err = orch.prepareClaims(context.Background(), []providers.Order{oldOrder, pendingMixed}, txList, Options{LookbackDays: 14, Claims: claims})
+	require.NoError(t, err)
+
+	var foundPurchase bool
+	for _, e := range claims.expectedCharges() {
+		if e.orderID == "WM-MIXED-PEND" && e.fits(posted) {
+			foundPurchase = true
+		}
+	}
+	assert.True(t, foundPurchase, "pending mixed order's unmatched purchase charge must stay in expectedCharges()")
+
+	oldRec, err := store.GetRecord("WM-OLD-SYNCED")
+	require.NoError(t, err)
+	require.NotNil(t, oldRec)
+	assert.Equal(t, "WM-MIXED-PEND", claims.rivalFor(recordedTransaction{record: oldRec, orderDate: oldRec.OrderDate}, posted, txList))
+	assert.Equal(t, resolutionContested, claims.resolved[recordedKey{orderID: "WM-OLD-SYNCED", transactionID: "TXN-OLD-PEND"}].state)
+}
+
+func TestRun_WalmartMixedOrder_DismissedUnmatchedSkipsRefundWrite(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	order := newTestWalmartOrder(
+		"WM-MIXED-DISMISSED",
+		orderDate,
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+	)
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, map[string]*monarch.Transaction{}, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	// Run 1: unmatched mixed order queued in unmatched_orders, then dismissed by user.
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	ok, err := store.DismissUnmatchedOrder("WM-MIXED-DISMISSED", "paid on unlinked card", now)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Run 2: a posted refund credit appears, but order is dismissed unmatched.
+	// Must NOT mutate Monarch or leave an unrecorded refund write.
+	txSvc.txns["TXN-REF"] = &monarch.Transaction{
+		ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.calls = nil
+
+	res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res2.ErrorCount)
+	assert.Equal(t, 1, res2.SkippedCount)
+	require.Len(t, res2.OrderReports, 1)
+	assert.Equal(t, OutcomeSkipped, res2.OrderReports[0].Outcome)
+	assert.Equal(t, "dismissed unmatched", res2.OrderReports[0].Reason)
+	assert.Empty(t, txSvc.calls, "dismissed unmatched mixed order must not mutate Monarch refund credit")
+	assert.Equal(t, "cat-uncat", txSvc.txns["TXN-REF"].Category.ID)
+
+	orderTxns, err := store.GetOrderTransactions("WM-MIXED-DISMISSED")
+	require.NoError(t, err)
+	assert.Empty(t, orderTxns)
+	unmatched, err := store.GetUnmatchedOrder("WM-MIXED-DISMISSED")
+	require.NoError(t, err)
+	require.NotNil(t, unmatched)
+	assert.Equal(t, storage.UnmatchedStateDismissed, unmatched.State)
+}
+
+func TestRun_WalmartMixedOrder_PendingRefundTransientFailureRetry(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	order := newTestWalmartOrder(
+		"WM-MIXED-RETRY",
+		orderDate,
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+	)
+	txns := map[string]*monarch.Transaction{
+		"TXN-REF": {
+			ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+
+	failLLM := false
+	llmErr := errors.New("temporary llm outage")
+	seqLLM := &sequenceLLMChat{fn: func() (string, error) {
+		if failLLM {
+			return "", llmErr
+		}
+		return llmResp, nil
+	}}
+
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize_retry.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	cats := []*monarch.TransactionCategory{
+		{ID: "cat-uncat", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense"}},
+		{ID: "cat-home", Name: "Home", Group: &monarch.CategoryGroup{Type: "expense"}},
+	}
+	txSvc := &integTxService{categories: cats, splits: map[string][]*monarch.TransactionSplit{}, txns: txns}
+	prov := &integProvider{name: "walmart", display: "Walmart", orders: []providers.Order{order}}
+	orch := NewOrchestrator(prov, &clients.Clients{
+		Monarch:     &monarch.Client{Transactions: txSvc},
+		Categorizer: newTestCategorizer(seqLLM, nil, "test-model"),
+	}, store, reconciliationTestLogger())
+	orch.now = func() time.Time { return now }
+
+	// Run 1: purchase unmatched, posted refund TXN-REF written -> status='pending' + role='refund'.
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	assert.Equal(t, "cat-home", txSvc.txns["TXN-REF"].Category.ID)
+	rec1, err := store.GetRecord("WM-MIXED-RETRY")
+	require.NoError(t, err)
+	assert.Equal(t, "pending", rec1.Status)
+
+	// Run 2: purchase appears, transient LLM error fails SplitOrder before purchase commit,
+	// flipping processing_records.status from 'pending' to 'failed'.
+	txSvc.txns["TXN-PURCH"] = &monarch.Transaction{
+		ID: "TXN-PURCH", Date: monarch.Date{Time: orderDate}, Amount: -50.00, Pending: false,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	failLLM = true
+	res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res2.ErrorCount)
+	rec2, err := store.GetRecord("WM-MIXED-RETRY")
+	require.NoError(t, err)
+	assert.Equal(t, "failed", rec2.Status)
+
+	claimsAfterFail, err := store.TransactionClaims()
+	require.NoError(t, err)
+	var foundRefundClaim bool
+	for _, c := range claimsAfterFail {
+		if c.OrderID == "WM-MIXED-RETRY" && c.TransactionID == "TXN-REF" && c.Role == storage.OrderTransactionRoleRefund {
+			foundRefundClaim = true
+		}
+	}
+	assert.True(t, foundRefundClaim, "failed order must retain active role='refund' claim")
+
+	// Run 3: LLM recovers; another same-amount refund order runs first.
+	// WM-MIXED-RETRY must keep ownership of TXN-REF, skip rewriting it, and commit TXN-PURCH.
+	otherRefund := newTestWalmartOrder(
+		"WM-OTHER-REFUND",
+		orderDate.AddDate(0, 0, 1),
+		15.00,
+		[]float64{-15.00},
+		nil,
+		[]walmartclient.OrderItem{walmartFixtureItem("i9", "Kettle", 15.00, "ret-9")},
+	)
+	prov.orders = []providers.Order{otherRefund, order}
+	failLLM = false
+	txSvc.calls = nil
+
+	res3, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res3.ErrorCount)
+	assert.Equal(t, 1, res3.ProcessedCount)
+	assert.True(t, store.IsProcessed("WM-MIXED-RETRY"))
+	assert.False(t, store.IsProcessed("WM-OTHER-REFUND"), "other order must not steal TXN-REF after transient failure")
+	for _, call := range txSvc.calls {
+		assert.NotEqual(t, "update:TXN-REF", call, "already-written refund must not be rewritten after transient failure")
+	}
+	assert.Equal(t, "cat-home", txSvc.txns["TXN-PURCH"].Category.ID)
+	activeRoles := map[string]string{}
+	orderTxns, err := store.GetOrderTransactions("WM-MIXED-RETRY")
+	require.NoError(t, err)
+	for _, ot := range orderTxns {
+		if ot.SupersededAt == "" {
+			activeRoles[ot.TransactionID] = ot.Role
+		}
+	}
+	assert.Equal(t, "matched", activeRoles["TXN-PURCH"])
+	assert.Equal(t, storage.OrderTransactionRoleRefund, activeRoles["TXN-REF"])
+}
+
+func TestRun_WalmartMixedOrder_UndoPendingRefund(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	order := newTestWalmartOrder(
+		"WM-MIXED-UNDO-PEND",
+		orderDate,
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+	)
+	txns := map[string]*monarch.Transaction{
+		"TXN-REF": {
+			ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Notes:    "orig-refund",
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, _, mClient := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	assert.Equal(t, "cat-home", txns["TXN-REF"].Category.ID)
+	rec, err := store.GetRecord("WM-MIXED-UNDO-PEND")
+	require.NoError(t, err)
+	assert.Equal(t, "pending", rec.Status)
+
+	undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
+	plan, err := undoSvc.Plan(context.Background(), undo.Options{OrderID: "WM-MIXED-UNDO-PEND"})
+	require.NoError(t, err)
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
+
+	applyRes, err := undoSvc.Apply(context.Background(), plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, applyRes.TransactionsRestored)
+	assert.Equal(t, "cat-uncat", txns["TXN-REF"].Category.ID)
+	assert.Equal(t, "orig-refund", txns["TXN-REF"].Notes)
+
+	claims, err := store.TransactionClaims()
+	require.NoError(t, err)
+	assert.Empty(t, claims)
+}
+
 type sequenceLLMChat struct {
 	fn func() (string, error)
 }

@@ -828,8 +828,8 @@ func (s *Storage) IsProcessed(orderID string) bool {
 }
 
 // TransactionClaims returns every Monarch transaction that a synced order
-// currently owns: the one its record names plus its other current associations
-// (refund credits, already-split rows).
+// currently owns (the one its record names plus its other current associations),
+// and active refund rows on pending or failed mixed orders.
 func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 	rows, err := s.db.Query(`
 		SELECT order_id, COALESCE(provider, ''), status, transaction_id, ''
@@ -842,7 +842,7 @@ func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 		JOIN processing_records pr ON pr.order_id = ot.order_id
 		LEFT JOIN sync_runs sr ON sr.id = ot.run_id
 		WHERE pr.dry_run = 0
-		  AND (pr.status IN ('success', 'provisional') OR (pr.status = 'pending' AND ot.role = 'refund'))
+		  AND (pr.status IN ('success', 'provisional') OR (pr.status IN ('pending', 'failed') AND ot.role = 'refund'))
 		  AND ot.superseded_at IS NULL AND COALESCE(sr.dry_run, 0) = 0
 		  AND ot.transaction_id NOT IN ('', COALESCE(pr.transaction_id, ''))
 		  AND (COALESCE(pr.transaction_id, '') = '' OR ot.role NOT IN ('matched', 'posted_replacement'))

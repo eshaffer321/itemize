@@ -217,11 +217,13 @@ func (m *MockRepository) IsProcessed(orderID string) bool {
 	return record.Status == "success" && !record.DryRun
 }
 
-// TransactionClaims returns every transaction that a synced order currently owns.
+// TransactionClaims returns every transaction that a synced order currently owns,
+// plus active refund rows on pending or failed mixed orders.
 func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 	var claims []TransactionClaim
 	for orderID, record := range m.records {
-		if record.DryRun || (record.Status != "success" && record.Status != "provisional" && record.Status != "pending") {
+		refundOnly := record.Status == "pending" || record.Status == "failed"
+		if record.DryRun || (record.Status != "success" && record.Status != "provisional" && !refundOnly) {
 			continue
 		}
 		claim := TransactionClaim{OrderID: orderID, Provider: record.Provider, Status: record.Status}
@@ -233,11 +235,11 @@ func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 				claims = append(claims, claim)
 			}
 		}
-		if record.Status != "pending" {
+		if !refundOnly {
 			add(record.TransactionID, "")
 		}
 		for _, txn := range m.orderTxns[orderID] {
-			if record.Status == "pending" && txn.Role != OrderTransactionRoleRefund {
+			if refundOnly && txn.Role != OrderTransactionRoleRefund {
 				continue
 			}
 			leftover := record.TransactionID != "" && (txn.Role == "matched" || txn.Role == "posted_replacement")

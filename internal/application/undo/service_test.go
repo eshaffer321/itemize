@@ -879,3 +879,146 @@ func TestService_Snapshots(t *testing.T) {
 		assert.Equal(t, store, liveSvc.Store)
 	})
 }
+
+func TestService_RefundOnlyPendingAndFailedUndo(t *testing.T) {
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+
+	for _, status := range []string{"pending", "failed"} {
+		t.Run(status+" order with active refund row is revertible and restores only refund", func(t *testing.T) {
+			ctx := context.Background()
+			store := storage.NewMockRepository()
+			runID, err := store.StartSyncRun("walmart", 14, false)
+			require.NoError(t, err)
+			txnID := ""
+			if status == "failed" {
+				txnID = "TXN-PURCH-STALE"
+			}
+			require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+				OrderID:       "WM-" + status,
+				Provider:      "walmart",
+				Status:        status,
+				TransactionID: txnID,
+				OrderDate:     now,
+				ProcessedAt:   now,
+			}))
+			require.NoError(t, store.ReplaceOrderTransactions("WM-"+status, []storage.OrderTransaction{
+				{RunID: runID, OrderID: "WM-" + status, TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+			}))
+			require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+				RunID:                runID,
+				OrderID:              "WM-" + status,
+				TransactionID:        "TXN-REF",
+				Role:                 storage.SnapshotRoleRefund,
+				OriginalAmount:       15.00,
+				OriginalDate:         "2026-12-10",
+				OriginalMerchantName: "Walmart",
+				OriginalCategoryID:   "cat-uncat",
+				OriginalCategoryName: "Uncategorized",
+				OriginalNotes:        "orig-refund",
+				CapturedAt:           now,
+			}))
+			require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+				RunID:                runID,
+				OrderID:              "WM-" + status,
+				TransactionID:        "TXN-PURCH-STALE",
+				Role:                 storage.SnapshotRoleMatched,
+				OriginalAmount:       -50.00,
+				OriginalDate:         "2026-12-10",
+				OriginalMerchantName: "Walmart",
+				OriginalCategoryID:   "cat-uncat",
+				OriginalCategoryName: "Uncategorized",
+				CapturedAt:           now,
+			}))
+
+			fm := &fakeMonarch{
+				txns: map[string]*monarch.TransactionDetails{
+					"TXN-REF": {
+						Transaction: &monarch.Transaction{
+							ID:       "TXN-REF",
+							Amount:   15.00,
+							Date:     monarch.Date{Time: now},
+							Merchant: &monarch.Merchant{Name: "Walmart"},
+							Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+							Notes:    "Kettle",
+						},
+					},
+					"TXN-PURCH-STALE": {
+						Transaction: &monarch.Transaction{
+							ID:       "TXN-PURCH-STALE",
+							Amount:   -50.00,
+							Date:     monarch.Date{Time: now},
+							Merchant: &monarch.Merchant{Name: "Walmart"},
+							Category: &monarch.TransactionCategory{ID: "cat-home", Name: "Home"},
+						},
+					},
+				},
+				splits: map[string][]*monarch.TransactionSplit{},
+			}
+			svc := &Service{Monarch: fm, Store: store}
+
+			snaps, err := svc.Snapshots("WM-" + status)
+			require.NoError(t, err)
+			assert.True(t, snaps.Revertible)
+			require.Len(t, snaps.Snapshots, 1)
+			assert.Equal(t, "TXN-REF", snaps.Snapshots[0].TransactionID)
+
+			plan, err := svc.Plan(ctx, Options{OrderID: "WM-" + status})
+			require.NoError(t, err)
+			require.Len(t, plan.Actions, 1)
+			assert.Equal(t, "TXN-REF", plan.Actions[0].TransactionID)
+			assert.Equal(t, ActionRestore, plan.Actions[0].Kind)
+
+			applyRes, err := svc.Apply(ctx, plan)
+			require.NoError(t, err)
+			assert.Equal(t, 1, applyRes.TransactionsRestored)
+			assert.True(t, applyRes.LocalStateReset)
+			assert.Equal(t, []string{"update:TXN-REF"}, fm.calls)
+
+			rec, err := store.GetRecord("WM-" + status)
+			require.NoError(t, err)
+			require.NotNil(t, rec)
+			assert.Equal(t, "reverted", rec.Status)
+			claims, err := store.TransactionClaims()
+			require.NoError(t, err)
+			assert.Empty(t, claims)
+		})
+	}
+
+	t.Run("pending order without active refund row stays ErrNotRevertible", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "WM-PEND-EMPTY", Provider: "walmart", Status: "pending", ProcessedAt: now,
+		}))
+		svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+		snaps, err := svc.Snapshots("WM-PEND-EMPTY")
+		require.NoError(t, err)
+		assert.False(t, snaps.Revertible)
+		_, err = svc.Plan(context.Background(), Options{OrderID: "WM-PEND-EMPTY"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+	})
+
+	t.Run("failed order with unfinished merge stays ErrNotRevertible even with refund row", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		runID, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+		rec := &storage.ProcessingRecord{
+			OrderID: "WM-MERGE-FAIL", Provider: "walmart", Status: "failed", ProcessedAt: now,
+		}
+		require.NoError(t, rec.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			IsMultiDelivery:           true,
+			UnfinishedMerge:           true,
+			ConsolidatedTransactionID: "TXN-MERGED",
+			UndeletedTransactionIDs:   []string{"TXN-EXTRA"},
+		}))
+		require.NoError(t, store.SaveRecord(rec))
+		require.NoError(t, store.ReplaceOrderTransactions("WM-MERGE-FAIL", []storage.OrderTransaction{
+			{RunID: runID, OrderID: "WM-MERGE-FAIL", TransactionID: "TXN-REF", Role: storage.OrderTransactionRoleRefund, Amount: 15.00},
+		}))
+		svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+		snaps, err := svc.Snapshots("WM-MERGE-FAIL")
+		require.NoError(t, err)
+		assert.False(t, snaps.Revertible)
+		_, err = svc.Plan(context.Background(), Options{OrderID: "WM-MERGE-FAIL"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+	})
+}

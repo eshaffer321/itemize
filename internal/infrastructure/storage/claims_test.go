@@ -67,11 +67,17 @@ func TestTransactionClaims(t *testing.T) {
 			require.NoError(t, repo.ReplaceOrderTransactions("failed", []OrderTransaction{
 				row(realRun, "failed", "f2", "matched"),
 			}))
+			save("failed-mixed", "failed", "fm-purch")
+			require.NoError(t, repo.ReplaceOrderTransactions("failed-mixed", []OrderTransaction{
+				row(realRun, "failed-mixed", "fm-ref", OrderTransactionRoleRefund),
+				row(realRun, "failed-mixed", "fm-match", "matched"),
+			}))
 			save("preview", "dry-run", "d1")
 			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
 			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
 			assert.Equal(t, []string{"pm-ref/refund"}, claimedBy(t, repo, "pending-mixed"))
 			assert.Empty(t, claimedBy(t, repo, "failed"))
+			assert.Equal(t, []string{"fm-ref/refund"}, claimedBy(t, repo, "failed-mixed"))
 			assert.Empty(t, claimedBy(t, repo, "preview"))
 
 			// A pending transaction posts under a new ID.

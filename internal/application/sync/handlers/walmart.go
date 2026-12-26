@@ -17,7 +17,10 @@ import (
 
 type walmartContextKey string
 
-const requireSnapshotContextKey walmartContextKey = "walmart_require_snapshot"
+const (
+	requireSnapshotContextKey      walmartContextKey = "walmart_require_snapshot"
+	skipUnmatchedRefundsContextKey walmartContextKey = "walmart_skip_unmatched_refunds"
+)
 
 func withRequireSnapshot(ctx context.Context, require bool) context.Context {
 	return context.WithValue(ctx, requireSnapshotContextKey, require)
@@ -25,6 +28,20 @@ func withRequireSnapshot(ctx context.Context, require bool) context.Context {
 
 func requireSnapshotFrom(ctx context.Context) bool {
 	v, _ := ctx.Value(requireSnapshotContextKey).(bool)
+	return v
+}
+
+// WithSkipUnmatchedRefunds suppresses refund processing when a Walmart order's
+// purchase is unmatched (for example, orders dismissed as unmatched).
+func WithSkipUnmatchedRefunds(ctx context.Context, skip bool) context.Context {
+	if !skip {
+		return ctx
+	}
+	return context.WithValue(ctx, skipUnmatchedRefundsContextKey, true)
+}
+
+func skipUnmatchedRefundsFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(skipUnmatchedRefundsContextKey).(bool)
 	return v
 }
 
@@ -179,6 +196,9 @@ func (h *WalmartHandler) ProcessOrder(
 		// charge to post, such as an unfinished merge, gets its refunds when it
 		// posts: a refund now would save the order as a success first, erasing a
 		// recorded merge while a leftover is still counted twice.
+		return result, nil
+	}
+	if !result.Processed && result.Skipped && skipUnmatchedRefundsFrom(ctx) {
 		return result, nil
 	}
 
