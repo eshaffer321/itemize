@@ -103,8 +103,10 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 	}
 	ctx = withApproved(ctx, approved)
 
-	// Consolidate transactions into one
-	consolidatedTxn, err := mergeCharges(ctx, h.consolidator, matchedTxns, order, dryRun)
+	// Merge to the matched card charge sum rather than order.GetTotal() so partial
+	// gift-card orders are not overwritten with the full order total.
+	mergeOrder := &ledgerAmountOrder{Order: order, ledgerAmount: sumMatchedTransactions(matchedTxns)}
+	consolidatedTxn, err := mergeCharges(ctx, h.consolidator, matchedTxns, mergeOrder, dryRun)
 	if err != nil {
 		return nil, fmt.Errorf("consolidation error: %w", err)
 	}
