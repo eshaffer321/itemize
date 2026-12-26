@@ -241,6 +241,87 @@ func TestProvider_FetchOrders_StopsOnBotChallenge(t *testing.T) {
 	assert.Len(t, client.detailCalls, 1, "bot challenge must stop further detail requests")
 }
 
+type perOrderErrWalmartClient struct {
+	*fakeWalmartClient
+	errs map[string]error
+	fn   func(orderID string)
+}
+
+func (c *perOrderErrWalmartClient) GetOrderWithGroup(ctx context.Context, orderID, groupID string, isInStore bool) (*walmartclient.Order, error) {
+	if c.fn != nil {
+		c.fn(orderID)
+	}
+	if err := c.errs[orderID]; err != nil {
+		c.detailCalls = append(c.detailCalls, detailCall{orderID: orderID, groupID: groupID, isInStore: isInStore})
+		return nil, err
+	}
+	return c.fakeWalmartClient.GetOrderWithGroup(ctx, orderID, groupID, isInStore)
+}
+
+func TestProvider_FetchOrders_PartialDetailFailures(t *testing.T) {
+	opts := providers.FetchOptions{StartDate: time.Now().AddDate(0, 0, -7), EndDate: time.Now()}
+
+	t.Run("mixed success and failure returns orders and partial errors", func(t *testing.T) {
+		cause := errors.New("HTTP 500")
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "active-1", IsActive: true},
+					{OrderID: "ok-1", GroupID: "g1"},
+					{OrderID: "bad-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"bad-1": cause},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "ok-1", res.Orders[0].GetID())
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], cause)
+	})
+
+	t.Run("all attempted orders failing returns fatal error", func(t *testing.T) {
+		cause := errors.New("HTTP 500")
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "bad-1", GroupID: "g1"},
+					{OrderID: "bad-2", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"bad-1": cause, "bad-2": cause},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, cause)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("context canceled during last order detail call is fatal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "ok-1", GroupID: "g1"},
+					{OrderID: "last-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"last-1": context.Canceled},
+			fn: func(orderID string) {
+				if orderID == "last-1" {
+					cancel()
+				}
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+	})
+}
+
 func TestDedupeOrderSummariesByID(t *testing.T) {
 	orders := []walmartclient.OrderSummary{
 		{OrderID: "duplicate", FulfillmentType: "DFS", ItemCount: 2},

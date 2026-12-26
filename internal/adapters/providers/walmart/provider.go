@@ -152,22 +152,27 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	// Convert OrderSummary to full Orders
 	var providerOrders []providers.Order
+	var partialErrors []error
 	for _, summary := range orderSummaries {
 		// Check for context cancellation before each order fetch
 		if err := ctx.Err(); err != nil {
-			return providers.FetchResult{Orders: providerOrders}, fmt.Errorf("cancelled during order fetch: %w", err)
+			return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
 		}
 
 		// The domain order requires details even when IncludeDetails is false.
 		isInStore := summary.FulfillmentType == "IN_STORE"
 		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
+			}
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
-				return providers.FetchResult{Orders: providerOrders}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
+				return providers.FetchResult{}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
 			}
 			p.logger.Warn("failed to fetch order details, skipping",
 				slog.String("order_id", summary.OrderID),
 				slog.String("error", err.Error()))
+			partialErrors = append(partialErrors, fmt.Errorf("walmart order %s: %w", summary.OrderID, err))
 			continue
 		}
 
@@ -178,9 +183,13 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		providerOrders = append(providerOrders, order)
 	}
 
+	if len(providerOrders) == 0 && len(partialErrors) > 0 {
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Walmart order details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
+
 	p.logger.Info("fetched orders", slog.Int("total", len(providerOrders)))
 
-	return providers.FetchResult{Orders: providerOrders}, nil
+	return providers.FetchResult{Orders: providerOrders, PartialErrors: partialErrors}, nil
 }
 
 type collapsedOrderSummary struct {

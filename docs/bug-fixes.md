@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Target, Walmart, and Home Depot dropped failed detail fetches from `FetchResult.PartialErrors`
+
+**Description** Non-fatal per-order detail errors in Target (`internal/adapters/providers/target/provider.go`), Walmart (`internal/adapters/providers/walmart/provider.go`), and Home Depot (`internal/adapters/providers/homedepot/provider.go`) were logged and skipped without populating `FetchResult.PartialErrors`. Target and Walmart could return an apparently clean empty sync when every attempted detail failed, Walmart could swallow `context.Canceled`/`context.DeadlineExceeded` on the final order's `GetOrderWithGroup` call, and Home Depot hid failed purchases whenever at least one other purchase succeeded.
+
+**Regression tests** `TestFetchOrdersErrors`, `TestOrderChargedInParts`, and `TestItemWithoutName` in `internal/adapters/providers/target/provider_test.go`; `TestProvider_FetchOrders_PartialDetailFailures` in `internal/adapters/providers/walmart/provider_test.go`; `TestProvider_FetchOrders_SkipsFailedDetail` and `TestProvider_FetchOrders_RejectsIncompleteInstoreIdentity` in `internal/adapters/providers/homedepot/`; and `TestProviderPartialFetch_SummaryJSONAndExitCode` in `internal/cli/provider_partial_fetch_test.go`.
+
+**Fix** Accumulated wrapped (and, for Home Depot, sanitized) per-order detail errors in `PartialErrors` across all three providers, preserved `PartialErrors` on Target's `MaxOrders` early return, returned fatal errors when all attempted lookups failed with no usable orders remaining (and on Walmart `ctx.Err()`/cancellation during detail fetch), kept intentional skips (including Home Depot unreadable refunds) separate, and updated `internal/adapters/providers/types.go` and `docs/adding-providers.md`.
+
+**Reference** Branch `fix/provider-partial-fetch-errors`.
+
+---
+
 ### 2026-12-26: Failed SQLite ledger saves after Monarch writes still reported a successful sync
 
 **Description** After a successful Monarch write, `recordSuccessWithResult` (`internal/application/sync/recording.go`) logged `SaveRecord` failures and returned `false`, and `recordOrderTransactions` logged `ReplaceOrderTransactions` failures and returned nothing. Callers (`orchestrator.go`, `amazon_returns.go`, and `split_recovery.go`) still incremented `ProcessedCount` / `RefundProcessedCount`, left `ErrorCount` at `0`, emitted `OutcomeProcessed` / `OutcomeRefund`, and exited `0`.

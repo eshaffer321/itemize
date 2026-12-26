@@ -105,6 +105,8 @@ func TestProvider_FetchOrders_RejectsIncompleteInstoreIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, "OK", orders[0].GetID())
+	require.Len(t, fetchResult.PartialErrors, 1)
+	assert.ErrorContains(t, fetchResult.PartialErrors[0], "incomplete order identity")
 	assert.Equal(t, 1, m.getOrderCalls, "incomplete in-store identity must be rejected before fetching details")
 }
 
