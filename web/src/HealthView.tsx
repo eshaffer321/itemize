@@ -93,7 +93,8 @@ function formatTimestamp(raw: string): string {
 }
 
 function formatWindow(status: StatusResponse): string {
-  const windowText = status.days === 0 ? "All time" : `Last ${status.days} days`;
+  const windowText =
+    status.days === 0 ? "All time" : `Orders: last ${status.days} days · Unmatched: all time`;
   return status.provider ? `${status.provider} · ${windowText}` : windowText;
 }
 

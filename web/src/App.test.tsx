@@ -100,6 +100,27 @@ function jsonResponse(body: unknown, status = 200, statusText = "OK"): Response 
   });
 }
 
+function trackedJsonResponse(
+  body: unknown,
+  status: number,
+  statusText: string,
+): { response: Response; bodyParsed: Promise<void> } {
+  const response = jsonResponse(body, status, statusText);
+  const readJson = response.json.bind(response);
+  let resolveParsed!: () => void;
+  const bodyParsed = new Promise<void>((resolve) => {
+    resolveParsed = resolve;
+  });
+  vi.spyOn(response, "json").mockImplementation(async () => {
+    try {
+      return await readJson();
+    } finally {
+      resolveParsed();
+    }
+  });
+  return { response, bodyParsed };
+}
+
 function mountApp(): HTMLDivElement {
   const container = document.createElement("div");
   document.body.append(container);
@@ -167,7 +188,7 @@ describe("App Health view", () => {
       expect(container.textContent).toContain("Storage");
       expect(container.textContent).toContain("Ready");
       expect(container.textContent).toContain("Not configured");
-      expect(container.textContent).toContain("Last 30 days");
+      expect(container.textContent).toContain("Orders: last 30 days · Unmatched: all time");
       expect(container.textContent).toContain("Healthy");
       expect(container.textContent).toContain("Offline · 10s");
       expect(container.textContent).toContain("Core");
@@ -516,6 +537,9 @@ describe("App Health view", () => {
         if (auth === `Bearer ${validToken}`) {
           if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
           if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+          if (url === "/api/doctor?offline=false") {
+            return Promise.resolve(jsonResponse({ ...sampleDoctor, offline: false }));
+          }
         }
         return Promise.resolve(
           jsonResponse(
@@ -548,22 +572,27 @@ describe("App Health view", () => {
     });
 
     // Delayed 401 from the initial /api/doctor must not clear validToken or re-open TokenPrompt.
-    resolveStaleDoctor(
-      jsonResponse(
-        { code: ErrCodeUnauthorized, message: "authentication required" },
-        401,
-        "Unauthorized",
-      ),
+    const stale401 = trackedJsonResponse(
+      { code: ErrCodeUnauthorized, message: "authentication required" },
+      401,
+      "Unauthorized",
     );
-    await Promise.resolve();
-    await Promise.resolve();
+    resolveStaleDoctor(stale401.response);
+    await stale401.bodyParsed;
+
+    // Trigger a follow-up authenticated request to prove the token and unlocked dashboard survive.
+    findButton(container, "Run live check")?.click();
     flush();
 
-    expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(validToken);
-    expect(container.querySelector("form")).toBeNull();
-    expect(container.querySelector('[role="alert"]')).toBeNull();
-    expect(container.textContent).toContain("Subsystems");
-    expect(findButton(container, "Clear token")).toBeDefined();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Live · 10s");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(validToken);
+      expect(container.querySelector("form")).toBeNull();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Subsystems");
+      expect(findButton(container, "Clear token")).toBeDefined();
+    });
   });
 
   it("shows diagnostics error alert on initial /api/doctor 500 and handles 503 during live check", async () => {
@@ -674,19 +703,23 @@ describe("App Health view", () => {
     });
 
     // Late 500 from the cancelled view's live probe must be ignored cleanly.
-    resolveLive(
-      jsonResponse(
-        { code: "internal_error", message: "stale failure" },
-        500,
-        "Internal Server Error",
-      ),
+    const stale500 = trackedJsonResponse(
+      { code: "internal_error", message: "stale failure" },
+      500,
+      "Internal Server Error",
     );
-    await Promise.resolve();
-    await Promise.resolve();
-    flush();
+    resolveLive(stale500.response);
+    await stale500.bodyParsed;
 
-    expect(container.querySelector("h2")?.textContent).toBe("API token required");
-    expect(container.querySelector('[role="alert"]')).toBeNull();
+    // Re-unlocking must render a clean HealthView with no leaked error or stuck busy state.
+    submitToken(container, savedToken);
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("No diagnostic checks reported.");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(findButton(container, "Run live check")?.disabled).toBe(false);
+    });
   });
 
   it("handles 401 prompt, client validation, wrong token rejection, valid token unlock, and Clear token", async () => {
