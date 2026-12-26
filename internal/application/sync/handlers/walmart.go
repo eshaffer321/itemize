@@ -30,6 +30,7 @@ func skipUnmatchedRefundsFrom(ctx context.Context) bool {
 	v, _ := ctx.Value(skipUnmatchedRefundsContextKey).(bool)
 	return v
 }
+
 // WalmartOrder extends providers.Order with Walmart-specific methods
 type WalmartOrder interface {
 	providers.Order

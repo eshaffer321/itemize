@@ -888,7 +888,9 @@ func TestRun_WalmartMixedOrder_PendingRefundWaitsUntilPosted_TwoRuns(t *testing.
 	assert.Equal(t, 0, res1.ProcessedCount)
 	assert.Equal(t, 1, res1.SkippedCount)
 	assert.Empty(t, txSvc.calls, "pending refund must not be written while purchase is unmatched")
-	assert.False(t, store.IsProcessed("WM-MIXED-PEND-REF"))
+	isProcessed1, err := store.IsProcessed("WM-MIXED-PEND-REF")
+	require.NoError(t, err)
+	assert.False(t, isProcessed1)
 
 	orderTxns1, err := store.GetOrderTransactions("WM-MIXED-PEND-REF")
 	require.NoError(t, err)
@@ -916,7 +918,9 @@ func TestRun_WalmartMixedOrder_PendingRefundWaitsUntilPosted_TwoRuns(t *testing.
 	require.NoError(t, err)
 	assert.Equal(t, 0, res2.ErrorCount)
 	assert.Equal(t, 1, res2.ProcessedCount)
-	assert.True(t, store.IsProcessed("WM-MIXED-PEND-REF"))
+	isProcessed2, err := store.IsProcessed("WM-MIXED-PEND-REF")
+	require.NoError(t, err)
+	assert.True(t, isProcessed2)
 	assert.Equal(t, "cat-home", txSvc.txns["TXN-PURCH"].Category.ID)
 	assert.Equal(t, "cat-home", txSvc.txns["TXN-REF-POSTED"].Category.ID)
 
@@ -1259,8 +1263,12 @@ func TestRun_WalmartMixedOrder_PendingRefundTransientFailureRetry(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, 0, res3.ErrorCount)
 	assert.Equal(t, 1, res3.ProcessedCount)
-	assert.True(t, store.IsProcessed("WM-MIXED-RETRY"))
-	assert.False(t, store.IsProcessed("WM-OTHER-REFUND"), "other order must not steal TXN-REF after transient failure")
+	retryProcessed, err := store.IsProcessed("WM-MIXED-RETRY")
+	require.NoError(t, err)
+	assert.True(t, retryProcessed)
+	otherProcessed, err := store.IsProcessed("WM-OTHER-REFUND")
+	require.NoError(t, err)
+	assert.False(t, otherProcessed, "other order must not steal TXN-REF after transient failure")
 	for _, call := range txSvc.calls {
 		assert.NotEqual(t, "update:TXN-REF", call, "already-written refund must not be rewritten after transient failure")
 	}
@@ -1593,7 +1601,9 @@ func TestRun_WalmartMixedOrder_PendingRefundPersistsReview(t *testing.T) {
 
 		// Dry-run isolation invariants remain intact.
 		assert.Empty(t, txSvc.calls, "dry-run must never write to Monarch")
-		assert.False(t, store.IsProcessed("WM-MIXED-DRY-REVIEW"))
+		dryProcessed, err := store.IsProcessed("WM-MIXED-DRY-REVIEW")
+		require.NoError(t, err)
+		assert.False(t, dryProcessed)
 		unmatched, err := store.GetUnmatchedOrder("WM-MIXED-DRY-REVIEW")
 		require.NoError(t, err)
 		assert.Nil(t, unmatched, "dry-run must never write unmatched_orders")
