@@ -33,11 +33,8 @@ builds:
     goos:
       - darwin
       - linux
-      # Windows is intentionally excluded: the Amazon provider drives a
-      # persistent local browser profile via amazon-order-scraper (an
-      # npm/Node CLI with its own platform-specific browser automation
-      # story), and this tool has only ever been built/tested on
-      # macOS/Linux. Add a windows target here if that changes.
+      # Windows is intentionally excluded: this tool has only been
+      # built/tested on macOS/Linux. Add a windows target here if that changes.
     goarch:
       - amd64
       - arm64

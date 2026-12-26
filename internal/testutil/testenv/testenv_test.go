@@ -306,8 +306,8 @@ var harmlessVars = map[string]string{
 }
 
 // externalVars are handled by Isolate but never named in itemize's own source:
-// os.UserHomeDir reads them, or a dependency (costco-go) does.
-var externalVars = []string{envHome, envUserProfile, "COSTCO_TEST_CONFIG_PATH"}
+// os.UserHomeDir reads them.
+var externalVars = []string{envHome, envUserProfile}
 
 var envNameLiteral = regexp.MustCompile(`"([A-Z][A-Z0-9]*_[A-Z0-9_]+)"`)
 

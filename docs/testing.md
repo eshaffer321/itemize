@@ -105,6 +105,7 @@ Every bug fix follows strict red-green TDD:
 GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs automatically on pushes and pull requests to `main` and `develop`:
 
 - **Lint:** `make check-fmt` and `make lint` (pinned `golangci-lint` from [`Makefile`](../Makefile)).
+- **Web UI:** Checks generated TypeScript API types for drift (`make web-types`), builds the UI (`make web`), and runs `npm --prefix web run lint`, `format:check`, `typecheck`, `test`, and `audit --omit=dev`.
 - **govulncheck:** Scans Go dependencies for known vulnerabilities.
 - **Module Integrity:** Verifies `go mod verify` and checks that `go.mod` / `go.sum` are tidy.
 - **Test:** Runs `go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...` and uploads coverage to Codecov.

@@ -373,3 +373,52 @@ func TestFindSubsetByTotal_OneCentFloatPrecisionTolerance(t *testing.T) {
 		assert.Nil(t, matches)
 	})
 }
+
+func TestFindSubsetByTotal_RejectsPositiveRefundCredits(t *testing.T) {
+	orderDate := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "refund-credit-order", date: orderDate, total: 50.00}
+	m := NewMatcher(DefaultConfig())
+
+	t.Run("rejects sole positive refund credit", func(t *testing.T) {
+		txns := []*monarch.Transaction{
+			{ID: "refund", Amount: 50.00, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+
+	t.Run("rejects positive credit combined with negative charge summing to total", func(t *testing.T) {
+		// closestSubsetOfSize sums math.Abs(t.Amount), so |-30| + |+20| == 50
+		// would match if the txn.Amount >= 0 filter were removed.
+		txns := []*monarch.Transaction{
+			{ID: "charge", Amount: -30.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "credit", Amount: 20.00, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+
+	t.Run("rejects zero-amount transaction alone or paired with charge", func(t *testing.T) {
+		alone := []*monarch.Transaction{
+			{ID: "zero", Amount: 0.00, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err := m.FindSubsetByTotal(order, alone, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+
+		// Use FindSubsetByTotalIncludingAll with required {50.00, 0.00} so that
+		// if txn.Amount >= 0 were weakened to >, the zero-amount txn would be
+		// paired with the charge instead of being excluded before subset search.
+		paired := []*monarch.Transaction{
+			{ID: "zero", Amount: 0.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "charge", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err = m.FindSubsetByTotalIncludingAll(order, paired, map[string]bool{}, []float64{50.00, 0.00})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+}

@@ -59,12 +59,12 @@ Each component derives a child logger from the root logger using `logging.WithSy
 - `[walmart]` — Walmart provider and `walmart-client-go` client
 - `[amazon]` — Amazon provider and `amazon-go` client
 - `[target]` — Target provider and `target-go` client
+- `[homedepot]` — Home Depot provider and `homedepot-go` client
 - `[monarch]` — Monarch API client (`monarch-go`)
-- `[categorizer]` — LLM/cache/rule categorization
 - `[storage]` — SQLite storage and migrations
 - `[api]` — HTTP server (`itemize serve`)
 
-All provider clients (`costco-go`, `walmart-client-go`, `amazon-go`, `target-go`) and `monarch-go` accept our `*slog.Logger` directly, so downstream HTTP/auth logs stay under the same level filtering, `stderr` routing, and shared log file.
+All provider clients (`costco-go`, `walmart-client-go`, `amazon-go`, `target-go`, `homedepot-go`) and `monarch-go` accept our `*slog.Logger` directly, so downstream HTTP/auth logs stay under the same level filtering, `stderr` routing, and shared log file.
 
 ## Configuration
 
@@ -74,7 +74,7 @@ Logging is configured in `config.yaml` and/or environment variables:
 observability:
   logging:
     level: info           # debug, info, warn, error
-    format: json          # maven or json
+    format: text          # text (or maven alias) or json
     file_path: monarch_sync.log
 ```
 
