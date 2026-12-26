@@ -116,8 +116,8 @@ func (m *Matcher) findBestMatchForAmount(
 	var bestScore float64 = 999999 // Lower is better
 
 	for _, tx := range transactions {
-		// Skip if already used globally
-		if usedTransactionIDs[tx.ID] {
+		// Skip nil, already used, or undated transactions
+		if tx == nil || usedTransactionIDs[tx.ID] || tx.Date.IsZero() {
 			continue
 		}
 

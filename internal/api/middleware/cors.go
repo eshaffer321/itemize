@@ -120,6 +120,8 @@ func normalizeOrigin(o string) (string, error) {
 		if addrErr != nil || !addr.Is6() {
 			return "", invalid("bracketed host must be a valid IPv6 literal")
 		}
+	} else if strings.Contains(hostname, ":") {
+		return "", invalid("unbracketed IPv6 literal is not allowed")
 	}
 	port := u.Port()
 	if strings.HasSuffix(u.Host, ":") {

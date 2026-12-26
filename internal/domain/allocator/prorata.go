@@ -86,10 +86,10 @@ func Allocate(items []Item, orderTotal float64) (*Result, error) {
 		totalAllocated += allocated
 	}
 
-	// Step 4: Fix rounding - adjust largest item if total is off
+	// Step 4: Fix rounding - adjust largest item(s) if total is off without
+	// driving any allocation negative.
 	diff := roundToCents(orderTotal - totalAllocated)
-	if diff != 0 && math.Abs(diff) < 0.10 {
-		// Find largest item and adjust
+	if diff > 0 && math.Abs(diff) < 0.10 {
 		maxIdx := 0
 		for i, a := range allocations {
 			if a.AllocatedCost > allocations[maxIdx].AllocatedCost {
@@ -98,6 +98,23 @@ func Allocate(items []Item, orderTotal float64) (*Result, error) {
 		}
 		allocations[maxIdx].AllocatedCost = roundToCents(allocations[maxIdx].AllocatedCost + diff)
 		totalAllocated = roundToCents(totalAllocated + diff)
+	} else if diff < 0 && math.Abs(diff) < 0.10 {
+		remaining := roundToCents(-diff)
+		for remaining > 0 {
+			maxIdx := -1
+			for i, a := range allocations {
+				if a.AllocatedCost > 0 && (maxIdx == -1 || a.AllocatedCost > allocations[maxIdx].AllocatedCost) {
+					maxIdx = i
+				}
+			}
+			if maxIdx == -1 {
+				break
+			}
+			deduct := math.Min(allocations[maxIdx].AllocatedCost, remaining)
+			allocations[maxIdx].AllocatedCost = roundToCents(allocations[maxIdx].AllocatedCost - deduct)
+			totalAllocated = roundToCents(totalAllocated - deduct)
+			remaining = roundToCents(remaining - deduct)
+		}
 	}
 
 	return &Result{
