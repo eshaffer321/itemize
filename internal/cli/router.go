@@ -1299,32 +1299,11 @@ func defaultRunTargetOrders(
 	flags SyncFlags,
 	out io.Writer,
 ) error {
-	provider, err := NewTargetProviderWithLogger(cfg, rootLogger, account)
+	provider, err := NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
 	if err != nil {
 		return fmt.Errorf("failed to create Target provider: %w", err)
 	}
-	var orders []providers.Order
-	var fetchErr error
-	if flags.OrderID != "" {
-		orders, fetchErr = provider.FetchOrder(ctx, flags.OrderID)
-	} else {
-		end := time.Now()
-		var fetched providers.FetchResult
-		fetched, fetchErr = provider.FetchOrders(ctx, providers.FetchOptions{
-			StartDate:      end.AddDate(0, 0, -flags.LookbackDays),
-			EndDate:        end,
-			MaxOrders:      flags.MaxOrders,
-			IncludeDetails: true,
-		})
-		orders = fetched.Orders
-	}
-	if fetchErr != nil {
-		return fmt.Errorf("failed to fetch Target orders: %w", fetchErr)
-	}
-	if err := PrintTargetOrders(out, orders); err != nil {
-		return fmt.Errorf("failed to print Target orders: %w", err)
-	}
-	return nil
+	return runTargetOrders(ctx, provider, flags, out)
 }
 
 func defaultRunAmazonReturns(

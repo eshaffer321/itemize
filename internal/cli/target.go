@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -261,4 +262,36 @@ func PrintTargetOrders(w io.Writer, orders []providers.Order) error {
 	encoder := json.NewEncoder(w)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(rows)
+}
+
+func runTargetOrders(ctx context.Context, provider *target.Provider, flags SyncFlags, out io.Writer) error {
+	var orders []providers.Order
+	var partialErrors []error
+	if flags.OrderID != "" {
+		var err error
+		orders, err = provider.FetchOrder(ctx, flags.OrderID)
+		if err != nil {
+			return fmt.Errorf("failed to fetch Target orders: %w", err)
+		}
+	} else {
+		end := time.Now()
+		fetched, err := provider.FetchOrders(ctx, providers.FetchOptions{
+			StartDate:      end.AddDate(0, 0, -flags.LookbackDays),
+			EndDate:        end,
+			MaxOrders:      flags.MaxOrders,
+			IncludeDetails: true,
+		})
+		if err != nil {
+			return fmt.Errorf("failed to fetch Target orders: %w", err)
+		}
+		orders = fetched.Orders
+		partialErrors = fetched.PartialErrors
+	}
+	if err := PrintTargetOrders(out, orders); err != nil {
+		return fmt.Errorf("failed to print Target orders: %w", err)
+	}
+	if len(partialErrors) > 0 {
+		return fmt.Errorf("target orders fetch incomplete (%d errors): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
+	return nil
 }
