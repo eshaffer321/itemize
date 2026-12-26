@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
+import { routes } from "../../routes";
 import {
   ErrCodeUnmatchedNotOpen,
   type SuggestedRetryResponse,
@@ -33,6 +34,13 @@ interface FilterSnapshot {
   stale: boolean;
   all: boolean;
 }
+
+const DEFAULT_FILTERS: FilterSnapshot = {
+  state: "open",
+  provider: "",
+  stale: false,
+  all: false,
+};
 
 function isAbortError(err: unknown): boolean {
   return (
@@ -112,11 +120,9 @@ function formatDiagnostics(diagnostics: unknown): string {
 }
 
 export function UnmatchedView() {
-  const [stateFilter, setStateFilter] = createSignal<UnmatchedStateFilter>("open");
+  const [committedFilters, setCommittedFilters] = createSignal<FilterSnapshot>(DEFAULT_FILTERS);
+  const [controlFilters, setControlFilters] = createSignal<FilterSnapshot>(DEFAULT_FILTERS);
   const [providerDraft, setProviderDraft] = createSignal("");
-  const [appliedProvider, setAppliedProvider] = createSignal("");
-  const [staleOnly, setStaleOnly] = createSignal(false);
-  const [includeAll, setIncludeAll] = createSignal(false);
 
   const [overrideResult, setOverrideResult] = createSignal<LoadResult | null>(null);
   const [refreshing, setRefreshing] = createSignal(false);
@@ -137,6 +143,11 @@ export function UnmatchedView() {
   let disposed = false;
   let requestSeq = 0;
   let activeController: AbortController | undefined;
+
+  // Evaluated lazily inside UnmatchedView to avoid reading routes before routes.ts finishes initializing.
+  const hasSyncRoute = () => routes.some((r) => r.path === "/sync");
+  const submitting = () => clearSubmitting() || dismissSubmitting();
+  const mutationBlocked = () => refreshing() || submitting();
 
   async function loadInitial(): Promise<LoadResult> {
     const seq = ++requestSeq;
@@ -201,22 +212,6 @@ export function UnmatchedView() {
     return res.kind === "error" ? res.message : undefined;
   });
 
-  function currentFilters(): FilterSnapshot {
-    return {
-      state: stateFilter(),
-      provider: appliedProvider(),
-      stale: staleOnly(),
-      all: includeAll(),
-    };
-  }
-
-  function applyFilterSignals(next: FilterSnapshot) {
-    setStateFilter(next.state);
-    setAppliedProvider(next.provider);
-    setStaleOnly(next.stale);
-    setIncludeAll(next.all);
-  }
-
   async function fetchFiltered(
     filters: FilterSnapshot,
     opts?: { preserveError?: boolean; preserveNotice?: boolean },
@@ -239,6 +234,8 @@ export function UnmatchedView() {
       if (disposed || seq !== requestSeq || controller.signal.aborted) {
         return;
       }
+      setCommittedFilters(filters);
+      setControlFilters(filters);
       setOverrideResult({ kind: "ok", data });
     } catch (err) {
       if (disposed || seq !== requestSeq || controller.signal.aborted || isAbortError(err)) {
@@ -249,12 +246,14 @@ export function UnmatchedView() {
         return;
       }
       if (err instanceof ApiError && err.status === 503) {
+        setControlFilters(committedFilters());
         setOverrideResult({ kind: "unavailable", message: err.message });
         setActionError(null);
         invalidateOpenForms();
         return;
       }
-      // Keep existing loaded data and token intact on 502 and other non-401/503 failures.
+      // Keep committed filters, loaded data, and token intact on 502 and other non-401/503 failures.
+      setControlFilters(committedFilters());
       const message = err instanceof Error ? err.message : String(err);
       if (!loadedData()) {
         setOverrideResult({ kind: "error", message });
@@ -272,63 +271,81 @@ export function UnmatchedView() {
     }
   }
 
-  function handleStateChange(value: string) {
+  function handleStateChange(el: HTMLSelectElement) {
+    const committed = committedFilters();
+    if (submitting()) {
+      el.value = committed.all ? "all" : committed.state;
+      return;
+    }
     invalidateOpenForms();
-    const nextState = value as UnmatchedStateFilter;
+    const nextState = el.value as UnmatchedStateFilter;
     const next: FilterSnapshot =
       nextState === "all"
-        ? { state: "all", provider: appliedProvider(), stale: false, all: true }
+        ? { state: "all", provider: committed.provider, stale: false, all: true }
         : {
             state: nextState,
-            provider: appliedProvider(),
-            stale: nextState === "open" ? staleOnly() : false,
+            provider: committed.provider,
+            stale: nextState === "open" ? committed.stale : false,
             all: false,
           };
-    applyFilterSignals(next);
+    setControlFilters(next);
     void fetchFiltered(next);
   }
 
-  function handleStaleToggle(checked: boolean) {
+  function handleStaleToggle(el: HTMLInputElement) {
+    const committed = committedFilters();
+    if (submitting()) {
+      el.checked = committed.stale;
+      return;
+    }
     invalidateOpenForms();
-    const next: FilterSnapshot = checked
-      ? { state: "open", provider: appliedProvider(), stale: true, all: false }
-      : { state: stateFilter(), provider: appliedProvider(), stale: false, all: includeAll() };
-    applyFilterSignals(next);
+    const next: FilterSnapshot = el.checked
+      ? { state: "open", provider: committed.provider, stale: true, all: false }
+      : { state: committed.state, provider: committed.provider, stale: false, all: committed.all };
+    setControlFilters(next);
     void fetchFiltered(next);
   }
 
-  function handleAllToggle(checked: boolean) {
+  function handleAllToggle(el: HTMLInputElement) {
+    const committed = committedFilters();
+    if (submitting()) {
+      el.checked = committed.all;
+      return;
+    }
     invalidateOpenForms();
-    const next: FilterSnapshot = checked
-      ? { state: "all", provider: appliedProvider(), stale: false, all: true }
-      : { state: "open", provider: appliedProvider(), stale: false, all: false };
-    applyFilterSignals(next);
+    const next: FilterSnapshot = el.checked
+      ? { state: "all", provider: committed.provider, stale: false, all: true }
+      : { state: "open", provider: committed.provider, stale: false, all: false };
+    setControlFilters(next);
     void fetchFiltered(next);
   }
 
   function handleProviderSubmit(e: SubmitEvent) {
     e.preventDefault();
+    if (submitting()) {
+      return;
+    }
     invalidateOpenForms();
-    const next: FilterSnapshot = {
-      ...currentFilters(),
-      provider: providerDraft().trim(),
-    };
-    setProviderDraft(next.provider);
-    applyFilterSignals(next);
-    void fetchFiltered(next);
+    const trimmed = providerDraft().trim();
+    setProviderDraft(trimmed);
+    void fetchFiltered({ ...committedFilters(), provider: trimmed });
   }
 
   function handleClearProvider() {
+    if (submitting()) {
+      return;
+    }
     invalidateOpenForms();
     setProviderDraft("");
-    const next: FilterSnapshot = { ...currentFilters(), provider: "" };
-    applyFilterSignals(next);
-    void fetchFiltered(next);
+    void fetchFiltered({ ...committedFilters(), provider: "" });
   }
 
   function handleRefresh() {
+    if (submitting()) {
+      return;
+    }
     invalidateOpenForms();
-    void fetchFiltered(currentFilters());
+    void fetchFiltered(committedFilters());
   }
 
   function toggleExpanded(orderId: string) {
@@ -342,8 +359,6 @@ export function UnmatchedView() {
       return next;
     });
   }
-
-  const mutationBlocked = () => refreshing() || clearSubmitting() || dismissSubmitting();
 
   function openDismissForm(orderId: string) {
     if (mutationBlocked()) {
@@ -381,7 +396,7 @@ export function UnmatchedView() {
       }
       closeDismissForm();
       setActionNotice(`Dismissed order ${res.order_id}.`);
-      await fetchFiltered(currentFilters(), { preserveNotice: true });
+      await fetchFiltered(committedFilters(), { preserveNotice: true });
     } catch (err) {
       if (disposed) {
         return;
@@ -399,7 +414,7 @@ export function UnmatchedView() {
       if (err instanceof ApiError && err.status === 409 && err.code === ErrCodeUnmatchedNotOpen) {
         closeDismissForm();
         setActionError(err.message || "This unmatched order is no longer open.");
-        await fetchFiltered(currentFilters(), { preserveError: true });
+        await fetchFiltered(committedFilters(), { preserveError: true });
         return;
       }
       setActionError(err instanceof Error ? err.message : String(err));
@@ -455,7 +470,7 @@ export function UnmatchedView() {
       setActionNotice(
         `Dismissed ${res.dismissed_count} unmatched order${res.dismissed_count === 1 ? "" : "s"} (${scope}${providerSuffix}).`,
       );
-      await fetchFiltered(currentFilters(), { preserveNotice: true });
+      await fetchFiltered(committedFilters(), { preserveNotice: true });
     } catch (err) {
       if (disposed) {
         return;
@@ -660,9 +675,16 @@ export function UnmatchedView() {
                     {(retry) => (
                       <li class="unmatched-retry-item">
                         <span class="unmatched-retry-target">{retryTargetLabel(retry)}</span>
-                        <Link href={syncRetryHref(retry)} class="btn-secondary">
-                          Retry sync ({retry.lookback_days}d)
-                        </Link>
+                        <Show
+                          when={hasSyncRoute()}
+                          fallback={
+                            <span class="meta-label">Retry lookback: {retry.lookback_days}d</span>
+                          }
+                        >
+                          <Link href={syncRetryHref(retry)} class="btn-secondary">
+                            Retry sync ({retry.lookback_days}d)
+                          </Link>
+                        </Show>
                         <code class="unmatched-retry-command">{retry.command}</code>
                       </li>
                     )}
@@ -681,8 +703,9 @@ export function UnmatchedView() {
                 <select
                   id="unmatched-state"
                   class="select"
-                  value={includeAll() ? "all" : stateFilter()}
-                  onChange={(e) => handleStateChange(e.currentTarget.value)}
+                  value={controlFilters().all ? "all" : controlFilters().state}
+                  disabled={submitting()}
+                  onChange={(e) => handleStateChange(e.currentTarget)}
                 >
                   <option value="open">Open</option>
                   <option value="dismissed">Dismissed</option>
@@ -700,6 +723,7 @@ export function UnmatchedView() {
                   list="unmatched-provider-options"
                   placeholder="walmart or amazon:wife"
                   value={providerDraft()}
+                  disabled={submitting()}
                   onInput={(e) => setProviderDraft(e.currentTarget.value)}
                 />
                 <datalist id="unmatched-provider-options">
@@ -711,8 +735,9 @@ export function UnmatchedView() {
                 <input
                   id="unmatched-stale"
                   type="checkbox"
-                  checked={staleOnly()}
-                  onChange={(e) => handleStaleToggle(e.currentTarget.checked)}
+                  checked={controlFilters().stale}
+                  disabled={submitting()}
+                  onChange={(e) => handleStaleToggle(e.currentTarget)}
                 />
                 Stale only
               </label>
@@ -721,21 +746,22 @@ export function UnmatchedView() {
                 <input
                   id="unmatched-all"
                   type="checkbox"
-                  checked={includeAll()}
-                  onChange={(e) => handleAllToggle(e.currentTarget.checked)}
+                  checked={controlFilters().all}
+                  disabled={submitting()}
+                  onChange={(e) => handleAllToggle(e.currentTarget)}
                 />
                 All states
               </label>
 
               <div class="unmatched-filter-actions">
-                <button type="submit" class="btn-secondary" disabled={refreshing()}>
+                <button type="submit" class="btn-secondary" disabled={mutationBlocked()}>
                   Apply
                 </button>
-                <Show when={providerDraft().trim() !== "" || appliedProvider() !== ""}>
+                <Show when={providerDraft().trim() !== "" || committedFilters().provider !== ""}>
                   <button
                     type="button"
                     class="btn-secondary"
-                    disabled={refreshing()}
+                    disabled={mutationBlocked()}
                     onClick={handleClearProvider}
                   >
                     Clear provider
@@ -744,7 +770,7 @@ export function UnmatchedView() {
                 <button
                   type="button"
                   class="btn-secondary"
-                  disabled={refreshing()}
+                  disabled={mutationBlocked()}
                   onClick={handleRefresh}
                 >
                   Refresh
