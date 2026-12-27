@@ -245,6 +245,50 @@ func TestProvider_FetchOrders_StopsOnBotChallenge(t *testing.T) {
 	assert.Len(t, client.detailCalls, 1, "bot challenge must stop further detail requests")
 }
 
+func TestProvider_FetchOrders_StopsOnAccessDeniedAndRateLimit(t *testing.T) {
+	tests := []struct {
+		name       string
+		sentinel   error
+		wantPrefix string
+	}{
+		{
+			name:       "access denied stops detail loop",
+			sentinel:   walmartclient.ErrAccessDenied,
+			wantPrefix: "walmart session rejected while fetching order details",
+		},
+		{
+			name:       "rate limit stops detail loop",
+			sentinel:   walmartclient.ErrRateLimited,
+			wantPrefix: "walmart rate limited while fetching order details",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "order-1", GroupID: "group-1"},
+					{OrderID: "order-2", GroupID: "group-2"},
+				},
+				detailErr: fmt.Errorf("wrapped error: %w", tt.sentinel),
+			}
+			provider := newProvider(client, nil)
+
+			fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+				StartDate: time.Now().AddDate(0, 0, -7),
+				EndDate:   time.Now(),
+			})
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tt.sentinel)
+			assert.Contains(t, err.Error(), tt.wantPrefix)
+			assert.Empty(t, fetchResult.Orders)
+			assert.Empty(t, fetchResult.PartialErrors)
+			assert.Len(t, client.detailCalls, 1, "fatal error must stop further detail requests")
+		})
+	}
+}
+
 type perOrderErrWalmartClient struct {
 	*fakeWalmartClient
 	errs map[string]error
@@ -1011,6 +1055,45 @@ func TestProvider_FetchOrders_PurchaseHistoryPagination(t *testing.T) {
 		assert.Empty(t, res.Orders)
 		assert.Empty(t, client.detailCalls)
 	})
+
+	for _, tc := range []struct {
+		name       string
+		sentinel   error
+		wantPrefix string
+	}{
+		{
+			name:       "access denied on page 2 fails fast without fetching details",
+			sentinel:   walmartclient.ErrAccessDenied,
+			wantPrefix: "walmart session rejected while fetching purchase history (page 2)",
+		},
+		{
+			name:       "rate limited on page 2 fails fast without fetching details",
+			sentinel:   walmartclient.ErrRateLimited,
+			wantPrefix: "walmart rate limited while fetching purchase history (page 2)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &fakeWalmartClient{
+				historyFn: func(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
+					if req.Cursor == "" {
+						return historyPageResp("cursor-2",
+							walmartclient.OrderSummary{OrderID: "order-1", GroupID: "g1", IsActive: false},
+						), nil
+					}
+					return nil, fmt.Errorf("blocked: %w", tc.sentinel)
+				},
+			}
+
+			res, err := newProvider(client, nil).FetchOrders(context.Background(), baseOpts)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.sentinel)
+			assert.Contains(t, err.Error(), tc.wantPrefix)
+			assert.Empty(t, res.Orders)
+			assert.Empty(t, res.PartialErrors)
+			assert.Empty(t, client.detailCalls)
+		})
+	}
 
 	t.Run("context canceled before page 2 fails fast without calling page 2", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())

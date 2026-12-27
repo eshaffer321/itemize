@@ -108,6 +108,20 @@ func cancelledFetchError(ctx context.Context, err error, prefix string) error {
 	return nil
 }
 
+// fatalWalmartFetchError wraps sentinel errors where subsequent Walmart API
+// calls in the same sync would fail the same way (bot challenge, access denied,
+// or rate limit), returning nil for non-fatal errors.
+func fatalWalmartFetchError(err error, action string) error {
+	switch {
+	case errors.Is(err, walmartclient.ErrBotChallenge), errors.Is(err, walmartclient.ErrAccessDenied):
+		return fmt.Errorf("walmart session rejected while %s: %w", action, err)
+	case errors.Is(err, walmartclient.ErrRateLimited):
+		return fmt.Errorf("walmart rate limited while %s: %w", action, err)
+	default:
+		return nil
+	}
+}
+
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, cleanup, err := p.openClient("walmart sync")
@@ -180,8 +194,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			if cancelErr := cancelledFetchError(ctx, err, "cancelled during order fetch"); cancelErr != nil {
 				return providers.FetchResult{}, cancelErr
 			}
-			if errors.Is(err, walmartclient.ErrBotChallenge) {
-				return providers.FetchResult{}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
+			if fatalErr := fatalWalmartFetchError(err, "fetching order details"); fatalErr != nil {
+				return providers.FetchResult{}, fatalErr
 			}
 			p.logger.Warn("failed to fetch order details, skipping",
 				slog.String("order_id", summary.OrderID),
@@ -255,8 +269,8 @@ func (p *Provider) fetchPurchaseHistory(ctx context.Context, client walmartAPI, 
 			if errors.Is(err, context.DeadlineExceeded) {
 				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", err)
 			}
-			if errors.Is(err, walmartclient.ErrBotChallenge) {
-				return nil, nil, fmt.Errorf("walmart session rejected while fetching purchase history (page %d): %w", page, err)
+			if fatalErr := fatalWalmartFetchError(err, fmt.Sprintf("fetching purchase history (page %d)", page)); fatalErr != nil {
+				return nil, nil, fatalErr
 			}
 			p.logger.Warn("failed to fetch purchase history page; continuing with fetched pages",
 				slog.Int("page", page),
