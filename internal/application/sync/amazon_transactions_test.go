@@ -29,8 +29,8 @@ type fakeAmazonSyncClient struct {
 	transactionCalls []string
 }
 
-func (f *fakeAmazonSyncClient) FetchOrders(_ context.Context, _ amazongo.FetchOptions) ([]*amazongo.Order, error) {
-	return f.orders, f.fetchOrdersErr
+func (f *fakeAmazonSyncClient) FetchOrdersWithResult(_ context.Context, _ amazongo.FetchOptions) (amazongo.FetchResult, error) {
+	return amazongo.FetchResult{Orders: f.orders}, f.fetchOrdersErr
 }
 
 func (f *fakeAmazonSyncClient) FetchOrder(_ context.Context, orderID string) (*amazongo.Order, error) {
