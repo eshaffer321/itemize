@@ -63,7 +63,7 @@ var validProfilePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var chromeVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
 
 type amazonClient interface {
-	FetchOrders(ctx context.Context, opts amazongo.FetchOptions) ([]*amazongo.Order, error)
+	FetchOrdersWithResult(ctx context.Context, opts amazongo.FetchOptions) (amazongo.FetchResult, error)
 	FetchOrder(ctx context.Context, orderID string) (*amazongo.Order, error)
 	FetchTransactions(ctx context.Context, orderID string) ([]*amazongo.Transaction, error)
 	HealthCheck() error
@@ -194,7 +194,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		return providers.FetchResult{}, p.healthCheckError(ctx, err)
 	}
 
-	amazonOrders, err := client.FetchOrders(ctx, amazongo.FetchOptions{
+	fetchResult, err := client.FetchOrdersWithResult(ctx, amazongo.FetchOptions{
 		StartDate:      opts.StartDate,
 		EndDate:        opts.EndDate,
 		MaxOrders:      opts.MaxOrders,
@@ -207,8 +207,19 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		return providers.FetchResult{}, err
 	}
 
-	orders := make([]providers.Order, 0, len(amazonOrders))
-	for _, amazonOrder := range amazonOrders {
+	partialErrors := make([]error, 0, len(fetchResult.PartialErrors))
+	for _, partialErr := range fetchResult.PartialErrors {
+		if partialErr == nil {
+			continue
+		}
+		if fatalErr := p.fatalFetchError(ctx, partialErr); fatalErr != nil {
+			return providers.FetchResult{}, fatalErr
+		}
+		partialErrors = append(partialErrors, fmt.Errorf("amazon: %w", partialErr))
+	}
+
+	orders := make([]providers.Order, 0, len(fetchResult.Orders))
+	for _, amazonOrder := range fetchResult.Orders {
 		if amazonOrder == nil {
 			continue
 		}
@@ -220,10 +231,19 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		orders = append(orders, order)
 	}
 
-	p.logger.Info("processed orders", slog.Int("count", len(orders)))
+	if len(orders) == 0 && len(partialErrors) > 0 {
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch Amazon orders (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	}
+
+	p.logger.Info("processed orders",
+		slog.Int("count", len(orders)),
+		slog.Int("partial_errors", len(partialErrors)))
 	p.saveCookies(client)
 
-	return providers.FetchResult{Orders: orders}, nil
+	return providers.FetchResult{
+		Orders:        orders,
+		PartialErrors: partialErrors,
+	}, nil
 }
 
 // GetOrderDetails fetches details for a specific order.

@@ -891,8 +891,79 @@ func TestLoginCommandUsesExplicitCookieFile(t *testing.T) {
 	assert.Contains(t, provider.loginCommand(), "itemize amazon setup")
 }
 
+func TestProvider_FetchOrdersSurfacesPartialErrors(t *testing.T) {
+	t.Run("returns usable orders alongside wrapped PartialErrors", func(t *testing.T) {
+		yearErr := errors.New("year 2025 reset")
+		detailErr := errors.New("order detail timeout")
+		client := &fakeAmazonClient{
+			orders: []*amazongo.Order{
+				{
+					ID:    "111-1111111-1111111",
+					Date:  time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+					Total: 19.99,
+					Items: []*amazongo.OrderItem{{Name: "Cable", Price: 19.99, Quantity: 1}},
+				},
+			},
+			partialErrors: []error{
+				fmt.Errorf("failed to fetch orders for year 2025 (startIndex 0): %w", yearErr),
+				fmt.Errorf("order 111-2222222-2222222: %w", detailErr),
+				nil,
+			},
+		}
+		provider := NewProviderWithClient(nil, nil, client)
+
+		res, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "111-1111111-1111111", res.Orders[0].GetID())
+		require.Len(t, res.PartialErrors, 2)
+		assert.ErrorIs(t, res.PartialErrors[0], yearErr)
+		assert.Contains(t, res.PartialErrors[0].Error(), "amazon:")
+		assert.Contains(t, res.PartialErrors[0].Error(), "year 2025")
+		assert.ErrorIs(t, res.PartialErrors[1], detailErr)
+		assert.Contains(t, res.PartialErrors[1].Error(), "111-2222222-2222222")
+		assert.True(t, client.cookiesSaved)
+	})
+
+	t.Run("fails when zero usable orders remain alongside PartialErrors", func(t *testing.T) {
+		detailErr := errors.New("detail reset")
+		client := &fakeAmazonClient{
+			orders:        []*amazongo.Order{nil},
+			partialErrors: []error{fmt.Errorf("order 111-2222222-2222222: %w", detailErr)},
+		}
+		provider := NewProviderWithClient(nil, nil, client)
+
+		res, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, detailErr)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("fails fast when PartialErrors contains a fatal sentinel error", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			orders: []*amazongo.Order{
+				{ID: "111-1111111-1111111", Total: 10.00},
+			},
+			partialErrors: []error{
+				fmt.Errorf("order 111-2222222-2222222: %w", amazongo.ErrBlocked),
+			},
+		}
+		provider := NewProviderWithClient(nil, nil, client)
+
+		res, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.False(t, client.cookiesSaved)
+	})
+}
+
 type fakeAmazonClient struct {
 	orders                   []*amazongo.Order
+	partialErrors            []error
 	transactionsByOrderID    map[string][]*amazongo.Transaction
 	fetchOrdersErr           error
 	onFetchOrders            func()
@@ -933,12 +1004,15 @@ func writeAmazonCookieFile(t *testing.T, path string, cookies []*amazongo.Cookie
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 }
 
-func (f *fakeAmazonClient) FetchOrders(_ context.Context, opts amazongo.FetchOptions) ([]*amazongo.Order, error) {
+func (f *fakeAmazonClient) FetchOrdersWithResult(_ context.Context, opts amazongo.FetchOptions) (amazongo.FetchResult, error) {
 	f.fetchOptions = opts
 	if f.onFetchOrders != nil {
 		f.onFetchOrders()
 	}
-	return f.orders, f.fetchOrdersErr
+	return amazongo.FetchResult{
+		Orders:        f.orders,
+		PartialErrors: f.partialErrors,
+	}, f.fetchOrdersErr
 }
 
 func (f *fakeAmazonClient) FetchOrder(_ context.Context, orderID string) (*amazongo.Order, error) {

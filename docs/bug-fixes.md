@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Amazon provider silently hid year-list and detail-fetch failures
+
+**Description** `amazon-go@v0.6.1`'s `Client.FetchOrders` logged a warning and swallowed non-auth/non-block year-list and order-detail errors (dropping failed years or appending itemless summary-only orders), so `itemize`'s Amazon provider could not distinguish failed scrapes from genuinely empty years or itemless orders or report them via `FetchResult.PartialErrors`.
+
+**Regression tests** `TestProvider_FetchOrdersSurfacesPartialErrors` in `internal/adapters/providers/amazon/provider_test.go` (usable orders alongside wrapped `PartialErrors`, zero usable orders failing, and fatal sentinels inside `PartialErrors` failing fast).
+
+**Fix** Bumped `github.com/eshaffer321/amazon-go` from `v0.6.1` to `v0.7.0`, updated `amazonClient` in place from `FetchOrders` to `FetchOrdersWithResult`, wrapped non-fatal `PartialErrors` with `amazon: %w` (preserving `errors.Is`), failed fast if a fatal error appears in `PartialErrors`, and returned a wrapped error when zero usable orders remain alongside partial errors.
+
+**Reference** Branch `fix/amazon-partial-errors` (`eshaffer321/amazon-go#14`, `v0.7.0`).
+
+---
+
 ### 2026-12-26: Fuzzing uncovered negative pro-rata allocations, nil/zero-date panic in multi-match, and non-idempotent unbracketed IPv6 CORS origins
 
 **Description** Coverage-guided fuzzing across domain math, matching, and API boundaries uncovered three defects on `main`:
