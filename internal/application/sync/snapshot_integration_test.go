@@ -742,3 +742,4 @@ func (w *integWalmartOrder) GetRefundCharges() ([]float64, error) { return w.ref
 func (w *integWalmartOrder) GetRefundItems() ([]providers.OrderItem, error) {
 	return w.refundItems, nil
 }
+func (w *integWalmartOrder) FullNonBankCoverage() bool { return false }

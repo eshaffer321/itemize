@@ -37,6 +37,7 @@ type walmartTestOrder struct {
 	refundItems   []providers.OrderItem
 	chargesErr    error
 	refundsErr    error
+	fullNonBank   bool
 }
 
 func (m *walmartTestOrder) GetID() string                   { return m.id }
@@ -66,6 +67,10 @@ func (m *walmartTestOrder) GetRefundCharges() ([]float64, error) {
 
 func (m *walmartTestOrder) GetRefundItems() ([]providers.OrderItem, error) {
 	return m.refundItems, nil
+}
+
+func (m *walmartTestOrder) FullNonBankCoverage() bool {
+	return m.fullNonBank
 }
 
 // walmartTestItem implements providers.OrderItem
@@ -1961,9 +1966,15 @@ func TestWalmartHandler_ProcessOrder_GiftCardOnly_PermanentSkip(t *testing.T) {
 			assert.False(t, result.Processed)
 			assert.True(t, result.Skipped)
 			assert.Equal(t, "paid entirely with gift cards/points", result.SkipReason)
+			assert.False(t, result.FullNonBankCoverage)
 			assert.Empty(t, usedTxnIDs)
 			assert.Zero(t, monarchClient.updateCount)
 			assert.Empty(t, splitter.calls)
+
+			order.fullNonBank = true
+			confirmed, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, false)
+			require.NoError(t, err)
+			assert.True(t, confirmed.FullNonBankCoverage)
 		})
 	}
 }

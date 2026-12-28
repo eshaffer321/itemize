@@ -27,6 +27,9 @@ type AmazonOrder interface {
 	// GetFinalCharges. Zero or missing entries mean the date is unknown.
 	GetFinalChargeDates() []time.Time
 	GetNonBankAmount() (float64, error)
+	// FullNonBankCoverage reports whether finalized non-bank payments cover the
+	// full order with no pending or card transaction present.
+	FullNonBankCoverage() bool
 	// GetItemsForCharge returns only the items that belong to the shipment
 	// matching the given charge amount. Falls back to all items when shipment
 	// data is unavailable or the order has a single shipment.
@@ -132,6 +135,9 @@ type ProcessResult struct {
 	// the processing record (e.g. a refund-only Walmart order so the parent
 	// purchase's items are not recorded against the refund transaction).
 	RecordedItems []providers.OrderItem
+	// FullNonBankCoverage is true when the handler verified that finalized
+	// non-bank payments cover the full order with no pending or card charge.
+	FullNonBankCoverage bool
 	// QuitRequested is set when the user chose to stop processing further orders.
 	QuitRequested bool
 }
@@ -235,6 +241,7 @@ func (h *AmazonHandler) ProcessOrder(
 				"order_total", order.GetTotal())
 			result.Skipped = true
 			result.SkipReason = SkipReasonGiftCardOnly
+			result.FullNonBankCoverage = order.FullNonBankCoverage()
 			return result, nil
 		default:
 			return nil, fmt.Errorf("failed to get bank charges: %w", err)

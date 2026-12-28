@@ -276,6 +276,32 @@ func (o *Order) GetFinalCharges() ([]float64, error) {
 	return positiveCharges, nil
 }
 
+// FullNonBankCoverage reports whether finalized non-credit-card payments (gift
+// cards, store credit) cover the full order total with no credit-card payment
+// method present in the ledger.
+func (o *Order) FullNonBankCoverage() bool {
+	ledger, err := o.getLedger()
+	if err != nil || ledger == nil || len(ledger.PaymentMethods) == 0 {
+		return false
+	}
+	expected := o.GetTotal()
+	if expected <= 0 {
+		return false
+	}
+	var nonBankTotal float64
+	for _, pm := range ledger.PaymentMethods {
+		if pm.PaymentType == "CREDITCARD" {
+			return false
+		}
+		for _, charge := range pm.FinalCharges {
+			if charge > 0 {
+				nonBankTotal += charge
+			}
+		}
+	}
+	return nonBankTotal > 0 && nonBankTotal+0.01 >= expected
+}
+
 // inStoreCreditCardCharge returns the single bank charge represented by a
 // completed in-store receipt. Walmart does not populate the order-ledger API
 // for these receipts, so the receipt total is the authoritative charge when

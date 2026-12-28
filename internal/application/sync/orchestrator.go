@@ -81,7 +81,7 @@ func (o *Orchestrator) handleResult(
 		}
 		if IsPermanentSkipReason(result.SkipReason) {
 			o.logger.Info("Order skipped (no bank transaction expected)", "order_id", order.GetID(), "reason", result.SkipReason)
-			if !opts.DryRun && o.storage != nil {
+			if !opts.DryRun && o.storage != nil && result.FullNonBankCoverage {
 				stored, err := o.storage.GetRecord(order.GetID())
 				if err != nil {
 					wrapped := fmt.Errorf("load processing record: %w", err)

@@ -257,7 +257,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: true, Account: "wife"},
@@ -280,6 +280,37 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		assert.Equal(t, handlers.SkipReasonNotCharged, rec.ErrorMessage)
 	})
 
+	t.Run("leaves pending and unmatched open when full non-bank payment is unconfirmed", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-MIXED", date: orderDate, total: 50, providerName: "Amazon"}
+		seedPending(t, store, orch, order)
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: false},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.NoError(t, err)
+		assert.False(t, processed)
+		assert.True(t, skipped)
+		assert.Equal(t, OutcomeSkipped, rep.Outcome)
+
+		unmatched, err := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, unmatched)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+
+		rec, err := store.GetRecord(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "pending", rec.Status)
+		assert.Equal(t, handlers.SkipReasonNotCharged, rec.ErrorMessage)
+	})
+
 	t.Run("live permanent skip dismisses open unmatched and transitions pending record to skipped", func(t *testing.T) {
 		store := storage.NewMockRepository()
 		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
@@ -289,7 +320,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -350,7 +381,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		_, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -422,7 +453,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 				processed, skipped, rep, err := orch.handleResult(
 					order,
-					&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+					&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 					nil,
 					reviewTestMonarchCats,
 					Options{DryRun: false, Account: "wife"},
@@ -452,7 +483,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		_, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -482,7 +513,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -515,7 +546,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: ""},
@@ -546,6 +577,47 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		assert.True(t, foundRefund, "refund claim must stay protected")
 	})
 
+	t.Run("cleans up when all prior transaction rows are superseded", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-SUPERSEDED", date: orderDate, total: 50, providerName: "walmart"}
+		seedPending(t, store, orch, order)
+		require.NoError(t, store.ReplaceOrderTransactions(order.id, []storage.OrderTransaction{
+			{
+				OrderID:       order.id,
+				TransactionID: "tx-refund-old",
+				Role:          storage.OrderTransactionRoleRefund,
+				Amount:        25.00,
+				SupersededAt:  "2026-12-10T00:00:00Z",
+			},
+		}))
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: ""},
+		)
+		require.NoError(t, err)
+		assert.False(t, processed)
+		assert.True(t, skipped)
+		assert.Equal(t, OutcomeSkipped, rep.Outcome)
+
+		rec, err := store.GetRecord(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "skipped", rec.Status)
+		assert.Equal(t, giftCardSkip, rec.ErrorMessage)
+
+		unmatched, err := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, unmatched)
+		assert.Equal(t, storage.UnmatchedStateDismissed, unmatched.State)
+		assert.Equal(t, giftCardSkip, unmatched.DismissedReason)
+	})
+
 	t.Run("surfaces GetOrderTransactions errors without mutating state", func(t *testing.T) {
 		base := storage.NewMockRepository()
 		seedOrch := newReviewTestOrchestrator(base, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
@@ -559,7 +631,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -589,7 +661,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		store.SaveRecordErr = wantErr
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -622,7 +694,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 
 		processed, skipped, rep, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},
@@ -645,7 +717,7 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		base.SaveRecordCalled = false
 		processed, skipped, rep2, err := orch.handleResult(
 			order,
-			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
 			nil,
 			reviewTestMonarchCats,
 			Options{DryRun: false, Account: "wife"},

@@ -342,3 +342,75 @@ func TestOrder_GetOrderReference(t *testing.T) {
 	var nilOrder *Order
 	assert.Equal(t, "", nilOrder.GetOrderReference())
 }
+
+func TestOrder_FullNonBankCoverage(t *testing.T) {
+	t.Run("true when points cover subtotal+tax+shipping and total is zero", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Subtotal: 11.95,
+			Tax:      0.72,
+			Shipping: 0,
+			Total:    0,
+			Transactions: []*ParsedTransaction{
+				{Amount: 12.67, Type: "charge", Last4: "", Description: "Reward points"},
+			},
+		}, nil)
+		assert.True(t, order.FullNonBankCoverage())
+	})
+
+	t.Run("true when non-bank charges cover positive total within tolerance", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Total: 25.00,
+			Transactions: []*ParsedTransaction{
+				{Amount: 15.00, Type: "charge", Last4: "", Description: "Gift card"},
+				{Amount: 9.99, Type: "charge", Last4: "", Description: "Reward points"},
+			},
+		}, nil)
+		assert.True(t, order.FullNonBankCoverage())
+	})
+
+	t.Run("false when non-bank payment does not cover full total", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Subtotal: 33.19,
+			Tax:      1.49,
+			Shipping: 2.99,
+			Total:    0,
+			Transactions: []*ParsedTransaction{
+				{Amount: 26.38, Type: "charge", Last4: "", Description: "Reward points"},
+			},
+		}, nil)
+		assert.False(t, order.FullNonBankCoverage())
+	})
+
+	t.Run("false when a pending or non-charge transaction exists", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Total: 20.00,
+			Transactions: []*ParsedTransaction{
+				{Amount: 20.00, Type: "charge", Last4: "", Description: "Gift card"},
+				{Amount: 5.00, Type: "pending", Last4: "", Description: "Pending adjustment"},
+			},
+		}, nil)
+		assert.False(t, order.FullNonBankCoverage())
+	})
+
+	t.Run("false when any transaction carries card digits", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Total: 20.00,
+			Transactions: []*ParsedTransaction{
+				{Amount: 20.00, Type: "charge", Last4: "", Description: "Gift card"},
+				{Amount: 5.00, Type: "refund", Last4: "1234", Description: "Card refund"},
+			},
+		}, nil)
+		assert.False(t, order.FullNonBankCoverage())
+	})
+
+	t.Run("false when transactions unavailable or empty or nil order", func(t *testing.T) {
+		var nilOrder *Order
+		assert.False(t, nilOrder.FullNonBankCoverage())
+		assert.False(t, NewOrder(&ParsedOrder{Total: 10}, nil).FullNonBankCoverage())
+		assert.False(t, NewOrder(&ParsedOrder{
+			Total:           10,
+			TransactionsErr: assert.AnError,
+			Transactions:    []*ParsedTransaction{{Amount: 10, Type: "charge"}},
+		}, nil).FullNonBankCoverage())
+	})
+}
