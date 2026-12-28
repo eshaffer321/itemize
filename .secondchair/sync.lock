@@ -2,6 +2,7 @@
   "schema_version": 1,
   "files": {
     ".coderabbit.yaml": "sha256:78dc61d81984e5b70954e7ba25a870a2a917ddf2f3dc7da8adf9aedd85a29151",
-    ".greptile/config.json": "sha256:f458a01252614ba57f512a3ac83626a2749b122ba852fb338354c8ada05c7837"
+    ".greptile/config.json": "sha256:f458a01252614ba57f512a3ac83626a2749b122ba852fb338354c8ada05c7837",
+    "cubic.yaml": "sha256:4af4281e56cb156162f95a3e55b56caa75bbed2a9a161204a079c9bc7da50cab"
   }
 }

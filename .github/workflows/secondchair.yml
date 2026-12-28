@@ -6,7 +6,7 @@ on:
   # Assumes trusted repository writers (a same-repo writer can edit this file on a branch).
   # To route EXTERNAL FORK PRs on a public repo: switch to `pull_request_target:`,
   # add a GitHub Actions event policy allowing it, set `triggers.dispatch.forks = true`,
-  # and remove the same-repo guard below (NEVER check out PR head!).
+  # and remove both same-repo guards below (NEVER check out PR head!).
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
@@ -57,7 +57,7 @@ jobs:
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         github.event.comment.user.type == 'Bot' &&
-        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login) &&
+        contains(fromJSON('["coderabbitai[bot]","cubic-dev-ai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login) &&
         (github.event.action == 'created' ||
           (github.event.action == 'edited' &&
             github.event.sender.type == 'Bot' &&
@@ -67,9 +67,9 @@ jobs:
       (github.event_name == 'pull_request_review' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.review.user.type == 'Bot' &&
-        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.review.user.login)) ||
+        contains(fromJSON('["coderabbitai[bot]","cubic-dev-ai[bot]","greptile-apps[bot]"]'), github.event.review.user.login)) ||
       (github.event_name == 'check_run' &&
-        contains(fromJSON('["coderabbitai","greptile-apps"]'), github.event.check_run.app.slug)) ||
+        contains(fromJSON('["coderabbitai","cubic-dev-ai","greptile-apps"]'), github.event.check_run.app.slug)) ||
       (github.event_name == 'schedule' &&
         vars.SECONDCHAIR_STATE != '' &&
         !contains(vars.SECONDCHAIR_STATE, '"pending_dispatches":{}')) ||
@@ -88,7 +88,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: eshaffer321/secondchair@4ce081cad3fc65d5d87ed7e267d6799df8362a5e # v0.1.0-alpha.7
+      - uses: eshaffer321/secondchair@e04269220b5d1945ee5afe0d9aa89ac2e300feea # v0.2.3 # pin to full commit SHA in production
         with:
           github-read-token: ${{ github.token }}
           github-write-token: ${{ secrets.SECONDCHAIR_GITHUB_TOKEN }}
