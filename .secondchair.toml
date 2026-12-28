@@ -88,3 +88,9 @@ monthly_cap = 50
 credits_per_dispatch = 1
 reset_day = 1
 cooldown_minutes_fallback = 60
+
+[[providers]]
+name = "cubic"
+kind = "cubic"
+enabled = true
+cooldown_minutes_fallback = 60
