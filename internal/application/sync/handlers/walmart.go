@@ -146,7 +146,7 @@ func (h *WalmartHandler) ProcessOrder(
 				"order_total", order.GetTotal())
 			return &ProcessResult{
 				Skipped:    true,
-				SkipReason: "paid entirely with gift cards/points",
+				SkipReason: SkipReasonGiftCardOnly,
 			}, nil
 		}
 		// For other ledger errors, fall through to regular matching using order total

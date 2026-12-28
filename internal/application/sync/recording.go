@@ -177,6 +177,16 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 // recordPending records an order that is pending (not yet charged/shipped)
 // This allows tracking without blocking retries on future syncs
 func (o *Orchestrator) recordPending(order providers.Order, reason string) {
+	o.recordStatus(order, "pending", reason)
+}
+
+// recordSkipped updates a prior pending order once a permanent skip confirms no
+// bank transaction will ever exist to match.
+func (o *Orchestrator) recordSkipped(order providers.Order, reason string) {
+	o.recordStatus(order, "skipped", reason)
+}
+
+func (o *Orchestrator) recordStatus(order providers.Order, status, reason string) {
 	if o.storage != nil {
 		record := &storage.ProcessingRecord{
 			RunID:         o.runID,
@@ -189,13 +199,13 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 			OrderTip:      order.GetTip(),
 			ItemCount:     len(order.GetItems()),
 			ProcessedAt:   time.Now(),
-			Status:        "pending",
+			Status:        status,
 			ErrorMessage:  reason,
 			Items:         convertOrderItems(order.GetItems()),
 		}
 		o.populateRecordAudit(order, record)
 		if err := o.storage.SaveRecord(record); err != nil {
-			o.logger.Error("Failed to save pending record", "order_id", order.GetID(), "error", err)
+			o.logger.Error("Failed to save order status record", "order_id", order.GetID(), "status", status, "error", err)
 		}
 	}
 }

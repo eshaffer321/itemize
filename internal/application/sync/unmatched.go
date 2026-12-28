@@ -139,7 +139,7 @@ func FormatRetryCommand(provider, account string, days int) string {
 func IsPermanentSkipReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
 	case handlers.SkipReasonAlreadySplit,
-		"paid entirely with gift cards/points":
+		handlers.SkipReasonGiftCardOnly:
 		return true
 	default:
 		return false
@@ -281,5 +281,14 @@ func (o *Orchestrator) resolveUnmatched(orderID, transactionID string, now time.
 	}
 	if err := o.storage.ResolveUnmatchedOrder(orderID, transactionID, now); err != nil {
 		o.logger.Warn("Failed to resolve unmatched order", "order_id", orderID, "error", err)
+	}
+}
+
+func (o *Orchestrator) dismissUnmatched(orderID, reason string, now time.Time) {
+	if o == nil || o.storage == nil || strings.TrimSpace(orderID) == "" {
+		return
+	}
+	if _, err := o.storage.DismissUnmatchedOrder(orderID, reason, now); err != nil {
+		o.logger.Warn("Failed to dismiss unmatched order", "order_id", orderID, "error", err)
 	}
 }

@@ -22,6 +22,10 @@ const (
 // itemize never overwrites existing splits, not even with -force.
 const SkipReasonAlreadySplit = "transaction already has splits"
 
+// SkipReasonGiftCardOnly marks an order paid entirely with gift cards or points,
+// so no bank transaction will ever exist to match in Monarch.
+const SkipReasonGiftCardOnly = "paid entirely with gift cards/points"
+
 // SkipReasonTransactionsUnavailable marks an order whose payment transactions
 // could not be fetched from the retailer. Unlike the waiting reasons above it
 // is an order-level fetch error, never recorded as pending or unmatched.

@@ -81,6 +81,20 @@ func (o *Orchestrator) handleResult(
 		}
 		if IsPermanentSkipReason(result.SkipReason) {
 			o.logger.Info("Order skipped (no bank transaction expected)", "order_id", order.GetID(), "reason", result.SkipReason)
+			if !opts.DryRun && o.storage != nil {
+				stored, err := o.storage.GetRecord(order.GetID())
+				if err != nil {
+					wrapped := fmt.Errorf("load processing record: %w", err)
+					report.Outcome = OutcomeError
+					report.Reason = wrapped.Error()
+					return false, false, &report, wrapped
+				}
+				o.dismissUnmatched(order.GetID(), result.SkipReason, now)
+				if stored != nil && !stored.DryRun && stored.Status == "pending" &&
+					IsUnmatchedSkipReason(stored.ErrorMessage) && !stored.KeepsUnfinishedMerge() {
+					o.recordSkipped(order, result.SkipReason)
+				}
+			}
 			return false, true, &report, nil
 		}
 		if IsUnmatchedSkipReason(result.SkipReason) {

@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-27: Gift-card/points-only orders stayed stuck in `unmatched_orders` and `pending`
+
+**Description** When an order previously queued as `not yet charged` (for example after an earlier empty/failed retailer transaction scrape before `#249`) later came back as `"paid entirely with gift cards/points"`, `Orchestrator.handleResult` logged the permanent skip and returned without closing the open `unmatched_orders` row or transitioning the `pending` `processing_records` row, so re-syncing with a wider `-days` lookback left the order stuck as stale in `itemize unmatched`, `itemize status`, and `itemize doctor`.
+
+**Regression tests** `TestUnmatchedLifecycle_PermanentSkipCleansPriorPending` in `internal/application/sync/unmatched_test.go` (live cleanup and suppression of later transient `not yet charged` glitches, `-dry-run` isolation, fresh gift-card order creating no rows, guarding non-`pending` / non-unmatched / dry-run / unfinished-merge records, preserving already-`resolved` unmatched entries, and surfacing `GetRecord` errors without dismissing).
+
+**Fix** Added `handlers.SkipReasonGiftCardOnly` in `internal/application/sync/handlers/skip_reasons.go` and reused it in `amazon.go`, `walmart.go`, and `unmatched.go`. On live runs when `IsPermanentSkipReason(result.SkipReason)` holds, `Orchestrator.handleResult` now loads the existing processing record (returning a wrapped error without mutating `unmatched_orders` on read failure), calls `DismissUnmatchedOrder` (only updating `state = 'open'` rows and preserving the skip reason), and transitions a prior non-dry-run `pending` unmatched record without an unfinished merge to `status = "skipped"` via shared `recordStatus` in `recording.go`.
+
+**Reference** Branch `fix_stale_unmatched_orders`.
+
+---
+
 ### 2026-12-26: Walmart provider degraded mid-sync 403/418 and 429 errors to partial failures
 
 **Description** `walmart-client-go/v2@v2.3.0` only exported `ErrBotChallenge` (HTTP 456), leaving HTTP 403/418 and 429 as plain formatted strings. In `internal/adapters/providers/walmart/provider.go`, `FetchOrders` and `fetchPurchaseHistory` (page `> 1`) only failed fast on `walmartclient.ErrBotChallenge`, so mid-sync auth denials and rate limits were logged as warnings, recorded in `PartialErrors`, and followed by remaining detail requests.
