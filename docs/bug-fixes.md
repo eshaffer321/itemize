@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Walmart provider degraded mid-sync 403/418 and 429 errors to partial failures
+
+**Description** `walmart-client-go/v2@v2.3.0` only exported `ErrBotChallenge` (HTTP 456), leaving HTTP 403/418 and 429 as plain formatted strings. In `internal/adapters/providers/walmart/provider.go`, `FetchOrders` and `fetchPurchaseHistory` (page `> 1`) only failed fast on `walmartclient.ErrBotChallenge`, so mid-sync auth denials and rate limits were logged as warnings, recorded in `PartialErrors`, and followed by remaining detail requests.
+
+**Regression tests** `TestProvider_FetchOrders_StopsOnAccessDeniedAndRateLimit` and the `access denied` / `rate limited` page-2 subtests of `TestProvider_FetchOrders_PurchaseHistoryPagination` in `internal/adapters/providers/walmart/provider_test.go`.
+
+**Fix** Bumped `github.com/eshaffer321/walmart-client-go/v2` from `v2.3.0` to `v2.4.0` and added `fatalWalmartFetchError` to fail fast on `walmartclient.ErrBotChallenge`, `walmartclient.ErrAccessDenied`, and `walmartclient.ErrRateLimited` in both `FetchOrders` and `fetchPurchaseHistory` (page `> 1`), preserving `%w` error chains.
+
+**Reference** Branch `feat/walmart-sentinels` (`eshaffer321/walmart-client-go#45`, `v2.4.0`).
+
+---
+
 ### 2026-12-26: Amazon provider silently hid year-list and detail-fetch failures
 
 **Description** `amazon-go@v0.6.1`'s `Client.FetchOrders` logged a warning and swallowed non-auth/non-block year-list and order-detail errors (dropping failed years or appending itemless summary-only orders), so `itemize`'s Amazon provider could not distinguish failed scrapes from genuinely empty years or itemless orders or report them via `FetchResult.PartialErrors`.
