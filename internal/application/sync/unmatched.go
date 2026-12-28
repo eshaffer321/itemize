@@ -284,11 +284,13 @@ func (o *Orchestrator) resolveUnmatched(orderID, transactionID string, now time.
 	}
 }
 
-func (o *Orchestrator) dismissUnmatched(orderID, reason string, now time.Time) {
+func (o *Orchestrator) dismissUnmatched(orderID, reason string, now time.Time) error {
 	if o == nil || o.storage == nil || strings.TrimSpace(orderID) == "" {
-		return
+		return nil
 	}
 	if _, err := o.storage.DismissUnmatchedOrder(orderID, reason, now); err != nil {
 		o.logger.Warn("Failed to dismiss unmatched order", "order_id", orderID, "error", err)
+		return err
 	}
+	return nil
 }

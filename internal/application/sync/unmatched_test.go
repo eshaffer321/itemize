@@ -209,6 +209,27 @@ func (r *errGetRecordRepo) GetRecord(string) (*storage.ProcessingRecord, error) 
 	return nil, r.err
 }
 
+type errGetOrderTxnsRepo struct {
+	*storage.MockRepository
+	err error
+}
+
+func (r *errGetOrderTxnsRepo) GetOrderTransactions(string) ([]storage.OrderTransaction, error) {
+	return nil, r.err
+}
+
+type errDismissUnmatchedRepo struct {
+	*storage.MockRepository
+	err error
+}
+
+func (r *errDismissUnmatchedRepo) DismissUnmatchedOrder(orderID, reason string, dismissedAt time.Time) (bool, error) {
+	if r.err != nil {
+		return false, r.err
+	}
+	return r.MockRepository.DismissUnmatchedOrder(orderID, reason, dismissedAt)
+}
+
 func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 	const giftCardSkip = handlers.SkipReasonGiftCardOnly
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
@@ -475,6 +496,170 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		require.NoError(t, getErr)
 		require.NotNil(t, unmatched)
 		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	})
+
+	t.Run("preserves pending and unmatched state when active refund transaction exists", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-REFUND", date: orderDate, total: 50, providerName: "walmart"}
+		seedPending(t, store, orch, order)
+		require.NoError(t, store.ReplaceOrderTransactions(order.id, []storage.OrderTransaction{
+			{
+				OrderID:       order.id,
+				TransactionID: "tx-refund-1",
+				Role:          storage.OrderTransactionRoleRefund,
+				Amount:        25.00,
+			},
+		}))
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: ""},
+		)
+		require.NoError(t, err)
+		assert.False(t, processed)
+		assert.True(t, skipped)
+		assert.Equal(t, OutcomeSkipped, rep.Outcome)
+
+		rec, err := store.GetRecord(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "pending", rec.Status)
+
+		unmatched, err := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, unmatched)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+
+		claims, err := store.TransactionClaims()
+		require.NoError(t, err)
+		var foundRefund bool
+		for _, c := range claims {
+			if c.OrderID == order.id && c.TransactionID == "tx-refund-1" && c.Role == storage.OrderTransactionRoleRefund {
+				foundRefund = true
+			}
+		}
+		assert.True(t, foundRefund, "refund claim must stay protected")
+	})
+
+	t.Run("surfaces GetOrderTransactions errors without mutating state", func(t *testing.T) {
+		base := storage.NewMockRepository()
+		seedOrch := newReviewTestOrchestrator(base, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		seedOrch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-TXERR", date: orderDate, total: 0, providerName: "Amazon"}
+		seedPending(t, base, seedOrch, order)
+
+		wantErr := errors.New("order txns read error")
+		orch := newReviewTestOrchestrator(&errGetOrderTxnsRepo{MockRepository: base, err: wantErr}, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.ErrorIs(t, err, wantErr)
+		assert.False(t, processed)
+		assert.False(t, skipped)
+		assert.Equal(t, OutcomeError, rep.Outcome)
+
+		rec, getErr := base.GetRecord(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, "pending", rec.Status)
+
+		unmatched, getErr := base.GetUnmatchedOrder(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	})
+
+	t.Run("surfaces SaveRecord errors without dismissing unmatched row", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-SAVEERR", date: orderDate, total: 0, providerName: "Amazon"}
+		seedPending(t, store, orch, order)
+
+		wantErr := errors.New("sqlite write error")
+		store.SaveRecordErr = wantErr
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.ErrorIs(t, err, wantErr)
+		assert.False(t, processed)
+		assert.False(t, skipped)
+		assert.Equal(t, OutcomeError, rep.Outcome)
+
+		rec, getErr := store.GetRecord(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, "pending", rec.Status)
+
+		unmatched, getErr := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	})
+
+	t.Run("surfaces DismissUnmatchedOrder errors and retries cleanly on next sync", func(t *testing.T) {
+		base := storage.NewMockRepository()
+		seedOrch := newReviewTestOrchestrator(base, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		seedOrch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-DISMISSERR", date: orderDate, total: 0, providerName: "Amazon"}
+		seedPending(t, base, seedOrch, order)
+
+		wantErr := errors.New("dismiss write error")
+		dismissRepo := &errDismissUnmatchedRepo{MockRepository: base, err: wantErr}
+		orch := newReviewTestOrchestrator(dismissRepo, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.ErrorIs(t, err, wantErr)
+		assert.False(t, processed)
+		assert.False(t, skipped)
+		assert.Equal(t, OutcomeError, rep.Outcome)
+
+		rec, getErr := base.GetRecord(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, "skipped", rec.Status)
+
+		unmatched, getErr := base.GetUnmatchedOrder(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+
+		// Next sync retries dismissal without needing to rewrite processing_records.
+		dismissRepo.err = nil
+		base.SaveRecordCalled = false
+		processed, skipped, rep2, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.NoError(t, err)
+		assert.False(t, processed)
+		assert.True(t, skipped)
+		assert.Equal(t, OutcomeSkipped, rep2.Outcome)
+		assert.False(t, base.SaveRecordCalled)
+
+		unmatchedAfter, getErr := base.GetUnmatchedOrder(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, storage.UnmatchedStateDismissed, unmatchedAfter.State)
+		assert.Equal(t, giftCardSkip, unmatchedAfter.DismissedReason)
 	})
 }
 

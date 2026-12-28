@@ -177,37 +177,42 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 // recordPending records an order that is pending (not yet charged/shipped)
 // This allows tracking without blocking retries on future syncs
 func (o *Orchestrator) recordPending(order providers.Order, reason string) {
-	o.recordStatus(order, "pending", reason)
+	if err := o.recordStatus(order, "pending", reason); err != nil {
+		o.logger.Error("Failed to save pending record", "order_id", order.GetID(), "error", err)
+	}
 }
 
 // recordSkipped updates a prior pending order once a permanent skip confirms no
 // bank transaction will ever exist to match.
-func (o *Orchestrator) recordSkipped(order providers.Order, reason string) {
-	o.recordStatus(order, "skipped", reason)
+func (o *Orchestrator) recordSkipped(order providers.Order, reason string) error {
+	if err := o.recordStatus(order, "skipped", reason); err != nil {
+		o.logger.Error("Failed to save skipped record", "order_id", order.GetID(), "error", err)
+		return err
+	}
+	return nil
 }
 
-func (o *Orchestrator) recordStatus(order providers.Order, status, reason string) {
-	if o.storage != nil {
-		record := &storage.ProcessingRecord{
-			RunID:         o.runID,
-			OrderID:       order.GetID(),
-			Provider:      order.GetProviderName(),
-			OrderDate:     order.GetDate(),
-			OrderTotal:    order.GetTotal(),
-			OrderSubtotal: order.GetSubtotal(),
-			OrderTax:      order.GetTax(),
-			OrderTip:      order.GetTip(),
-			ItemCount:     len(order.GetItems()),
-			ProcessedAt:   time.Now(),
-			Status:        status,
-			ErrorMessage:  reason,
-			Items:         convertOrderItems(order.GetItems()),
-		}
-		o.populateRecordAudit(order, record)
-		if err := o.storage.SaveRecord(record); err != nil {
-			o.logger.Error("Failed to save order status record", "order_id", order.GetID(), "status", status, "error", err)
-		}
+func (o *Orchestrator) recordStatus(order providers.Order, status, reason string) error {
+	if o.storage == nil {
+		return nil
 	}
+	record := &storage.ProcessingRecord{
+		RunID:         o.runID,
+		OrderID:       order.GetID(),
+		Provider:      order.GetProviderName(),
+		OrderDate:     order.GetDate(),
+		OrderTotal:    order.GetTotal(),
+		OrderSubtotal: order.GetSubtotal(),
+		OrderTax:      order.GetTax(),
+		OrderTip:      order.GetTip(),
+		ItemCount:     len(order.GetItems()),
+		ProcessedAt:   time.Now(),
+		Status:        status,
+		ErrorMessage:  reason,
+		Items:         convertOrderItems(order.GetItems()),
+	}
+	o.populateRecordAudit(order, record)
+	return o.storage.SaveRecord(record)
 }
 
 // recordSuccessWithResult records a successful processing with optional handler result.
