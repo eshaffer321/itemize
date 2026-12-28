@@ -368,6 +368,16 @@ func TestOrder_FullNonBankCoverage(t *testing.T) {
 		assert.True(t, order.FullNonBankCoverage())
 	})
 
+	t.Run("true for 2.01 non-bank against 2.02 expected (float64 cent rounding)", func(t *testing.T) {
+		order := NewOrder(&ParsedOrder{
+			Total: 2.02,
+			Transactions: []*ParsedTransaction{
+				{Amount: 2.01, Type: "charge", Last4: "", Description: "Gift card"},
+			},
+		}, nil)
+		assert.True(t, order.FullNonBankCoverage())
+	})
+
 	t.Run("false when non-bank payment does not cover full total", func(t *testing.T) {
 		order := NewOrder(&ParsedOrder{
 			Subtotal: 33.19,

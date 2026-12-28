@@ -89,6 +89,21 @@ func (o *Orchestrator) handleResult(
 					report.Reason = wrapped.Error()
 					return false, false, &report, wrapped
 				}
+				if stored != nil {
+					info, infoErr := stored.GetMultiDeliveryInfo()
+					if infoErr != nil {
+						wrapped := fmt.Errorf("decode processing record merge info: %w", infoErr)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+					if info != nil && info.UnfinishedMerge {
+						o.logger.Warn("Keeping record/unmatched state on permanent skip because order has an unfinished merge",
+							"order_id", order.GetID(),
+							"reason", result.SkipReason)
+						return false, true, &report, nil
+					}
+				}
 				orderTxns, err := o.storage.GetOrderTransactions(order.GetID())
 				if err != nil {
 					wrapped := fmt.Errorf("load order transactions: %w", err)
@@ -106,7 +121,7 @@ func (o *Orchestrator) handleResult(
 				// SaveRecord keeps both retryable; if dismissal fails after SaveRecord succeeds,
 				// skipped records are not suppressed by Layer 1 dedup so the next sync retries it.
 				if stored != nil && !stored.DryRun && stored.Status == "pending" &&
-					IsUnmatchedSkipReason(stored.ErrorMessage) && !stored.KeepsUnfinishedMerge() {
+					IsUnmatchedSkipReason(stored.ErrorMessage) {
 					if err := o.recordSkipped(order, result.SkipReason); err != nil {
 						wrapped := fmt.Errorf("save skipped processing record: %w", err)
 						report.Outcome = OutcomeError

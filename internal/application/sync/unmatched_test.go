@@ -473,6 +473,78 @@ func TestUnmatchedLifecycle_PermanentSkipCleansPriorPending(t *testing.T) {
 		}
 	})
 
+	t.Run("keeps unmatched open when failed record has unfinished merge", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-FAILED-MERGE", date: orderDate, total: 50, providerName: "walmart"}
+		seedPending(t, store, orch, order)
+
+		failed := &storage.ProcessingRecord{OrderID: order.id, Provider: "walmart", Status: "failed", ErrorMessage: "partial merge"}
+		require.NoError(t, failed.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			UnfinishedMerge:           true,
+			ConsolidatedTransactionID: "tx-merged",
+			UndeletedTransactionIDs:   []string{"tx-leftover"},
+			MergedTotal:               50,
+		}))
+		require.NoError(t, store.SaveRecord(failed))
+
+		_, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false},
+		)
+		require.NoError(t, err)
+		assert.True(t, skipped)
+		assert.Equal(t, OutcomeSkipped, rep.Outcome)
+
+		unmatched, err := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, err)
+		require.NotNil(t, unmatched)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	})
+
+	t.Run("surfaces unreadable merge info without replacing record or dismissing unmatched", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)
+		orch.now = func() time.Time { return now }
+		order := &mockSimpleOrder{id: "ORD-GC-BAD-MERGE", date: orderDate, total: 0, providerName: "Amazon"}
+		seedPending(t, store, orch, order)
+
+		bad := &storage.ProcessingRecord{
+			OrderID:           order.id,
+			Provider:          "Amazon",
+			Status:            "pending",
+			ErrorMessage:      handlers.SkipReasonNotCharged,
+			MultiDeliveryData: "{not-json",
+		}
+		require.NoError(t, store.SaveRecord(bad))
+
+		processed, skipped, rep, err := orch.handleResult(
+			order,
+			&handlers.ProcessResult{Skipped: true, SkipReason: giftCardSkip, FullNonBankCoverage: true},
+			nil,
+			reviewTestMonarchCats,
+			Options{DryRun: false, Account: "wife"},
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "decode processing record merge info")
+		assert.False(t, processed)
+		assert.False(t, skipped)
+		assert.Equal(t, OutcomeError, rep.Outcome)
+
+		got, getErr := store.GetRecord(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, "pending", got.Status)
+		assert.Equal(t, "{not-json", got.MultiDeliveryData)
+
+		unmatched, getErr := store.GetUnmatchedOrder(order.id)
+		require.NoError(t, getErr)
+		assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	})
+
 	t.Run("does not clobber already-resolved unmatched row", func(t *testing.T) {
 		store := storage.NewMockRepository()
 		orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, nil)

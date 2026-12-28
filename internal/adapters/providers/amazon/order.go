@@ -228,29 +228,25 @@ func (o *Order) FullNonBankCoverage() bool {
 	if o == nil || o.parsedOrder == nil || o.parsedOrder.TransactionsErr != nil || len(o.parsedOrder.Transactions) == 0 {
 		return false
 	}
-	var nonBankTotal float64
 	for _, tx := range o.parsedOrder.Transactions {
 		if tx == nil {
 			continue
 		}
-		if tx.Last4 != "" {
+		if tx.Last4 != "" || (tx.Type != "charge" && tx.Type != "refund") {
 			return false
 		}
-		if tx.Type == "refund" {
-			continue
-		}
-		if tx.Type != "charge" {
-			return false
-		}
-		if tx.Amount > 0 {
-			nonBankTotal += tx.Amount
-		}
+	}
+	nonBankTotal, err := o.GetNonBankAmount()
+	if err != nil {
+		return false
 	}
 	expected := o.GetTotal()
 	if expected <= 0 {
 		expected = o.GetSubtotal() + o.GetTax() + o.GetFees()
 	}
-	return expected > 0 && nonBankTotal > 0 && nonBankTotal+0.01 >= expected
+	expectedCents := int64(math.Round(expected * 100))
+	nonBankCents := int64(math.Round(nonBankTotal * 100))
+	return expectedCents > 0 && nonBankCents > 0 && nonBankCents+1 >= expectedCents
 }
 
 // GetItemsForCharge returns the items belonging to the shipment that best

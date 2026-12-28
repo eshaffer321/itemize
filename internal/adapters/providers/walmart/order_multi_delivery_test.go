@@ -449,6 +449,10 @@ func TestOrder_FullNonBankCoverage(t *testing.T) {
 		{PaymentType: "GIFTCARD", FinalCharges: []float64{30.00, 20.00}},
 	}).FullNonBankCoverage())
 
+	assert.True(t, newOrder(2.02, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{2.01}},
+	}).FullNonBankCoverage())
+
 	assert.False(t, newOrder(50.00, []walmartclient.PaymentMethodCharges{
 		{PaymentType: "GIFTCARD", FinalCharges: []float64{20.00}},
 	}).FullNonBankCoverage())

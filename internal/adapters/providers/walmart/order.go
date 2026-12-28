@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -299,7 +300,9 @@ func (o *Order) FullNonBankCoverage() bool {
 			}
 		}
 	}
-	return nonBankTotal > 0 && nonBankTotal+0.01 >= expected
+	expectedCents := int64(math.Round(expected * 100))
+	nonBankCents := int64(math.Round(nonBankTotal * 100))
+	return expectedCents > 0 && nonBankCents > 0 && nonBankCents+1 >= expectedCents
 }
 
 // inStoreCreditCardCharge returns the single bank charge represented by a
