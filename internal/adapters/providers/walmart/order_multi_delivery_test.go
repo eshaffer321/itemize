@@ -428,3 +428,47 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 		assert.Equal(t, 64.36, charges[0], "should return VISA charge, not gift card")
 	})
 }
+
+func TestOrder_FullNonBankCoverage(t *testing.T) {
+	newOrder := func(total float64, methods []walmartclient.PaymentMethodCharges) *Order {
+		return &Order{
+			walmartOrder: &walmartclient.Order{
+				ID: "WM-GC-TEST",
+				PriceDetails: &walmartclient.OrderPriceDetails{
+					GrandTotal: &walmartclient.PriceLineItem{Value: total},
+				},
+			},
+			ledgerCache: &walmartclient.OrderLedger{
+				OrderID:        "WM-GC-TEST",
+				PaymentMethods: methods,
+			},
+		}
+	}
+
+	assert.True(t, newOrder(50.00, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{30.00, 20.00}},
+	}).FullNonBankCoverage())
+
+	assert.True(t, newOrder(2.02, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{2.01}},
+	}).FullNonBankCoverage())
+
+	assert.False(t, newOrder(50.00, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{20.00}},
+	}).FullNonBankCoverage())
+
+	assert.False(t, newOrder(50.00, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{50.00}},
+		{PaymentType: "CREDITCARD"},
+	}).FullNonBankCoverage())
+
+	assert.False(t, newOrder(50.00, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{-50.00}},
+	}).FullNonBankCoverage())
+
+	assert.False(t, newOrder(0, []walmartclient.PaymentMethodCharges{
+		{PaymentType: "GIFTCARD", FinalCharges: []float64{10.00}},
+	}).FullNonBankCoverage())
+
+	assert.False(t, newOrder(50.00, nil).FullNonBankCoverage())
+}

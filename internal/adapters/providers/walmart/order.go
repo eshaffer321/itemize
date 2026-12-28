@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -274,6 +275,34 @@ func (o *Order) GetFinalCharges() ([]float64, error) {
 	}
 
 	return positiveCharges, nil
+}
+
+// FullNonBankCoverage reports whether finalized non-credit-card payments (gift
+// cards, store credit) cover the full order total with no credit-card payment
+// method present in the ledger.
+func (o *Order) FullNonBankCoverage() bool {
+	ledger, err := o.getLedger()
+	if err != nil || ledger == nil || len(ledger.PaymentMethods) == 0 {
+		return false
+	}
+	expected := o.GetTotal()
+	if expected <= 0 {
+		return false
+	}
+	var nonBankTotal float64
+	for _, pm := range ledger.PaymentMethods {
+		if pm.PaymentType == "CREDITCARD" {
+			return false
+		}
+		for _, charge := range pm.FinalCharges {
+			if charge > 0 {
+				nonBankTotal += charge
+			}
+		}
+	}
+	expectedCents := int64(math.Round(expected * 100))
+	nonBankCents := int64(math.Round(nonBankTotal * 100))
+	return expectedCents > 0 && nonBankCents > 0 && nonBankCents+1 >= expectedCents
 }
 
 // inStoreCreditCardCharge returns the single bank charge represented by a

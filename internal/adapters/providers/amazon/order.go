@@ -222,6 +222,33 @@ func (o *Order) GetNonBankAmount() (float64, error) {
 	return nonBankTotal, nil
 }
 
+// FullNonBankCoverage reports whether finalized non-bank payments (gift cards,
+// points) cover the full order with no pending or card transaction present.
+func (o *Order) FullNonBankCoverage() bool {
+	if o == nil || o.parsedOrder == nil || o.parsedOrder.TransactionsErr != nil || len(o.parsedOrder.Transactions) == 0 {
+		return false
+	}
+	for _, tx := range o.parsedOrder.Transactions {
+		if tx == nil {
+			continue
+		}
+		if tx.Last4 != "" || (tx.Type != "charge" && tx.Type != "refund") {
+			return false
+		}
+	}
+	nonBankTotal, err := o.GetNonBankAmount()
+	if err != nil {
+		return false
+	}
+	expected := o.GetTotal()
+	if expected <= 0 {
+		expected = o.GetSubtotal() + o.GetTax() + o.GetFees()
+	}
+	expectedCents := int64(math.Round(expected * 100))
+	nonBankCents := int64(math.Round(nonBankTotal * 100))
+	return expectedCents > 0 && nonBankCents > 0 && nonBankCents+1 >= expectedCents
+}
+
 // GetItemsForCharge returns the items belonging to the shipment that best
 // matches the given bank charge amount. When shipment data is available this
 // lets each Monarch transaction be split using only the items that were

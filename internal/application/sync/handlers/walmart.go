@@ -37,6 +37,9 @@ type WalmartOrder interface {
 	GetFinalCharges() ([]float64, error)
 	GetRefundCharges() ([]float64, error)
 	GetRefundItems() ([]providers.OrderItem, error)
+	// FullNonBankCoverage reports whether finalized non-credit-card payments
+	// cover the full order total with no credit-card payment method present.
+	FullNonBankCoverage() bool
 }
 
 // WalmartHandler processes Walmart orders with multi-delivery and gift card support
@@ -145,8 +148,9 @@ func (h *WalmartHandler) ProcessOrder(
 				"order_id", order.GetID(),
 				"order_total", order.GetTotal())
 			return &ProcessResult{
-				Skipped:    true,
-				SkipReason: "paid entirely with gift cards/points",
+				Skipped:             true,
+				SkipReason:          SkipReasonGiftCardOnly,
+				FullNonBankCoverage: order.FullNonBankCoverage(),
 			}, nil
 		}
 		// For other ledger errors, fall through to regular matching using order total

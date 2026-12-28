@@ -81,6 +81,61 @@ func (o *Orchestrator) handleResult(
 		}
 		if IsPermanentSkipReason(result.SkipReason) {
 			o.logger.Info("Order skipped (no bank transaction expected)", "order_id", order.GetID(), "reason", result.SkipReason)
+			if !opts.DryRun && o.storage != nil && result.FullNonBankCoverage {
+				stored, err := o.storage.GetRecord(order.GetID())
+				if err != nil {
+					wrapped := fmt.Errorf("load processing record: %w", err)
+					report.Outcome = OutcomeError
+					report.Reason = wrapped.Error()
+					return false, false, &report, wrapped
+				}
+				if stored != nil {
+					info, infoErr := stored.GetMultiDeliveryInfo()
+					if infoErr != nil {
+						wrapped := fmt.Errorf("decode processing record merge info: %w", infoErr)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+					if info != nil && info.UnfinishedMerge {
+						o.logger.Warn("Keeping record/unmatched state on permanent skip because order has an unfinished merge",
+							"order_id", order.GetID(),
+							"reason", result.SkipReason)
+						return false, true, &report, nil
+					}
+				}
+				orderTxns, err := o.storage.GetOrderTransactions(order.GetID())
+				if err != nil {
+					wrapped := fmt.Errorf("load order transactions: %w", err)
+					report.Outcome = OutcomeError
+					report.Reason = wrapped.Error()
+					return false, false, &report, wrapped
+				}
+				if hasActiveOrderTransaction(orderTxns) {
+					o.logger.Warn("Keeping pending/unmatched state on permanent skip because order has active Monarch transaction rows",
+						"order_id", order.GetID(),
+						"reason", result.SkipReason)
+					return false, true, &report, nil
+				}
+				// Transition processing_records before dismissing unmatched_orders so a failed
+				// SaveRecord keeps both retryable; if dismissal fails after SaveRecord succeeds,
+				// skipped records are not suppressed by Layer 1 dedup so the next sync retries it.
+				if stored != nil && !stored.DryRun && stored.Status == "pending" &&
+					IsUnmatchedSkipReason(stored.ErrorMessage) {
+					if err := o.recordSkipped(order, result.SkipReason); err != nil {
+						wrapped := fmt.Errorf("save skipped processing record: %w", err)
+						report.Outcome = OutcomeError
+						report.Reason = wrapped.Error()
+						return false, false, &report, wrapped
+					}
+				}
+				if err := o.dismissUnmatched(order.GetID(), result.SkipReason, now); err != nil {
+					wrapped := fmt.Errorf("dismiss unmatched order: %w", err)
+					report.Outcome = OutcomeError
+					report.Reason = wrapped.Error()
+					return false, false, &report, wrapped
+				}
+			}
 			return false, true, &report, nil
 		}
 		if IsUnmatchedSkipReason(result.SkipReason) {
@@ -154,6 +209,15 @@ func wrapLedgerSaveError(dryRun bool, err error) error {
 
 func singleLineError(err error) string {
 	return strings.ReplaceAll(err.Error(), "\n", "; ")
+}
+
+func hasActiveOrderTransaction(txns []storage.OrderTransaction) bool {
+	for _, ot := range txns {
+		if ot.SupersededAt == "" && ot.TransactionID != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (o *Orchestrator) persistCommittedResult(

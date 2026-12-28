@@ -39,6 +39,7 @@ type mockAmazonOrder struct {
 	nonBankAmount  float64
 	bankChargesErr error
 	nonBankErr     error
+	fullNonBank    bool
 }
 
 func (m *mockAmazonOrder) GetID() string                   { return m.id }
@@ -59,6 +60,9 @@ func (m *mockAmazonOrder) GetFinalChargeDates() []time.Time {
 }
 func (m *mockAmazonOrder) GetNonBankAmount() (float64, error) {
 	return m.nonBankAmount, m.nonBankErr
+}
+func (m *mockAmazonOrder) FullNonBankCoverage() bool {
+	return m.fullNonBank
 }
 func (m *mockAmazonOrder) GetItemsForCharge(_ float64) []providers.OrderItem {
 	return m.items
@@ -708,6 +712,13 @@ func TestAmazonHandler_ProcessOrder_FullyGiftCardOrder(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
 	assert.Contains(t, result.SkipReason, "gift card")
+	assert.False(t, result.FullNonBankCoverage)
+
+	order.fullNonBank = true
+	confirmed, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.True(t, confirmed.Skipped)
+	assert.True(t, confirmed.FullNonBankCoverage)
 }
 
 func TestAmazonHandler_ProcessRefundCategorizesUniqueTemporaryCredit(t *testing.T) {
