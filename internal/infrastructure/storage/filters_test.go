@@ -71,6 +71,14 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 				Source:       CacheSourceLLM,
 				Confidence:   floatPtr(math.Inf(1)),
 			},
+			{
+				CacheKey:     "llm maxfloat confidence",
+				ItemName:     "LLM MaxFloat Confidence",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       CacheSourceLLM,
+				Confidence:   floatPtr(math.MaxFloat64),
+			},
 		}
 		for i := range entries {
 			require.NoError(t, repo.UpsertCachedCategory(&entries[i]))
@@ -93,7 +101,7 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 
 			llm, err := repo.ListCachedCategoriesFiltered(CategoryCacheFilter{Source: CacheSourceLLM})
 			require.NoError(t, err)
-			assert.Len(t, llm, 4)
+			assert.Len(t, llm, 5)
 		})
 
 		t.Run("needs_review=true returns only low/nil/non-finite confidence llm entries", func(t *testing.T) {
@@ -119,7 +127,7 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 			for _, r := range rows {
 				keys = append(keys, r.CacheKey)
 			}
-			assert.ElementsMatch(t, []string{"user milk", "learned coffee", "llm high towels"}, keys)
+			assert.ElementsMatch(t, []string{"user milk", "learned coffee", "llm high towels", "llm maxfloat confidence"}, keys)
 		})
 
 		t.Run("custom ReviewThreshold adjusts boundary", func(t *testing.T) {
@@ -364,19 +372,39 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 		})
 
 		t.Run("padded provenance whitespace matches RecordNeedsReview across SQLite and mock", func(t *testing.T) {
-			paddedRec := &ProcessingRecord{
-				RunID:       run2,
-				OrderID:     "ORD-PADDED-LLM",
-				Provider:    "costco",
-				OrderDate:   time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
-				ProcessedAt: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC),
-				Status:      "success",
-				Items: []OrderItem{
-					{Name: "Padded Item", CategoryID: "cat_groc", Source: " llm ", Confidence: 0.50},
+			paddedRecords := []*ProcessingRecord{
+				{
+					RunID:       run2,
+					OrderID:     "ORD-PADDED-LLM",
+					Provider:    "costco",
+					OrderDate:   time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
+					ProcessedAt: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC),
+					Status:      "success",
+					Items:       []OrderItem{{Name: "Padded LLM", CategoryID: "cat_groc", Source: "\tllm\t", Confidence: 0.50}},
+				},
+				{
+					RunID:       run2,
+					OrderID:     "ORD-PADDED-CACHE-LLM",
+					Provider:    "costco",
+					OrderDate:   time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
+					ProcessedAt: time.Date(2026, 12, 22, 10, 1, 0, 0, time.UTC),
+					Status:      "success",
+					Items:       []OrderItem{{Name: "Padded Cache LLM", CategoryID: "cat_groc", Source: " cache\n", CacheSource: "\tllm ", Confidence: 0.50}},
+				},
+				{
+					RunID:       run2,
+					OrderID:     "ORD-PADDED-NONE",
+					Provider:    "costco",
+					OrderDate:   time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
+					ProcessedAt: time.Date(2026, 12, 22, 10, 2, 0, 0, time.UTC),
+					Status:      "success",
+					Items:       []OrderItem{{Name: "Padded None", Source: "\tnone\r\n", Confidence: 0.99}},
 				},
 			}
-			require.NoError(t, repo.SaveRecord(paddedRec))
-			assert.True(t, RecordNeedsReview(paddedRec, 0.75))
+			for _, rec := range paddedRecords {
+				require.NoError(t, repo.SaveRecord(rec))
+				assert.True(t, RecordNeedsReview(rec, 0.75), rec.OrderID)
+			}
 
 			resTrue, err := repo.ListOrders(OrderFilters{NeedsReview: boolPtr(true), ReviewThreshold: 0.75})
 			require.NoError(t, err)
@@ -384,7 +412,9 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 			for _, o := range resTrue.Orders {
 				idsTrue = append(idsTrue, o.OrderID)
 			}
-			assert.Contains(t, idsTrue, "ORD-PADDED-LLM")
+			for _, rec := range paddedRecords {
+				assert.Contains(t, idsTrue, rec.OrderID)
+			}
 
 			resFalse, err := repo.ListOrders(OrderFilters{NeedsReview: boolPtr(false), ReviewThreshold: 0.75})
 			require.NoError(t, err)
@@ -392,7 +422,9 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 			for _, o := range resFalse.Orders {
 				idsFalse = append(idsFalse, o.OrderID)
 			}
-			assert.NotContains(t, idsFalse, "ORD-PADDED-LLM")
+			for _, rec := range paddedRecords {
+				assert.NotContains(t, idsFalse, rec.OrderID)
+			}
 		})
 	}
 
@@ -408,7 +440,7 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 		require.NoError(t, err)
 		res, err := store.ListOrders(OrderFilters{NeedsReview: boolPtr(true)})
 		require.NoError(t, err)
-		assert.Equal(t, 4, res.TotalCount)
+		assert.Equal(t, 6, res.TotalCount)
 	})
 
 	t.Run("mock", func(t *testing.T) {

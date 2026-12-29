@@ -3427,6 +3427,7 @@ describe("SyncView", () => {
 
   it("keeps 409 apply alert visible after status transitions to expired, reflects applying immediately on 202, and disables sibling cache saves while one is in flight", async () => {
     let proposalStatus: "ready" | "expired" = "ready";
+    let putCount = 0;
     let resolvePut!: (res: Response) => void;
     const putDeferred = new Promise<Response>((r) => {
       resolvePut = r;
@@ -3460,7 +3461,10 @@ describe("SyncView", () => {
       "fetch",
       createBaseFetch({
         allJobs: async () => jsonResponse({ jobs: [makeDryJob()], count: 1 }),
-        putCache: async () => putDeferred,
+        putCache: async () => {
+          putCount += 1;
+          return putDeferred;
+        },
         applyProposal: async () => {
           if (applyMode === "expired_transition") {
             proposalStatus = "expired";
@@ -3526,6 +3530,9 @@ describe("SyncView", () => {
     flush();
     const siblingSaveBtn = findButton("Save to cache");
     expect(siblingSaveBtn.disabled).toBe(true);
+    siblingSaveBtn.click();
+    flush();
+    expect(putCount).toBe(1);
 
     // Resolve Item A's in-flight cache save -> notice appears and Item B's Save to cache re-enables.
     resolvePut(

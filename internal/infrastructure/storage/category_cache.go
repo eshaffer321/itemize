@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -142,15 +143,16 @@ func (s *Storage) ListCachedCategoriesFiltered(filter CategoryCacheFilter) ([]Ca
 	}
 	if filter.NeedsReview != nil {
 		threshold := categorizer.ResolveReviewThreshold(&filter.ReviewThreshold, nil)
-		// SQLite stores ±Inf as IEEE-754 infinity outside [-1e308, 1e308]; treat
-		// non-finite confidence as unknown (needs review) to match CacheEntryNeedsReview.
-		needsReviewExpr := `(` + normalizedSourceExpr + ` NOT IN ('user', 'learned') AND (confidence IS NULL OR confidence > 1e308 OR confidence < -1e308 OR confidence < ?))`
+		// SQLite stores ±Inf outside [-math.MaxFloat64, math.MaxFloat64]; treat
+		// non-finite confidence as unknown (needs review) without misclassifying
+		// finite values like math.MaxFloat64.
+		needsReviewExpr := `(` + normalizedSourceExpr + ` NOT IN ('user', 'learned') AND (confidence IS NULL OR confidence > ? OR confidence < ? OR confidence < ?))`
 		if *filter.NeedsReview {
 			conds = append(conds, needsReviewExpr)
 		} else {
 			conds = append(conds, `NOT `+needsReviewExpr)
 		}
-		args = append(args, threshold)
+		args = append(args, math.MaxFloat64, -math.MaxFloat64, threshold)
 	}
 
 	var b strings.Builder

@@ -1115,22 +1115,22 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 			END) AS item
 			WHERE item.type = 'object'
 			  AND (
-				LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'none'
+				LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''), ' ' || char(9, 10, 13))) = 'none'
 				OR (
 					(
-						LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'llm'
+						LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''), ' ' || char(9, 10, 13))) = 'llm'
 						OR (
-							LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'cache'
-							AND LOWER(TRIM(COALESCE(json_extract(item.value, '$.cache_source'), ''))) = 'llm'
+							LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''), ' ' || char(9, 10, 13))) = 'cache'
+							AND LOWER(TRIM(COALESCE(json_extract(item.value, '$.cache_source'), ''), ' ' || char(9, 10, 13))) = 'llm'
 						)
 					)
 					AND (
 						COALESCE(json_extract(item.value, '$.needs_review'), 0) != 0
 						OR COALESCE(json_extract(item.value, '$.unmapped'), 0) != 0
 						OR (
-							TRIM(COALESCE(json_extract(item.value, '$.category_id'), '')) = ''
-							AND TRIM(COALESCE(category_id, '')) = ''
-							AND TRIM(COALESCE(json_extract(item.value, '$.category'), '')) = ''
+							TRIM(COALESCE(json_extract(item.value, '$.category_id'), ''), ' ' || char(9, 10, 13)) = ''
+							AND TRIM(COALESCE(category_id, ''), ' ' || char(9, 10, 13)) = ''
+							AND TRIM(COALESCE(json_extract(item.value, '$.category'), ''), ' ' || char(9, 10, 13)) = ''
 						)
 						OR COALESCE(json_extract(item.value, '$.confidence'), 0.0) < ?
 					)
