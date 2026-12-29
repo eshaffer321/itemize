@@ -117,7 +117,9 @@ export function SplitBar(props: {
   label?: string;
   class?: string;
 }) {
-  const [activeIndex, setActiveIndex] = createSignal<number | null>(null);
+  const [hoveredIndex, setHoveredIndex] = createSignal<number | null>(null);
+  const [pinnedIndex, setPinnedIndex] = createSignal<number | null>(null);
+  const activeIndex = () => hoveredIndex() ?? pinnedIndex();
 
   const computed = createMemo(() => computeSplitSegments(props.segments));
   const barHeight = () => (props.compact ? 8 : 14);
@@ -130,6 +132,15 @@ export function SplitBar(props: {
     );
     return parts.length > 0 ? `${prefix}: ${parts.join(", ")}` : prefix;
   });
+
+  function handleTogglePin(index: number) {
+    if (pinnedIndex() === index) {
+      setPinnedIndex(null);
+      setHoveredIndex((cur) => (cur === index ? null : cur));
+    } else {
+      setPinnedIndex(index);
+    }
+  }
 
   return (
     <Show when={computed().length > 0}>
@@ -175,12 +186,12 @@ export function SplitBar(props: {
                       "split-legend-dimmed": activeIndex() !== null && activeIndex() !== seg.index,
                     },
                   ]}
-                  aria-pressed={activeIndex() === seg.index ? "true" : "false"}
-                  onMouseEnter={() => setActiveIndex(seg.index)}
-                  onMouseLeave={() => setActiveIndex((cur) => (cur === seg.index ? null : cur))}
-                  onFocus={() => setActiveIndex(seg.index)}
-                  onBlur={() => setActiveIndex((cur) => (cur === seg.index ? null : cur))}
-                  onClick={() => setActiveIndex((cur) => (cur === seg.index ? null : seg.index))}
+                  aria-pressed={pinnedIndex() === seg.index ? "true" : "false"}
+                  onMouseEnter={() => setHoveredIndex(seg.index)}
+                  onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                  onFocus={() => setHoveredIndex(seg.index)}
+                  onBlur={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                  onClick={() => handleTogglePin(seg.index)}
                 >
                   <span
                     class={["split-swatch", `split-swatch-${seg.colorIndex}`]}

@@ -92,20 +92,35 @@ describe("SplitBar", () => {
     expect(legendButtons[0]?.textContent).toContain("Groceries");
     expect(legendButtons[0]?.textContent).toContain("50.0%");
 
-    // Hover highlights matching rect and dims siblings.
+    // Hover highlights matching rect and dims siblings without setting aria-pressed.
     legendButtons[1]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
     flush();
     expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
     expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(true);
     expect(rects[2]?.classList.contains("split-seg-dimmed")).toBe(true);
+    expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("false");
+
+    // Clicking while hovered pins the selection so it stays active after mouseleave.
+    legendButtons[1]?.click();
+    flush();
     expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("true");
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
 
     legendButtons[1]?.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
     flush();
+    expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("true");
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    // Clicking the pinned button again unpins and immediately clears the highlight.
+    legendButtons[1]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    legendButtons[1]?.click();
+    flush();
+    expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("false");
     expect(rects[1]?.classList.contains("split-seg-active")).toBe(false);
     expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(false);
 
-    // Focus/blur also drives keyboard highlighting.
+    // Focus/blur also drives keyboard highlighting cleanly.
     legendButtons[2]?.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
     flush();
     expect(rects[2]?.classList.contains("split-seg-active")).toBe(true);
