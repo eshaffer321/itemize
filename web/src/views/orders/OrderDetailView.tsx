@@ -1,8 +1,12 @@
 import { createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ConfidencePill } from "../../components/ConfidencePill";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
+import { onEscapeKey } from "../../keyboard";
 import { Link } from "../../router";
 import {
   type CategoryItemResponse,
@@ -126,11 +130,15 @@ function mapUndoError(err: unknown): UndoErrorState {
   };
 }
 
-function formatConfidence(value: number | undefined): string {
-  if (value === undefined || !Number.isFinite(value)) {
-    return "—";
-  }
-  return `${Math.round(value * 100)}%`;
+export function computeReceiptBalance(
+  orderTotal: number,
+  transactionAmount: number,
+): { balanced: boolean; delta: number } {
+  const delta = Math.abs(orderTotal - Math.abs(transactionAmount));
+  return {
+    balanced: Math.round(delta * 100) <= 1,
+    delta,
+  };
 }
 
 function formatActionKind(kind: string): string {
@@ -198,9 +206,25 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
   let categoriesController: AbortController | undefined;
 
   onSettled(() => {
+    const offEscape = onEscapeKey(() => {
+      if (editingItemIdx() !== null) {
+        if (!savingOverride()) {
+          setEditingItemIdx(null);
+        }
+        return true;
+      }
+      if (confirmingUndo()) {
+        if (undoBusy() === null) {
+          setConfirmingUndo(false);
+        }
+        return true;
+      }
+      return false;
+    });
     return () => {
       disposed = true;
       categoriesController?.abort();
+      offEscape();
     };
   });
 
@@ -545,6 +569,60 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
 
             <section class="detail-section" aria-labelledby="order-meta-heading">
               <h3 id="order-meta-heading">Order summary</h3>
+              <div class="receipt-tally">
+                <div class="receipt-equation">
+                  <div class="receipt-term">
+                    <span class="receipt-term-label">Subtotal</span>
+                    <span class="receipt-term-value tabular">
+                      {formatCurrency(o().order_subtotal)}
+                    </span>
+                  </div>
+                  <span class="receipt-op" aria-hidden="true">
+                    +
+                  </span>
+                  <div class="receipt-term">
+                    <span class="receipt-term-label">Tax</span>
+                    <span class="receipt-term-value tabular">{formatCurrency(o().order_tax)}</span>
+                  </div>
+                  <Show when={(o().order_tip ?? 0) > 0}>
+                    <span class="receipt-op" aria-hidden="true">
+                      +
+                    </span>
+                    <div class="receipt-term">
+                      <span class="receipt-term-label">Tip</span>
+                      <span class="receipt-term-value tabular">
+                        {formatCurrency(o().order_tip ?? 0)}
+                      </span>
+                    </div>
+                  </Show>
+                  <span class="receipt-op" aria-hidden="true">
+                    =
+                  </span>
+                  <div class="receipt-term">
+                    <span class="receipt-term-label">Order total</span>
+                    <span class="receipt-total-value tabular">
+                      {formatCurrency(o().order_total)}
+                    </span>
+                  </div>
+                </div>
+
+                <div class="receipt-monarch-tally">
+                  <div class="receipt-term">
+                    <span class="receipt-term-label">Monarch transaction</span>
+                    <span class="receipt-term-value tabular">
+                      {formatCurrency(o().transaction_amount)}
+                    </span>
+                  </div>
+                  <Show when={computeReceiptBalance(o().order_total, o().transaction_amount)}>
+                    {(bal) => (
+                      <StatusBadge tone={bal().balanced ? "ok" : "warn"}>
+                        {bal().balanced ? "Balanced" : `Delta ${formatCurrency(bal().delta)}`}
+                      </StatusBadge>
+                    )}
+                  </Show>
+                </div>
+              </div>
+
               <dl class="meta-grid">
                 <div class="meta-item">
                   <dt>Order date</dt>
@@ -555,28 +633,6 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                   <dd class="tabular">
                     <time datetime={o().processed_at}>{formatTimestamp(o().processed_at)}</time>
                   </dd>
-                </div>
-                <div class="meta-item">
-                  <dt>Order total</dt>
-                  <dd class="tabular">{formatCurrency(o().order_total)}</dd>
-                </div>
-                <div class="meta-item">
-                  <dt>Subtotal</dt>
-                  <dd class="tabular">{formatCurrency(o().order_subtotal)}</dd>
-                </div>
-                <div class="meta-item">
-                  <dt>Tax</dt>
-                  <dd class="tabular">{formatCurrency(o().order_tax)}</dd>
-                </div>
-                <Show when={o().order_tip !== undefined}>
-                  <div class="meta-item">
-                    <dt>Tip</dt>
-                    <dd class="tabular">{formatCurrency(o().order_tip ?? 0)}</dd>
-                  </div>
-                </Show>
-                <div class="meta-item">
-                  <dt>Transaction amount</dt>
-                  <dd class="tabular">{formatCurrency(o().transaction_amount)}</dd>
                 </div>
                 <div class="meta-item">
                   <dt>Items / Splits</dt>
@@ -602,8 +658,34 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 </Show>
               </dl>
 
+              <Show when={(o().splits?.length ?? 0) > 0}>
+                <section
+                  class="card receipt-allocation-card"
+                  aria-labelledby="receipt-allocation-heading"
+                >
+                  <div class="receipt-allocation-head">
+                    <h3 id="receipt-allocation-heading">Category allocation</h3>
+                    <span class="meta-label tabular">
+                      {o().splits?.length ?? 0}{" "}
+                      {(o().splits?.length ?? 0) === 1 ? "split" : "splits"} ·{" "}
+                      {formatCurrency(o().order_total)}
+                    </span>
+                  </div>
+                  <SplitBar
+                    segments={(o().splits ?? []).map(
+                      (s): SplitBarSegment => ({
+                        label: s.category_name || s.category_id,
+                        amount: s.amount,
+                        count: s.items?.length,
+                      }),
+                    )}
+                    label={`Category split allocation for ${o().order_id}`}
+                  />
+                </section>
+              </Show>
+
               <Show when={o().multi_delivery_data?.is_multi_delivery}>
-                <div class="card">
+                <div class="card md-card">
                   <div class="cell-badges">
                     <strong>Multi-delivery consolidation</strong>
                     <StatusBadge tone="muted">
@@ -613,25 +695,60 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       <StatusBadge tone="warn">Unfinished merge</StatusBadge>
                     </Show>
                   </div>
-                  <Show when={o().multi_delivery_data?.consolidated_transaction_id}>
-                    {(txnId) => (
-                      <p class="cell-subtext">
-                        Consolidated txn: <code class="mono">{txnId()}</code>
-                      </p>
-                    )}
-                  </Show>
-                  <Show when={(o().multi_delivery_data?.original_transaction_ids?.length ?? 0) > 0}>
-                    <p class="cell-subtext">
-                      Original txns:{" "}
-                      <code class="mono">
-                        {o().multi_delivery_data?.original_transaction_ids?.join(", ")}
-                      </code>
-                    </p>
-                  </Show>
-                  <Show when={o().multi_delivery_data?.merged_total !== undefined}>
-                    <p class="cell-subtext tabular">
-                      Merged total: {formatCurrency(o().multi_delivery_data?.merged_total ?? 0)}
-                    </p>
+                  <Show
+                    when={
+                      (o().multi_delivery_data?.original_transaction_ids?.length ?? 0) > 0 ||
+                      Boolean(o().multi_delivery_data?.consolidated_transaction_id)
+                    }
+                  >
+                    <section class="md-flow-strip" aria-label="Multi-delivery transaction flow">
+                      <For each={o().multi_delivery_data?.original_transaction_ids ?? []}>
+                        {(origId, idx) => {
+                          const amt = () => o().multi_delivery_data?.charge_amounts?.[idx()];
+                          return (
+                            <>
+                              <Show when={idx() > 0}>
+                                <span class="md-flow-op" aria-hidden="true">
+                                  +
+                                </span>
+                              </Show>
+                              <span class="md-flow-node">
+                                <code class="mono">{origId}</code>
+                                <Show when={amt() !== undefined}>
+                                  <span class="md-flow-amt tabular">
+                                    ({formatCurrency(amt() ?? 0)})
+                                  </span>
+                                </Show>
+                              </span>
+                            </>
+                          );
+                        }}
+                      </For>
+                      <Show when={o().multi_delivery_data?.consolidated_transaction_id}>
+                        {(txnId) => (
+                          <>
+                            <Show
+                              when={
+                                (o().multi_delivery_data?.original_transaction_ids?.length ?? 0) > 0
+                              }
+                            >
+                              <span class="md-flow-arrow" aria-hidden="true">
+                                →
+                              </span>
+                            </Show>
+                            <span class="md-flow-node-merged">
+                              <span>Merged</span>
+                              <code class="mono">{txnId()}</code>
+                              <Show when={o().multi_delivery_data?.merged_total !== undefined}>
+                                <span class="tabular">
+                                  ({formatCurrency(o().multi_delivery_data?.merged_total ?? 0)})
+                                </span>
+                              </Show>
+                            </span>
+                          </>
+                        )}
+                      </Show>
+                    </section>
                   </Show>
                 </div>
               </Show>
@@ -714,7 +831,12 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                 {(cs) => <span class="cell-subtext">cache: {cs()}</span>}
                               </Show>
                             </td>
-                            <td class="num tabular">{formatConfidence(item.confidence)}</td>
+                            <td class="num tabular">
+                              <ConfidencePill
+                                value={item.confidence}
+                                needsReview={item.needs_review}
+                              />
+                            </td>
                             <td class="orders-cell-nowrap">
                               <span class="cell-badges">
                                 <Show when={item.needs_review}>
@@ -948,7 +1070,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
 
             <section class="detail-section" aria-labelledby="order-ledgers-heading">
               <h3 id="order-ledgers-heading">Payment charge / ledger history</h3>
-              <Loading fallback={<p class="loading-state">Loading ledgers…</p>}>
+              <Loading fallback={<LoadingSkeleton compact label="Loading ledgers…" rows={2} />}>
                 <Show when={ledgerUnavailable()}>
                   {(msg) => (
                     <p role="status" class="notice-banner">
@@ -1100,7 +1222,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 )}
               </Show>
 
-              <Loading fallback={<p class="loading-state">Loading offline snapshots…</p>}>
+              <Loading
+                fallback={<LoadingSkeleton compact label="Loading offline snapshots…" rows={2} />}
+              >
                 <Show when={snapshotUnavailable()}>
                   {(msg) => (
                     <p role="status" class="notice-banner">

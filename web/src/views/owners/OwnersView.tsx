@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import {
@@ -411,7 +412,7 @@ export function OwnersView() {
       </Show>
 
       <Show when={loading() && !data()}>
-        <p class="loading-state">Loading household owners…</p>
+        <LoadingSkeleton label="Loading household owners…" rows={4} />
       </Show>
 
       <Show when={data()}>

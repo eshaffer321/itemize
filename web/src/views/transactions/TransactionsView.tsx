@@ -1,8 +1,11 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency } from "../../format";
+import { onEscapeKey } from "../../keyboard";
 import {
   type CategoryListResponse,
   ErrCodeMonarchAuthFailed,
@@ -125,6 +128,7 @@ export function TransactionsView() {
 
   let transactionsTabRef: HTMLButtonElement | undefined;
   let categoriesTabRef: HTMLButtonElement | undefined;
+  let lastTriggerButton: HTMLButtonElement | null = null;
 
   // Propagate local API 401 unauthorized to the enclosing <Errored> token prompt.
   const authGuard = createMemo(() => {
@@ -142,6 +146,23 @@ export function TransactionsView() {
     setDetailLoading(false);
     setDetailBanner(null);
   }
+
+  function closeDetailAndRestoreFocus() {
+    const trigger = lastTriggerButton;
+    lastTriggerButton = null;
+    clearDetail();
+    if (trigger?.isConnected) {
+      trigger.focus();
+    }
+  }
+
+  const detailSplitSegments = createMemo<SplitBarSegment[]>(() => {
+    const splits = detail()?.splits ?? [];
+    return splits.map((s) => ({
+      label: s.category?.name || s.merchant?.name || "Uncategorized",
+      amount: s.amount,
+    }));
+  });
 
   async function fetchTransactions(candidate: CommittedQuery) {
     lastRequestedQuery = candidate;
@@ -246,8 +267,16 @@ export function TransactionsView() {
 
   onSettled(() => {
     void fetchTransactions(committedQuery());
+    const offEscape = onEscapeKey(() => {
+      if (selectedId() === null) {
+        return false;
+      }
+      closeDetailAndRestoreFocus();
+      return true;
+    });
     return () => {
       disposed = true;
+      offEscape();
     };
   });
 
@@ -318,11 +347,13 @@ export function TransactionsView() {
     void fetchTransactions({ ...committedQuery(), offset: nextOffset });
   }
 
-  function handleToggleDetail(id: string) {
+  function handleToggleDetail(id: string, trigger?: HTMLButtonElement) {
     if (selectedId() === id) {
-      clearDetail();
+      lastTriggerButton = trigger ?? lastTriggerButton;
+      closeDetailAndRestoreFocus();
       return;
     }
+    lastTriggerButton = trigger ?? null;
     void loadDetail(id);
   }
 
@@ -404,11 +435,17 @@ export function TransactionsView() {
         >
           <form class="filter-bar" onSubmit={handleFilterSubmit} novalidate>
             <div class="field txn-search-field">
-              <label for="txn-search">Search</label>
+              <div class="field-label-row">
+                <label for="txn-search">Search</label>
+                <kbd class="kbd-hint" title="Press / to focus search">
+                  /
+                </kbd>
+              </div>
               <input
                 id="txn-search"
                 type="search"
                 class="input"
+                data-shortcut-search=""
                 placeholder="Merchant or text"
                 value={draftSearch()}
                 onInput={(e) => setDraftSearch(e.currentTarget.value)}
@@ -479,270 +516,301 @@ export function TransactionsView() {
           </Show>
 
           <Show when={txnLoading() && !txnList()}>
-            <p class="loading-state">Loading transactions…</p>
+            <LoadingSkeleton label="Loading transactions…" rows={5} />
           </Show>
 
-          <Show when={txnList()}>
-            {(list) => (
-              <>
-                <Show
-                  when={list().transactions.length > 0}
-                  fallback={
-                    <p class="empty-state">
-                      {committedQuery().pending
-                        ? "No pending transactions on this page."
-                        : "No transactions match the current filters."}
-                    </p>
-                  }
-                >
-                  <div class="table-wrap">
-                    <table class="txn-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Date</th>
-                          <th scope="col">Merchant</th>
-                          <th scope="col">Account</th>
-                          <th scope="col">Category</th>
-                          <th scope="col">Flags</th>
-                          <th scope="col" class="num">
-                            Amount
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <For each={list().transactions}>
-                          {(txn) => {
-                            const isSelected = () => selectedId() === txn.id;
-                            return (
-                              <tr class={{ "txn-row-selected": isSelected() }}>
-                                <td class="tabular">{txn.date}</td>
-                                <td>
-                                  <button
-                                    type="button"
-                                    class="txn-row-btn"
-                                    aria-expanded={isSelected() ? "true" : "false"}
-                                    aria-controls="transaction-detail-panel"
-                                    onClick={() => handleToggleDetail(txn.id)}
-                                  >
-                                    {transactionLabel(txn)}
-                                  </button>
-                                </td>
-                                <td>{formatAccount(txn)}</td>
-                                <td>{txn.category?.name || "—"}</td>
-                                <td>
-                                  <div class="txn-flags">
-                                    <Show when={txn.pending}>
-                                      <StatusBadge tone="warn">Pending</StatusBadge>
-                                    </Show>
-                                    <Show when={txn.has_splits}>
-                                      <StatusBadge tone="ok">Split</StatusBadge>
-                                    </Show>
-                                    <Show when={txn.needs_review}>
-                                      <StatusBadge tone="warn">Review</StatusBadge>
-                                    </Show>
-                                  </div>
-                                </td>
-                                <td
-                                  class={[
-                                    "num",
-                                    "tabular",
-                                    {
-                                      "amount-negative": txn.amount < 0,
-                                      "amount-positive": txn.amount > 0,
-                                    },
-                                  ]}
-                                >
-                                  {formatCurrency(txn.amount)}
-                                </td>
-                              </tr>
-                            );
-                          }}
-                        </For>
-                      </tbody>
-                    </table>
-                  </div>
-                </Show>
-
-                <div class="pagination">
-                  <span class="tabular">{rangeSummary(list(), committedQuery().pending)}</span>
-                  <div class="txn-pagination-actions">
-                    <button
-                      type="button"
-                      class="btn-secondary"
-                      disabled={list().offset <= 0 || txnLoading()}
-                      onClick={handlePreviousPage}
+          <div class={["txn-workspace", { "txn-workspace-split": selectedId() !== null }]}>
+            <div class="txn-master">
+              <Show when={txnList()}>
+                {(list) => (
+                  <>
+                    <Show
+                      when={list().transactions.length > 0}
+                      fallback={
+                        <p class="empty-state">
+                          {committedQuery().pending
+                            ? "No pending transactions on this page."
+                            : "No transactions match the current filters."}
+                        </p>
+                      }
                     >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-secondary"
-                      disabled={!list().has_more || txnLoading()}
-                      onClick={handleNextPage}
-                    >
-                      Next
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </Show>
-
-          <Show when={selectedId()}>
-            {(activeId) => (
-              <aside id="transaction-detail-panel" class="drawer" aria-label="Transaction details">
-                <div class="txn-detail-head">
-                  <div>
-                    <h3>
-                      <Show when={detail()} fallback="Transaction details">
-                        {(d) => <>{transactionLabel(d())}</>}
-                      </Show>
-                    </h3>
-                    <span class="meta-label tabular">{detail()?.date || activeId()}</span>
-                  </div>
-                  <div class="txn-pagination-actions">
-                    <Show when={detail()}>
-                      {(d) => (
-                        <span
-                          class={[
-                            "txn-detail-amount",
-                            "tabular",
-                            {
-                              "amount-negative": d().amount < 0,
-                              "amount-positive": d().amount > 0,
-                            },
-                          ]}
-                        >
-                          {formatCurrency(d().amount)}
-                        </span>
-                      )}
+                      <div class="table-wrap">
+                        <table class="txn-table">
+                          <thead>
+                            <tr>
+                              <th scope="col">Date</th>
+                              <th scope="col">Merchant</th>
+                              <th scope="col">Account</th>
+                              <th scope="col">Category</th>
+                              <th scope="col">Flags</th>
+                              <th scope="col" class="num">
+                                Amount
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <For each={list().transactions}>
+                              {(txn) => {
+                                const isSelected = () => selectedId() === txn.id;
+                                return (
+                                  <tr class={{ "txn-row-selected": isSelected() }}>
+                                    <td class="tabular">{txn.date}</td>
+                                    <td>
+                                      <button
+                                        type="button"
+                                        class="txn-row-btn"
+                                        aria-expanded={isSelected() ? "true" : "false"}
+                                        aria-controls="transaction-detail-panel"
+                                        onClick={(e) => handleToggleDetail(txn.id, e.currentTarget)}
+                                      >
+                                        {transactionLabel(txn)}
+                                      </button>
+                                    </td>
+                                    <td>{formatAccount(txn)}</td>
+                                    <td>{txn.category?.name || "—"}</td>
+                                    <td>
+                                      <div class="txn-flags">
+                                        <Show when={txn.pending}>
+                                          <StatusBadge tone="warn">Pending</StatusBadge>
+                                        </Show>
+                                        <Show when={txn.has_splits}>
+                                          <StatusBadge tone="ok">Split</StatusBadge>
+                                        </Show>
+                                        <Show when={txn.needs_review}>
+                                          <StatusBadge tone="warn">Review</StatusBadge>
+                                        </Show>
+                                      </div>
+                                    </td>
+                                    <td
+                                      class={[
+                                        "num",
+                                        "tabular",
+                                        {
+                                          "amount-negative": txn.amount < 0,
+                                          "amount-positive": txn.amount > 0,
+                                        },
+                                      ]}
+                                    >
+                                      {formatCurrency(txn.amount)}
+                                    </td>
+                                  </tr>
+                                );
+                              }}
+                            </For>
+                          </tbody>
+                        </table>
+                      </div>
                     </Show>
-                    <button type="button" class="btn-secondary" onClick={clearDetail}>
-                      Close
-                    </button>
-                  </div>
-                </div>
 
-                <Show when={detailLoading()}>
-                  <p class="loading-state">Loading transaction details…</p>
-                </Show>
+                    <div class="pagination">
+                      <span class="tabular">{rangeSummary(list(), committedQuery().pending)}</span>
+                      <div class="txn-pagination-actions">
+                        <button
+                          type="button"
+                          class="btn-secondary"
+                          disabled={list().offset <= 0 || txnLoading()}
+                          onClick={handlePreviousPage}
+                        >
+                          Previous
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-secondary"
+                          disabled={!list().has_more || txnLoading()}
+                          onClick={handleNextPage}
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </Show>
+            </div>
 
-                <Show when={detailBanner()}>
-                  {(banner) =>
-                    renderBanner(banner, "Transaction details", () => void loadDetail(activeId()))
-                  }
-                </Show>
-
-                <Show when={detail()}>
-                  {(d) => (
-                    <>
-                      <dl class="txn-detail-grid">
-                        <div class="txn-detail-item">
-                          <dt>Merchant</dt>
-                          <dd>{d().merchant?.name || "—"}</dd>
-                        </div>
-                        <div class="txn-detail-item">
-                          <dt>Original merchant</dt>
-                          <dd>{d().original_merchant || "—"}</dd>
-                        </div>
-                        <div class="txn-detail-item">
-                          <dt>Account</dt>
-                          <dd>{formatAccount(d())}</dd>
-                        </div>
-                        <div class="txn-detail-item">
-                          <dt>Category</dt>
-                          <dd>{d().category?.name || "—"}</dd>
-                        </div>
-                        <Show when={d().original_category}>
-                          {(origCat) => (
-                            <div class="txn-detail-item">
-                              <dt>Original category</dt>
-                              <dd>{origCat().name}</dd>
-                            </div>
+            <Show when={selectedId()}>
+              {(activeId) => (
+                <>
+                  <button
+                    type="button"
+                    class="txn-drawer-backdrop"
+                    aria-label="Close transaction details"
+                    tabindex={-1}
+                    onClick={closeDetailAndRestoreFocus}
+                  />
+                  <aside
+                    id="transaction-detail-panel"
+                    class="drawer txn-inspector"
+                    aria-label="Transaction details"
+                  >
+                    <div class="txn-detail-head">
+                      <div>
+                        <h3>
+                          <Show when={detail()} fallback="Transaction details">
+                            {(d) => <>{transactionLabel(d())}</>}
+                          </Show>
+                        </h3>
+                        <span class="meta-label tabular">{detail()?.date || activeId()}</span>
+                      </div>
+                      <div class="txn-pagination-actions">
+                        <Show when={detail()}>
+                          {(d) => (
+                            <span
+                              class={[
+                                "txn-detail-amount",
+                                "tabular",
+                                {
+                                  "amount-negative": d().amount < 0,
+                                  "amount-positive": d().amount > 0,
+                                },
+                              ]}
+                            >
+                              {formatCurrency(d().amount)}
+                            </span>
                           )}
                         </Show>
-                        <div class="txn-detail-item">
-                          <dt>Plaid description</dt>
-                          <dd>{d().plaid_name || "—"}</dd>
-                        </div>
-                        <div class="txn-detail-item">
-                          <dt>Status</dt>
-                          <dd>
-                            <div class="txn-flags">
-                              <StatusBadge tone={d().pending ? "warn" : "ok"}>
-                                {d().pending ? "Pending" : "Posted"}
-                              </StatusBadge>
-                              <Show when={d().is_recurring}>
-                                <StatusBadge tone="muted">Recurring</StatusBadge>
-                              </Show>
-                              <Show when={d().hide_from_reports}>
-                                <StatusBadge tone="muted">Hidden</StatusBadge>
-                              </Show>
+                        <button
+                          type="button"
+                          class="btn-secondary"
+                          onClick={closeDetailAndRestoreFocus}
+                        >
+                          Close
+                        </button>
+                      </div>
+                    </div>
+
+                    <Show when={detailLoading()}>
+                      <LoadingSkeleton compact label="Loading transaction details…" rows={3} />
+                    </Show>
+
+                    <Show when={detailBanner()}>
+                      {(banner) =>
+                        renderBanner(
+                          banner,
+                          "Transaction details",
+                          () => void loadDetail(activeId()),
+                        )
+                      }
+                    </Show>
+
+                    <Show when={detail()}>
+                      {(d) => (
+                        <>
+                          <dl class="txn-detail-grid">
+                            <div class="txn-detail-item">
+                              <dt>Merchant</dt>
+                              <dd>{d().merchant?.name || "—"}</dd>
                             </div>
-                          </dd>
-                        </div>
-                        <div class="txn-detail-item txn-detail-wide">
-                          <dt>Notes</dt>
-                          <dd>{d().notes || "—"}</dd>
-                        </div>
-                        <div class="txn-detail-item txn-detail-wide">
-                          <dt>Tags</dt>
-                          <dd>
-                            <Show when={(d().tags?.length ?? 0) > 0} fallback="—">
-                              <div class="txn-tags">
-                                <For each={d().tags ?? []}>
-                                  {(tag) => (
-                                    <StatusBadge tone="muted" showIcon={false}>
-                                      {tag.name}
-                                    </StatusBadge>
-                                  )}
-                                </For>
+                            <div class="txn-detail-item">
+                              <dt>Original merchant</dt>
+                              <dd>{d().original_merchant || "—"}</dd>
+                            </div>
+                            <div class="txn-detail-item">
+                              <dt>Account</dt>
+                              <dd>{formatAccount(d())}</dd>
+                            </div>
+                            <div class="txn-detail-item">
+                              <dt>Category</dt>
+                              <dd>{d().category?.name || "—"}</dd>
+                            </div>
+                            <Show when={d().original_category}>
+                              {(origCat) => (
+                                <div class="txn-detail-item">
+                                  <dt>Original category</dt>
+                                  <dd>{origCat().name}</dd>
+                                </div>
+                              )}
+                            </Show>
+                            <div class="txn-detail-item">
+                              <dt>Plaid description</dt>
+                              <dd>{d().plaid_name || "—"}</dd>
+                            </div>
+                            <div class="txn-detail-item">
+                              <dt>Status</dt>
+                              <dd>
+                                <div class="txn-flags">
+                                  <StatusBadge tone={d().pending ? "warn" : "ok"}>
+                                    {d().pending ? "Pending" : "Posted"}
+                                  </StatusBadge>
+                                  <Show when={d().is_recurring}>
+                                    <StatusBadge tone="muted">Recurring</StatusBadge>
+                                  </Show>
+                                  <Show when={d().hide_from_reports}>
+                                    <StatusBadge tone="muted">Hidden</StatusBadge>
+                                  </Show>
+                                </div>
+                              </dd>
+                            </div>
+                            <div class="txn-detail-item txn-detail-wide">
+                              <dt>Notes</dt>
+                              <dd>{d().notes || "—"}</dd>
+                            </div>
+                            <div class="txn-detail-item txn-detail-wide">
+                              <dt>Tags</dt>
+                              <dd>
+                                <Show when={(d().tags?.length ?? 0) > 0} fallback="—">
+                                  <div class="txn-tags">
+                                    <For each={d().tags ?? []}>
+                                      {(tag) => (
+                                        <StatusBadge tone="muted" showIcon={false}>
+                                          {tag.name}
+                                        </StatusBadge>
+                                      )}
+                                    </For>
+                                  </div>
+                                </Show>
+                              </dd>
+                            </div>
+                          </dl>
+
+                          <div class="txn-splits">
+                            <h4>Splits</h4>
+                            <Show
+                              when={(d().splits?.length ?? 0) > 0}
+                              fallback={<p class="empty-state">Not split.</p>}
+                            >
+                              <SplitBar
+                                segments={detailSplitSegments()}
+                                label="Transaction split allocation"
+                              />
+                              <div class="table-wrap">
+                                <table class="txn-table">
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">Category</th>
+                                      <th scope="col">Merchant</th>
+                                      <th scope="col">Notes</th>
+                                      <th scope="col" class="num">
+                                        Amount
+                                      </th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    <For each={d().splits ?? []}>
+                                      {(split) => (
+                                        <tr>
+                                          <td>{split.category?.name || "—"}</td>
+                                          <td>{split.merchant?.name || "—"}</td>
+                                          <td>{split.notes || "—"}</td>
+                                          <td class="num tabular">
+                                            {formatCurrency(split.amount)}
+                                          </td>
+                                        </tr>
+                                      )}
+                                    </For>
+                                  </tbody>
+                                </table>
                               </div>
                             </Show>
-                          </dd>
-                        </div>
-                      </dl>
-
-                      <div class="txn-splits">
-                        <h4>Splits</h4>
-                        <Show
-                          when={(d().splits?.length ?? 0) > 0}
-                          fallback={<p class="empty-state">Not split.</p>}
-                        >
-                          <div class="table-wrap">
-                            <table class="txn-table">
-                              <thead>
-                                <tr>
-                                  <th scope="col">Category</th>
-                                  <th scope="col">Merchant</th>
-                                  <th scope="col">Notes</th>
-                                  <th scope="col" class="num">
-                                    Amount
-                                  </th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                <For each={d().splits ?? []}>
-                                  {(split) => (
-                                    <tr>
-                                      <td>{split.category?.name || "—"}</td>
-                                      <td>{split.merchant?.name || "—"}</td>
-                                      <td>{split.notes || "—"}</td>
-                                      <td class="num tabular">{formatCurrency(split.amount)}</td>
-                                    </tr>
-                                  )}
-                                </For>
-                              </tbody>
-                            </table>
                           </div>
-                        </Show>
-                      </div>
-                    </>
-                  )}
-                </Show>
-              </aside>
-            )}
-          </Show>
+                        </>
+                      )}
+                    </Show>
+                  </aside>
+                </>
+              )}
+            </Show>
+          </div>
         </div>
       </Show>
 
@@ -787,7 +855,7 @@ export function TransactionsView() {
           </Show>
 
           <Show when={categoriesLoading() && !categoriesData()}>
-            <p class="loading-state">Loading categories…</p>
+            <LoadingSkeleton label="Loading categories…" rows={4} />
           </Show>
 
           <Show when={categoriesData()}>

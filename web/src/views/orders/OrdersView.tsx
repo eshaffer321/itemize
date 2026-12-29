@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
@@ -432,7 +433,7 @@ export function OrdersView() {
         <span class="meta-label">Browse processed orders, search items, and inspect history</span>
       </div>
 
-      <Loading fallback={<p class="loading-state">Loading summary…</p>}>
+      <Loading fallback={<LoadingSkeleton compact label="Loading summary…" rows={1} />}>
         <Show when={statsUnavailable()}>
           {(msg) => (
             <p role="status" class="notice-banner">
@@ -549,11 +550,17 @@ export function OrdersView() {
             </div>
 
             <div class="field field-grow">
-              <label for="orders-search">Order ID</label>
+              <div class="field-label-row">
+                <label for="orders-search">Order ID</label>
+                <kbd class="kbd-hint" title="Press / to focus search">
+                  /
+                </kbd>
+              </div>
               <input
                 id="orders-search"
                 type="search"
                 class="input"
+                data-shortcut-search=""
                 placeholder="Search order ID…"
                 value={searchDraft()}
                 onInput={(e) => setSearchDraft(e.currentTarget.value)}
@@ -698,9 +705,7 @@ export function OrdersView() {
           </Show>
 
           <Show when={ordersLoading() && ordersData() === null}>
-            <p role="status" class="loading-state">
-              Loading orders…
-            </p>
+            <LoadingSkeleton label="Loading orders…" rows={4} />
           </Show>
 
           <Show when={ordersData()}>
@@ -821,11 +826,17 @@ export function OrdersView() {
         >
           <form class="filter-bar" onSubmit={handleItemSubmit}>
             <div class="field field-grow">
-              <label for="item-search-input">Item name or SKU</label>
+              <div class="field-label-row">
+                <label for="item-search-input">Item name or SKU</label>
+                <kbd class="kbd-hint" title="Press / to focus search">
+                  /
+                </kbd>
+              </div>
               <input
                 id="item-search-input"
                 type="search"
                 class="input"
+                data-shortcut-search=""
                 placeholder="e.g. paper towels or SKU…"
                 value={itemQueryDraft()}
                 onInput={(e) => {
@@ -893,9 +904,7 @@ export function OrdersView() {
           </Show>
 
           <Show when={itemLoading() && itemData() === null}>
-            <p role="status" class="loading-state">
-              Searching items…
-            </p>
+            <LoadingSkeleton compact label="Searching items…" rows={3} />
           </Show>
 
           <Show when={itemData()}>

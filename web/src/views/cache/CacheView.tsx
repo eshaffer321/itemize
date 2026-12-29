@@ -1,7 +1,10 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ConfidencePill } from "../../components/ConfidencePill";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
+import { onEscapeKey } from "../../keyboard";
 import {
   type CacheEntryResponse,
   type CacheListResponse,
@@ -464,6 +467,21 @@ export function CacheView() {
 
   onSettled(() => {
     void fetchCache("", DEFAULT_CACHE_LIMIT, "", false);
+    const offEscape = onEscapeKey(() => {
+      if (editingKey() !== null) {
+        if (savingKey() === null) {
+          setEditingKey(null);
+        }
+        return true;
+      }
+      if (confirmMode().kind !== "none") {
+        if (!bulkBusy()) {
+          setConfirmMode({ kind: "none" });
+        }
+        return true;
+      }
+      return false;
+    });
     return () => {
       disposed = true;
       listController?.abort();
@@ -471,6 +489,7 @@ export function CacheView() {
       // Aborting an in-flight apply on unmount cannot roll back proposals already committed.
       learnController?.abort();
       suggestController?.abort();
+      offEscape();
     };
   });
 
@@ -887,11 +906,17 @@ export function CacheView() {
           <div class="cache-controls-panel">
             <form class="filter-bar" onSubmit={handleCacheSearch} novalidate>
               <div class="field cache-field-grow">
-                <label for="cache-search-input">Search</label>
+                <div class="field-label-row">
+                  <label for="cache-search-input">Search</label>
+                  <kbd class="kbd-hint" title="Press / to focus search">
+                    /
+                  </kbd>
+                </div>
                 <input
                   id="cache-search-input"
                   type="search"
                   class="input"
+                  data-shortcut-search=""
                   placeholder="Filter by item name or key"
                   value={searchDraft()}
                   onInput={(e) => setSearchDraft(e.currentTarget.value)}
@@ -1079,7 +1104,7 @@ export function CacheView() {
           </Show>
 
           <Show when={cacheLoading() && !cacheData()}>
-            <p class="loading-state">Loading cache entries…</p>
+            <LoadingSkeleton label="Loading cache entries…" rows={4} />
           </Show>
 
           <Show when={cacheData()}>
@@ -1167,7 +1192,11 @@ export function CacheView() {
                                 </StatusBadge>
                               </td>
                               <td class="num tabular">
-                                {entry.confidence !== undefined ? entry.confidence.toFixed(2) : "—"}
+                                <ConfidencePill
+                                  value={entry.confidence}
+                                  needsReview={entry.needs_review}
+                                  format="decimal"
+                                />
                               </td>
                               <td>
                                 <Show
@@ -1568,7 +1597,7 @@ export function CacheView() {
           </Show>
 
           <Show when={suggestLoading() && !suggestData()}>
-            <p class="loading-state">Loading rule suggestions…</p>
+            <LoadingSkeleton label="Loading rule suggestions…" rows={4} />
           </Show>
 
           <Show when={suggestData()}>
