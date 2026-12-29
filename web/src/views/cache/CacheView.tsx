@@ -5,6 +5,7 @@ import {
   type CacheEntryResponse,
   type CacheListResponse,
   type CacheSuggestRulesResponse,
+  type CategoryItemResponse,
   ErrCodeMonarchAuthFailed,
   type LearnRequest,
   type LearnResponse,
@@ -14,8 +15,10 @@ import {
   deleteCacheKey,
   deleteCachePattern,
   listCache,
+  listEligibleCategories,
   runLearn,
   suggestRules,
+  upsertCacheOverride,
 } from "./api";
 import "./cache.css";
 import { formatSuggestedRulesYaml } from "./yaml";
@@ -35,6 +38,13 @@ const PROVIDERS: readonly { value: string; label: string }[] = [
   { value: "amazon", label: "Amazon" },
   { value: "target", label: "Target" },
   { value: "homedepot", label: "Home Depot" },
+];
+
+const SOURCE_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: "", label: "All sources" },
+  { value: "user", label: "User" },
+  { value: "learned", label: "Learned" },
+  { value: "llm", label: "LLM" },
 ];
 
 const DEFAULT_CACHE_LIMIT = 200;
@@ -107,8 +117,12 @@ export function CacheView() {
 
   // Cache Explorer state
   const [searchDraft, setSearchDraft] = createSignal("");
+  const [sourceFilter, setSourceFilter] = createSignal("");
+  const [needsReviewOnly, setNeedsReviewOnly] = createSignal(false);
   const [limitDraft, setLimitDraft] = createSignal(String(DEFAULT_CACHE_LIMIT));
   const [appliedQuery, setAppliedQuery] = createSignal("");
+  const [appliedSource, setAppliedSource] = createSignal("");
+  const [appliedNeedsReview, setAppliedNeedsReview] = createSignal(false);
   const [appliedLimit, setAppliedLimit] = createSignal(DEFAULT_CACHE_LIMIT);
   const [cacheData, setCacheData] = createSignal<CacheListResponse | null>(null);
   const [cacheLoading, setCacheLoading] = createSignal(false);
@@ -117,6 +131,14 @@ export function CacheView() {
   const [cacheNotice, setCacheNotice] = createSignal<string | null>(null);
   const [cacheNoticeOk, setCacheNoticeOk] = createSignal(false);
   const [deletingKey, setDeletingKey] = createSignal<string | null>(null);
+  const [editingKey, setEditingKey] = createSignal<string | null>(null);
+  const [editCategoryId, setEditCategoryId] = createSignal("");
+  const [savingKey, setSavingKey] = createSignal<string | null>(null);
+  const [eligibleCategories, setEligibleCategories] = createSignal<CategoryItemResponse[] | null>(
+    null,
+  );
+  const [categoriesLoading, setCategoriesLoading] = createSignal(false);
+  const [categoriesError, setCategoriesError] = createSignal<string | null>(null);
   const [patternDraft, setPatternDraft] = createSignal("");
   const [confirmMode, setConfirmMode] = createSignal<
     { kind: "none" } | { kind: "pattern"; pattern: string } | { kind: "clear" }
@@ -149,6 +171,8 @@ export function CacheView() {
   let suggestDirty = true;
   let listSeq = 0;
   let listController: AbortController | undefined;
+  let categoriesSeq = 0;
+  let categoriesController: AbortController | undefined;
   let learnSeq = 0;
   let learnController: AbortController | undefined;
   let suggestSeq = 0;
@@ -203,7 +227,12 @@ export function CacheView() {
     setCacheUnavailable(message);
   }
 
-  async function fetchCache(query: string, limit: number) {
+  async function fetchCache(
+    query: string,
+    limit: number,
+    source = appliedSource(),
+    needsReview = appliedNeedsReview(),
+  ) {
     listController?.abort();
     const controller = new AbortController();
     listController = controller;
@@ -212,7 +241,15 @@ export function CacheView() {
     setCacheError(null);
     setCacheUnavailable(null);
     try {
-      const res = await listCache({ q: query, limit }, controller.signal);
+      const res = await listCache(
+        {
+          q: query,
+          source: source || undefined,
+          needs_review: needsReview ? true : undefined,
+          limit,
+        },
+        controller.signal,
+      );
       if (disposed || seq !== listSeq) {
         return;
       }
@@ -234,6 +271,104 @@ export function CacheView() {
     } finally {
       if (!disposed && seq === listSeq) {
         setCacheLoading(false);
+      }
+    }
+  }
+
+  async function ensureEligibleCategories() {
+    if (eligibleCategories() !== null || categoriesLoading()) {
+      return;
+    }
+    categoriesController?.abort();
+    const controller = new AbortController();
+    categoriesController = controller;
+    const seq = ++categoriesSeq;
+    setCategoriesLoading(true);
+    setCategoriesError(null);
+    try {
+      const res = await listEligibleCategories(controller.signal);
+      if (disposed || seq !== categoriesSeq) {
+        return;
+      }
+      setEligibleCategories(res.categories);
+    } catch (err) {
+      if (disposed || seq !== categoriesSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+        setCategoriesError(
+          `Monarch authentication failed: ${err.message}. Local API token preserved.`,
+        );
+        return;
+      }
+      setCategoriesError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === categoriesSeq) {
+        setCategoriesLoading(false);
+      }
+    }
+  }
+
+  function handleStartEdit(entry: CacheEntryResponse) {
+    setEditingKey(entry.cache_key);
+    setEditCategoryId(entry.category_id);
+    setCacheError(null);
+    setCacheNotice(null);
+    void ensureEligibleCategories();
+  }
+
+  async function handleSaveOverride(entry: CacheEntryResponse) {
+    if (savingKey() !== null || bulkBusy() || deletingKey() !== null) {
+      return;
+    }
+    const catId = editCategoryId().trim();
+    const cats = eligibleCategories() ?? [];
+    const selected = cats.find((c) => c.id === catId);
+    if (!catId || !selected) {
+      setCacheError("Select a Monarch category before saving.");
+      return;
+    }
+    setSavingKey(entry.cache_key);
+    setCacheError(null);
+    setCacheNotice(null);
+    try {
+      const res = await upsertCacheOverride({
+        cache_key: entry.cache_key,
+        item_name: entry.item_name,
+        category_id: selected.id,
+        category_name: selected.name,
+      });
+      if (disposed) {
+        return;
+      }
+      setEditingKey(null);
+      markSuggestionsDirty();
+      setNotice(
+        `Saved user override for "${res.entry.item_name}" → ${res.entry.category_name}.`,
+        true,
+      );
+      void fetchCache(appliedQuery(), appliedLimit(), appliedSource(), appliedNeedsReview());
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setEditingKey(null);
+        setCacheUnavailableState(err.message);
+        return;
+      }
+      setCacheError(formatErrorMessage(err));
+    } finally {
+      if (!disposed) {
+        setSavingKey(null);
       }
     }
   }
@@ -327,10 +462,11 @@ export function CacheView() {
   }
 
   onSettled(() => {
-    void fetchCache("", DEFAULT_CACHE_LIMIT);
+    void fetchCache("", DEFAULT_CACHE_LIMIT, "", false);
     return () => {
       disposed = true;
       listController?.abort();
+      categoriesController?.abort();
       // Aborting an in-flight apply on unmount cannot roll back proposals already committed.
       learnController?.abort();
       suggestController?.abort();
@@ -340,7 +476,7 @@ export function CacheView() {
   function selectTab(tab: CacheTabId) {
     setActiveTab(tab);
     if (tab === "explorer" && cacheDirty) {
-      void fetchCache(appliedQuery(), appliedLimit());
+      void fetchCache(appliedQuery(), appliedLimit(), appliedSource(), appliedNeedsReview());
     }
     if (tab === "rules" && suggestDirty && !suggestLoading()) {
       const parsed = parseSuggestDrafts();
@@ -388,10 +524,28 @@ export function CacheView() {
       return;
     }
     const query = searchDraft().trim();
+    const src = sourceFilter();
+    const review = needsReviewOnly();
     setAppliedQuery(query);
+    setAppliedSource(src);
+    setAppliedNeedsReview(review);
     setAppliedLimit(parsedLimit.value);
     setCacheNotice(null);
-    void fetchCache(query, parsedLimit.value);
+    void fetchCache(query, parsedLimit.value, src, review);
+  }
+
+  function handleExplorerFilterChange(nextSource: string, nextNeedsReview: boolean) {
+    setSourceFilter(nextSource);
+    setNeedsReviewOnly(nextNeedsReview);
+    const parsedLimit = parseBoundedInt(limitDraft(), 1, MAX_CACHE_LIMIT, "Limit");
+    const limit = parsedLimit.ok ? parsedLimit.value : appliedLimit();
+    const query = searchDraft().trim();
+    setAppliedQuery(query);
+    setAppliedSource(nextSource);
+    setAppliedNeedsReview(nextNeedsReview);
+    setAppliedLimit(limit);
+    setCacheNotice(null);
+    void fetchCache(query, limit, nextSource, nextNeedsReview);
   }
 
   async function handleDeleteKey(key: string) {
@@ -741,6 +895,32 @@ export function CacheView() {
                 onInput={(e) => setSearchDraft(e.currentTarget.value)}
               />
             </div>
+            <div class="field">
+              <label for="cache-source-select">Source</label>
+              <select
+                id="cache-source-select"
+                class="select"
+                value={sourceFilter()}
+                onChange={(e) =>
+                  handleExplorerFilterChange(e.currentTarget.value, needsReviewOnly())
+                }
+              >
+                <For each={SOURCE_OPTIONS}>
+                  {(opt) => <option value={opt.value}>{opt.label}</option>}
+                </For>
+              </select>
+            </div>
+            <label class="cache-checkbox" for="cache-needs-review-checkbox">
+              <input
+                id="cache-needs-review-checkbox"
+                type="checkbox"
+                checked={needsReviewOnly()}
+                onChange={(e) =>
+                  handleExplorerFilterChange(sourceFilter(), e.currentTarget.checked)
+                }
+              />
+              Needs review only
+            </label>
             <div class="field cache-field-narrow">
               <label for="cache-limit-input">Limit</label>
               <input
@@ -874,6 +1054,22 @@ export function CacheView() {
             )}
           </Show>
 
+          <Show when={categoriesError()}>
+            {(msg) => (
+              <div role="alert" class="error-banner error-panel">
+                <p>Could not load Monarch categories: {msg()}</p>
+                <button
+                  type="button"
+                  class="btn-secondary cache-btn-compact"
+                  disabled={categoriesLoading()}
+                  onClick={() => void ensureEligibleCategories()}
+                >
+                  Retry categories
+                </button>
+              </div>
+            )}
+          </Show>
+
           <Show when={cacheLoading() && !cacheData()}>
             <p class="loading-state">Loading cache entries…</p>
           </Show>
@@ -926,7 +1122,37 @@ export function CacheView() {
                                   <code class="cache-key-code">{entry.cache_key}</code>
                                 </div>
                               </td>
-                              <td>{entry.category_name || entry.category_id || "—"}</td>
+                              <td>
+                                <Show
+                                  when={editingKey() === entry.cache_key}
+                                  fallback={entry.category_name || entry.category_id || "—"}
+                                >
+                                  <Show
+                                    when={!categoriesLoading()}
+                                    fallback={<span class="meta-label">Loading categories…</span>}
+                                  >
+                                    <Show
+                                      when={(eligibleCategories()?.length ?? 0) > 0}
+                                      fallback={
+                                        <span class="meta-label">Categories unavailable</span>
+                                      }
+                                    >
+                                      <select
+                                        class="select cache-edit-select"
+                                        aria-label={`Category for ${entry.cache_key}`}
+                                        value={editCategoryId()}
+                                        disabled={savingKey() === entry.cache_key}
+                                        onChange={(e) => setEditCategoryId(e.currentTarget.value)}
+                                      >
+                                        <option value="">Select category…</option>
+                                        <For each={eligibleCategories() ?? []}>
+                                          {(cat) => <option value={cat.id}>{cat.name}</option>}
+                                        </For>
+                                      </select>
+                                    </Show>
+                                  </Show>
+                                </Show>
+                              </td>
                               <td>
                                 <span class={["badge", sourceBadgeClass(entry)]}>
                                   {entry.source}
@@ -946,15 +1172,62 @@ export function CacheView() {
                               <td class="num tabular">{entry.hit_count}</td>
                               <td>{entry.model || "—"}</td>
                               <td>
-                                <button
-                                  type="button"
-                                  class="btn-danger cache-btn-compact"
-                                  aria-label={`Delete ${entry.cache_key}`}
-                                  disabled={deletingKey() !== null || bulkBusy()}
-                                  onClick={() => void handleDeleteKey(entry.cache_key)}
-                                >
-                                  {deletingKey() === entry.cache_key ? "Deleting…" : "Delete"}
-                                </button>
+                                <div class="cache-row-actions">
+                                  <Show
+                                    when={editingKey() === entry.cache_key}
+                                    fallback={
+                                      <button
+                                        type="button"
+                                        class="btn-secondary cache-btn-compact"
+                                        aria-label={`Edit ${entry.cache_key}`}
+                                        disabled={
+                                          deletingKey() !== null ||
+                                          bulkBusy() ||
+                                          savingKey() !== null
+                                        }
+                                        onClick={() => handleStartEdit(entry)}
+                                      >
+                                        Edit
+                                      </button>
+                                    }
+                                  >
+                                    <button
+                                      type="button"
+                                      class="btn-primary cache-btn-compact"
+                                      aria-label={`Save ${entry.cache_key}`}
+                                      disabled={
+                                        savingKey() !== null ||
+                                        categoriesLoading() ||
+                                        !editCategoryId().trim() ||
+                                        !(eligibleCategories() ?? []).some(
+                                          (c) => c.id === editCategoryId().trim(),
+                                        )
+                                      }
+                                      onClick={() => void handleSaveOverride(entry)}
+                                    >
+                                      {savingKey() === entry.cache_key ? "Saving…" : "Save"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary cache-btn-compact"
+                                      disabled={savingKey() === entry.cache_key}
+                                      onClick={() => setEditingKey(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </Show>
+                                  <button
+                                    type="button"
+                                    class="btn-danger cache-btn-compact"
+                                    aria-label={`Delete ${entry.cache_key}`}
+                                    disabled={
+                                      deletingKey() !== null || bulkBusy() || savingKey() !== null
+                                    }
+                                    onClick={() => void handleDeleteKey(entry.cache_key)}
+                                  >
+                                    {deletingKey() === entry.cache_key ? "Deleting…" : "Delete"}
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           )}

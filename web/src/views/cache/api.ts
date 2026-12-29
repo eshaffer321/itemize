@@ -1,15 +1,20 @@
-import { deleteJSON, getJSON, postJSON } from "../../api";
+import { deleteJSON, getJSON, postJSON, putJSON } from "../../api";
 import type {
   CacheClearResponse,
   CacheDeleteResponse,
   CacheListResponse,
   CacheSuggestRulesResponse,
+  CacheUpsertRequest,
+  CacheUpsertResponse,
+  CategoryListResponse,
   LearnRequest,
   LearnResponse,
 } from "../../types.generated";
 
 export interface CacheListParams {
   q?: string;
+  source?: string;
+  needs_review?: boolean;
   limit?: number;
 }
 
@@ -27,12 +32,33 @@ export function listCache(
   if (query) {
     search.set("q", query);
   }
+  const source = params.source?.trim();
+  if (source) {
+    search.set("source", source);
+  }
+  if (params.needs_review !== undefined) {
+    search.set("needs_review", String(params.needs_review));
+  }
   if (params.limit !== undefined) {
     search.set("limit", String(params.limit));
   }
   const qs = search.toString();
   const path = qs ? `/api/cache?${qs}` : "/api/cache";
   return getJSON<CacheListResponse>(path, signal ? { signal } : undefined);
+}
+
+export function upsertCacheOverride(
+  req: CacheUpsertRequest,
+  opts?: { signal?: AbortSignal },
+): Promise<CacheUpsertResponse> {
+  return putJSON<CacheUpsertResponse>("/api/cache", req, opts);
+}
+
+export function listEligibleCategories(signal?: AbortSignal): Promise<CategoryListResponse> {
+  return getJSON<CategoryListResponse>(
+    "/api/categories?eligible=true",
+    signal ? { signal } : undefined,
+  );
 }
 
 export function deleteCacheKey(key: string): Promise<CacheDeleteResponse> {

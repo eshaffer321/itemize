@@ -26,6 +26,7 @@ export interface SourceCounts {
  * shared by CLI JSON output and HTTP API responses.
  */
 export interface FormattedItemReport {
+  item_index?: number /* int */;
   name: string;
   price: number /* float64 */;
   quantity: number /* int */;

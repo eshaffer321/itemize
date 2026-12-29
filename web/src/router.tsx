@@ -12,14 +12,24 @@ function readLocationPathname(): string {
   return normalizePathname(window.location.pathname);
 }
 
+function readLocationSearch(): string {
+  return window.location.search;
+}
+
 const [currentPathname, setCurrentPathname] = createSignal(readLocationPathname());
+const [currentSearch, setCurrentSearch] = createSignal(readLocationSearch());
 
 window.addEventListener("popstate", () => {
   setCurrentPathname(readLocationPathname());
+  setCurrentSearch(readLocationSearch());
 });
 
 export function pathname(): string {
   return currentPathname();
+}
+
+export function locationSearch(): string {
+  return currentSearch();
 }
 
 export function navigate(path: string, opts?: { replace?: boolean }): void {
@@ -35,6 +45,7 @@ export function navigate(path: string, opts?: { replace?: boolean }): void {
     window.history.pushState(null, "", next);
   }
   setCurrentPathname(normalizePathname(url.pathname));
+  setCurrentSearch(url.search);
 }
 
 export function matchRoute(pattern: string, path: string): Record<string, string> | null {

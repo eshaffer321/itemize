@@ -1636,6 +1636,292 @@ describe("CacheView", () => {
       "true",
     );
   });
+
+  it("filters cache explorer by source and needs_review without calling categories on mount", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === "/api/cache?limit=200") {
+        return jsonResponse(sampleCacheList);
+      }
+      if (url === "/api/cache?source=llm&limit=200") {
+        return jsonResponse({
+          count: 1,
+          query: "",
+          entries: [sampleCacheList.entries[2]],
+        });
+      }
+      if (url === "/api/cache?source=llm&needs_review=true&limit=200") {
+        return jsonResponse({
+          count: 1,
+          query: "",
+          entries: [sampleCacheList.entries[2]],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+    expect(requestedUrls).toEqual(["/api/cache?limit=200"]);
+
+    const sourceSelect = container.querySelector<HTMLSelectElement>("#cache-source-select");
+    expect(sourceSelect).not.toBeNull();
+    (sourceSelect as HTMLSelectElement).value = "llm";
+    sourceSelect?.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Mystery Gadget");
+      expect(container.textContent).not.toContain("2% Milk 1/2 Gal");
+    });
+
+    const reviewCheckbox = container.querySelector<HTMLInputElement>(
+      "#cache-needs-review-checkbox",
+    );
+    expect(reviewCheckbox).not.toBeNull();
+    (reviewCheckbox as HTMLInputElement).checked = true;
+    reviewCheckbox?.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      expect(requestedUrls).toContain("/api/cache?source=llm&needs_review=true&limit=200");
+    });
+    expect(requestedUrls.some((u) => u.startsWith("/api/categories"))).toBe(false);
+  });
+
+  it("lazily fetches eligible categories on Edit, saves PUT /api/cache override, refreshes list, and invalidates suggestions", async () => {
+    let categoriesCalls = 0;
+    let suggestCalls = 0;
+    let overridden = false;
+    let putPayload: unknown;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        if (!overridden) {
+          return jsonResponse(sampleCacheList);
+        }
+        return jsonResponse({
+          ...sampleCacheList,
+          entries: sampleCacheList.entries.map((entry) =>
+            entry.cache_key === "mystery gadget"
+              ? {
+                  ...entry,
+                  category_id: "cat-groc",
+                  category_name: "Groceries",
+                  source: "user",
+                  confidence: 1,
+                  needs_review: false,
+                }
+              : entry,
+          ),
+        });
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        return jsonResponse(sampleSuggestions);
+      }
+      if (method === "GET" && url === "/api/categories?eligible=true") {
+        categoriesCalls += 1;
+        return jsonResponse({
+          count: 2,
+          categories: [
+            { id: "cat-groc", name: "Groceries", eligible: true },
+            { id: "cat-misc", name: "Shopping", eligible: true },
+          ],
+        });
+      }
+      if (method === "PUT" && url === "/api/cache") {
+        overridden = true;
+        putPayload = JSON.parse(String(init?.body ?? "{}"));
+        return jsonResponse({
+          entry: {
+            ...sampleCacheList.entries[2],
+            category_id: "cat-groc",
+            category_name: "Groceries",
+            source: "user",
+            confidence: 1,
+            needs_review: false,
+          },
+        });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Mystery Gadget");
+    });
+    expect(categoriesCalls).toBe(0);
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(1);
+    });
+    openTab(container, "Cache Explorer");
+
+    container.querySelector<HTMLButtonElement>('button[aria-label="Edit mystery gadget"]')?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(categoriesCalls).toBe(1);
+      expect(
+        container.querySelector<HTMLSelectElement>(
+          'select[aria-label="Category for mystery gadget"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    const catSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Category for mystery gadget"]',
+    ) as HTMLSelectElement;
+    catSelect.value = "cat-groc";
+    catSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    container.querySelector<HTMLButtonElement>('button[aria-label="Save mystery gadget"]')?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain(
+        'Saved user override for "Mystery Gadget" → Groceries.',
+      );
+      const tbodyText = container.querySelector("tbody")?.textContent ?? "";
+      expect(tbodyText).not.toContain("Needs review");
+      expect(tbodyText).toContain("Mystery Gadget");
+      expect(tbodyText).toContain("Groceries");
+    });
+    expect(putPayload).toEqual({
+      cache_key: "mystery gadget",
+      item_name: "Mystery Gadget",
+      category_id: "cat-groc",
+      category_name: "Groceries",
+    });
+
+    // Opening Rule Suggestions again refetches because PUT /api/cache invalidated it.
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(2);
+    });
+  });
+
+  it("handles 502 category auth failure with retry, 503 storage unavailable, and 401 on PUT /api/cache", async () => {
+    setStoredToken("cache-override-token");
+    let catAttempt = 0;
+    let putMode: "503" | "401" = "503";
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return jsonResponse(sampleCacheList);
+      }
+      if (method === "GET" && url === "/api/categories?eligible=true") {
+        catAttempt += 1;
+        if (catAttempt === 1) {
+          return jsonResponse(
+            { code: ErrCodeMonarchAuthFailed, message: "Monarch login expired" },
+            502,
+          );
+        }
+        return jsonResponse({
+          count: 2,
+          categories: [
+            { id: "cat-groc", name: "Groceries", eligible: true },
+            { id: "cat-misc", name: "Shopping", eligible: true },
+          ],
+        });
+      }
+      if (method === "PUT" && url === "/api/cache") {
+        if (putMode === "503") {
+          return jsonResponse(
+            { code: ErrCodeServiceUnavailable, message: "storage unavailable" },
+            503,
+          );
+        }
+        return jsonResponse({ code: ErrCodeUnauthorized, message: "token expired" }, 401);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Mystery Gadget");
+    });
+
+    container.querySelector<HTMLButtonElement>('button[aria-label="Edit mystery gadget"]')?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch authentication failed: Monarch login expired. Local API token preserved.",
+      );
+    });
+    expect(getStoredToken()).toBe("cache-override-token");
+
+    findButton(container, "Retry categories")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        container.querySelector<HTMLSelectElement>(
+          'select[aria-label="Category for mystery gadget"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    const catSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Category for mystery gadget"]',
+    ) as HTMLSelectElement;
+    catSelect.value = "cat-groc";
+    catSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    // 503 clears stale cache rows and preserves local API token.
+    container.querySelector<HTMLButtonElement>('button[aria-label="Save mystery gadget"]')?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Cache unavailable: storage unavailable");
+    });
+    expect(container.textContent).not.toContain("Mystery Gadget");
+    expect(getStoredToken()).toBe("cache-override-token");
+
+    // Reload rows, edit again, and verify 401 clears stored token and opens TokenPrompt.
+    putMode = "401";
+    findButton(container, "Search")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Mystery Gadget");
+    });
+
+    container.querySelector<HTMLButtonElement>('button[aria-label="Edit mystery gadget"]')?.click();
+    flush();
+    const catSelect2 = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="Category for mystery gadget"]',
+    ) as HTMLSelectElement;
+    catSelect2.value = "cat-groc";
+    catSelect2.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    container.querySelector<HTMLButtonElement>('button[aria-label="Save mystery gadget"]')?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(container.querySelector("#token-prompt-heading")?.textContent).toBe(
+        "API token required",
+      );
+    });
+    expect(getStoredToken()).toBeNull();
+  });
 });
 
 describe("yaml escaping", () => {
