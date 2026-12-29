@@ -1,5 +1,8 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
+import spotLedgerBalanced from "./assets/spot-ledger-balanced.webp";
+import { EmptyLedgerState } from "./components/EmptyLedgerState";
+import { ProviderMark } from "./components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "./components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "./format";
 import { Link } from "./router";
@@ -212,7 +215,10 @@ export function HealthView() {
               </dd>
             </div>
             <div class="readiness-item">
-              <dt>Monarch</dt>
+              <dt class="readiness-label">
+                <ProviderMark provider="monarch" size="sm" />
+                <span>Monarch</span>
+              </dt>
               <dd>
                 <StatusBadge tone={status().subsystems.monarch_configured ? "ok" : "warn"}>
                   {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
@@ -275,6 +281,29 @@ export function HealthView() {
               </dd>
             </div>
           </dl>
+          <Show
+            when={
+              status().counts.pending === 0 &&
+              status().counts.provisional === 0 &&
+              status().counts.failed === 0 &&
+              status().counts.unmatched_open === 0 &&
+              status().counts.unmatched_stale === 0
+            }
+          >
+            <div class="health-all-clear">
+              <img
+                class="health-all-clear-art"
+                src={spotLedgerBalanced}
+                alt=""
+                width={88}
+                height={55}
+                decoding="async"
+              />
+              <p class="health-all-clear-text">
+                Ledger balanced — zero pending, failed, or unmatched orders.
+              </p>
+            </div>
+          </Show>
         </section>
       </div>
 
@@ -314,7 +343,12 @@ export function HealthView() {
                           {order.order_id}
                         </Link>
                       </td>
-                      <td class="nowrap">{order.provider}</td>
+                      <td class="nowrap">
+                        <span class="provider-cell">
+                          <ProviderMark provider={order.provider} size="sm" />
+                          <span>{order.provider}</span>
+                        </span>
+                      </td>
                       <td class="nowrap">
                         <StatusBadge tone={badgeClassToTone(orderStatusClass(order.status))}>
                           {order.status}
@@ -440,7 +474,7 @@ export function HealthView() {
         </div>
         <Show
           when={status().last_runs.length > 0}
-          fallback={<p class="empty-state">No sync runs recorded yet.</p>}
+          fallback={<EmptyLedgerState compact message="No sync runs recorded yet." />}
         >
           <div class="table-wrap">
             <table class="runs-table">
@@ -469,7 +503,8 @@ export function HealthView() {
                     <tr>
                       <td class="nowrap">
                         <span class="provider-cell">
-                          {run.provider}
+                          <ProviderMark provider={run.provider} size="sm" />
+                          <span>{run.provider}</span>
                           <Show when={run.dry_run}>
                             <StatusBadge tone="muted">dry-run</StatusBadge>
                           </Show>

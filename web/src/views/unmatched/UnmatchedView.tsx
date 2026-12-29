@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
@@ -675,7 +677,10 @@ export function UnmatchedView() {
                   <For each={data().suggested_retries}>
                     {(retry) => (
                       <li class="unmatched-retry-item">
-                        <span class="unmatched-retry-target">{retryTargetLabel(retry)}</span>
+                        <span class="provider-cell unmatched-retry-target">
+                          <ProviderMark provider={retry.provider} size="sm" />
+                          <span>{retryTargetLabel(retry)}</span>
+                        </span>
                         <Show
                           when={hasSyncRoute()}
                           fallback={
@@ -781,7 +786,12 @@ export function UnmatchedView() {
 
             <Show
               when={data().orders.length > 0}
-              fallback={<p class="empty-state">No unmatched orders match the current filters.</p>}
+              fallback={
+                <EmptyLedgerState
+                  title="All orders matched"
+                  message="No unmatched orders match the current filters."
+                />
+              }
             >
               <ul
                 class={["unmatched-list", { "unmatched-list-refreshing": refreshing() }]}
@@ -811,7 +821,10 @@ export function UnmatchedView() {
                             {orderStatusLabel(order.status)}
                           </StatusBadge>
                           <code class="unmatched-order-id">{order.order_id}</code>
-                          <span class="unmatched-target">{order.target || order.provider}</span>
+                          <span class="provider-cell unmatched-target">
+                            <ProviderMark provider={order.target || order.provider} size="sm" />
+                            <span>{order.target || order.provider}</span>
+                          </span>
                           <span class="unmatched-amount tabular">
                             {formatCurrency(order.order_total)}
                           </span>

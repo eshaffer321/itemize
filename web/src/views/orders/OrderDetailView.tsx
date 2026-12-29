@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
@@ -521,6 +522,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
           <>
             <header class="detail-header">
               <div class="detail-title-row">
+                <ProviderMark provider={o().provider} size="lg" />
                 <h2 class="mono">{o().order_id}</h2>
                 <StatusBadge tone="muted" showIcon={false}>
                   {o().provider}

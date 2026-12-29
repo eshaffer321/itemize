@@ -271,8 +271,13 @@ describe("TransactionsView", () => {
     expect(container.textContent).toContain("Split");
     expect(container.textContent).toContain("Review");
     expect(container.textContent).toContain("Pending");
-    // Must never embed external account logo URLs (CSP).
-    expect(container.querySelector("img")).toBeNull();
+    // Must never embed external account logo URLs or data: URIs (CSP).
+    expect(container.querySelector(".txn-table img")).toBeNull();
+    for (const img of Array.from(container.querySelectorAll("img"))) {
+      const src = img.getAttribute("src") ?? "";
+      expect(src).not.toMatch(/^(?:https?:|\/\/|data:)/i);
+      expect(src).not.toContain("cdn.example.invalid");
+    }
     // Must never fetch categories until the Categories tab is selected.
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith("/api/transactions?days_back=30&limit=50&offset=0", {

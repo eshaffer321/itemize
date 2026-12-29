@@ -1,5 +1,7 @@
 import { createEffect, createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link, locationSearch, navigate } from "../../router";
@@ -706,13 +708,13 @@ export function OrdersView() {
               <Show
                 when={data().orders.length > 0}
                 fallback={
-                  <div class="card">
-                    <p class="empty-state">
-                      {hasActiveFilters()
+                  <EmptyLedgerState
+                    message={
+                      hasActiveFilters()
                         ? "No orders match the current filters."
-                        : "No orders have been processed yet."}
-                    </p>
-                  </div>
+                        : "No orders have been processed yet."
+                    }
+                  />
                 }
               >
                 <div class="table-wrap" aria-busy={ordersLoading() ? "true" : "false"}>
@@ -746,7 +748,10 @@ export function OrdersView() {
                             </td>
                             <td class="orders-cell-nowrap">
                               <span class="cell-badges">
-                                <span>{order.provider}</span>
+                                <span class="provider-cell">
+                                  <ProviderMark provider={order.provider} size="sm" />
+                                  <span>{order.provider}</span>
+                                </span>
                                 <Show when={order.dry_run}>
                                   <StatusBadge tone="muted">dry-run</StatusBadge>
                                 </Show>
@@ -929,7 +934,12 @@ export function OrdersView() {
                             <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
                             <td class="num tabular">{formatCurrency(item.item_price)}</td>
                             <td>{item.category || "—"}</td>
-                            <td class="orders-cell-nowrap">{item.provider}</td>
+                            <td class="orders-cell-nowrap">
+                              <span class="provider-cell">
+                                <ProviderMark provider={item.provider} size="sm" />
+                                <span>{item.provider}</span>
+                              </span>
+                            </td>
                             <td class="tabular orders-cell-nowrap">{item.order_date}</td>
                             <td class="orders-cell-nowrap">
                               <Link href={orderHref(item.order_id)} class="order-link mono">

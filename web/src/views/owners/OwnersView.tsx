@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import {
   ErrCodeMonarchAuthFailed,
@@ -469,9 +470,12 @@ export function OwnersView() {
                         return (
                           <tr>
                             <td>
-                              <div class="owner-target-cell">
-                                <span class="owner-display-name">{row.display_name}</span>
-                                <code class="owner-target-key">{row.target}</code>
+                              <div class="owner-target-row">
+                                <ProviderMark provider={row.target} size="md" />
+                                <div class="owner-target-cell">
+                                  <span class="owner-display-name">{row.display_name}</span>
+                                  <code class="owner-target-key">{row.target}</code>
+                                </div>
                               </div>
                             </td>
                             <td>
