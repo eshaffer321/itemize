@@ -613,6 +613,7 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 		r.Get("/sync", syncHandler.ListAllSyncs)
 		r.Get("/sync/active", syncHandler.ListActiveSyncs)
 		r.Get("/sync/{jobId}", syncHandler.GetSyncStatus)
+		r.Post("/sync/{jobId}/apply", syncHandler.ApplySync)
 		r.Delete("/sync/{jobId}", syncHandler.CancelSync)
 	}
 }

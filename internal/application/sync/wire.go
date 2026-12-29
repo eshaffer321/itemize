@@ -19,6 +19,7 @@ type SourceCounts struct {
 // FormattedItemReport is the JSON wire representation of one categorized item
 // shared by CLI JSON output and HTTP API responses.
 type FormattedItemReport struct {
+	ItemIndex         *int    `json:"item_index,omitempty"`
 	Name              string  `json:"name"`
 	Price             float64 `json:"price"`
 	Quantity          int     `json:"quantity"`

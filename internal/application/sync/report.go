@@ -81,7 +81,13 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 	for _, sp := range r.Splits {
 		items := make([]FormattedItemReport, 0, len(sp.Items))
 		for _, it := range sp.Items {
+			var itemIdx *int
+			if it.ItemIndex != nil {
+				idx := *it.ItemIndex
+				itemIdx = &idx
+			}
 			items = append(items, FormattedItemReport{
+				ItemIndex:         itemIdx,
 				Name:              it.Name,
 				Price:             it.Price,
 				Quantity:          it.Quantity,
@@ -152,6 +158,7 @@ func FormatOrderReports(reports []OrderReport, defaultThreshold float64, formatR
 
 // ItemReport captures one categorized item for CLI rendering.
 type ItemReport struct {
+	ItemIndex         *int
 	Name              string
 	Price             float64
 	Quantity          int
@@ -467,11 +474,13 @@ func buildSplitReports(
 	allItems := make([]ItemReport, 0, len(items))
 
 	for i, item := range items {
+		idx := i
 		ir := ItemReport{
-			Name:     item.Name,
-			Price:    item.Price,
-			Quantity: item.Quantity,
-			SKU:      item.SKU,
+			ItemIndex: &idx,
+			Name:      item.Name,
+			Price:     item.Price,
+			Quantity:  item.Quantity,
+			SKU:       item.SKU,
 		}
 		if ir.Quantity <= 0 {
 			ir.Quantity = 1

@@ -13,6 +13,7 @@ import (
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	costcoprovider "github.com/eshaffer321/itemize/internal/adapters/providers/costco"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -146,6 +147,7 @@ type TargetRunConfig struct {
 	Config         *config.Config
 	OwnerResolver  func(provider, account string, distinctLegacy bool) string // Optional; falls back to Config.ResolveTargetOwner when nil
 	Clients        *clients.Clients
+	Categorizer    splitter.Categorizer // Optional override (e.g. staged dry-run replay without LLM calls)
 	Storage        storage.Repository
 	Logger         *slog.Logger
 	Account        string // Account label passed to Options.Account
@@ -201,7 +203,7 @@ func RunTargetOrchestration(
 		rc.ConfigureOpts(&opts)
 	}
 
-	orchestrator := NewOrchestrator(provider, rc.Clients, rc.Storage, rc.Logger)
+	orchestrator := newOrchestratorWithCategorizer(provider, rc.Clients, rc.Storage, rc.Logger, rc.Categorizer)
 	return orchestrator.Run(ctx, opts)
 }
 

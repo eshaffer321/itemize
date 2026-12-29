@@ -661,6 +661,9 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		result.NonOrderErrors = append(result.NonOrderErrors, returnsErr)
 		o.logger.Error("Amazon return ledger unavailable; continuing with order sync", "error", returnsErr)
 	}
+	if opts.OnOrdersFetched != nil {
+		opts.OnOrdersFetched(orders, amazonReturns)
+	}
 
 	// 5. Process orders
 	claims, err := o.prepareClaims(ctx, orders, providerTransactions, opts)

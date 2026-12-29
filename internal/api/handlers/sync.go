@@ -128,6 +128,85 @@ func (h *SyncHandler) writeStartSyncError(w http.ResponseWriter, err error) {
 	}
 }
 
+// ApplySync handles POST /api/sync/{jobId}/apply - commits a staged dry-run
+// sync proposal with optional per-item category overrides to Monarch.
+func (h *SyncHandler) ApplySync(w http.ResponseWriter, r *http.Request) {
+	jobID := strings.TrimSpace(chi.URLParam(r, "jobId"))
+	if jobID == "" {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("job ID is required"))
+		return
+	}
+
+	var req dto.ApplySyncProposalRequest
+	if !h.DecodeJSONBody(w, r, maxSyncRequestBytes, false, &req) {
+		return
+	}
+
+	saveOverrides := true
+	if req.SaveOverrides != nil {
+		saveOverrides = *req.SaveOverrides
+	}
+
+	overrides := make([]appsync.ItemOverrideInput, 0, len(req.Overrides))
+	for _, ov := range req.Overrides {
+		overrides = append(overrides, appsync.ItemOverrideInput{
+			OrderID:      ov.OrderID,
+			ItemName:     ov.ItemName,
+			ItemIndex:    ov.ItemIndex,
+			CategoryID:   ov.CategoryID,
+			CategoryName: ov.CategoryName,
+		})
+	}
+
+	res, err := h.syncService.ApplyStagedProposal(r.Context(), jobID, service.ApplyProposalRequest{
+		ProposalHash:  req.ProposalHash,
+		Confirm:       req.Confirm,
+		SaveOverrides: saveOverrides,
+		Overrides:     overrides,
+	})
+	if err != nil {
+		h.writeApplySyncError(w, err)
+		return
+	}
+
+	h.WriteJSON(w, http.StatusAccepted, dto.ApplySyncProposalResponse{
+		JobID:        res.JobID,
+		SourceJobID:  res.SourceJobID,
+		Provider:     res.Provider,
+		Account:      res.Account,
+		Status:       string(res.Status),
+		ProposalHash: res.ProposalHash,
+	})
+}
+
+func (h *SyncHandler) writeApplySyncError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrJobNotFound):
+		h.WriteError(w, http.StatusNotFound, dto.NotFoundError("sync job"))
+	case errors.Is(err, service.ErrInvalidApplyRequest), errors.Is(err, service.ErrInvalidSyncRequest):
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrProposalNotStaged):
+		h.WriteError(w, http.StatusConflict, dto.NewAPIError(dto.ErrCodeProposalNotStaged, httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrProposalExpired):
+		h.WriteError(w, http.StatusConflict, dto.NewAPIError(dto.ErrCodeProposalExpired, httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrProposalAlreadyApplied):
+		h.WriteError(w, http.StatusConflict, dto.NewAPIError(dto.ErrCodeProposalAlreadyApplied, httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrProposalStale):
+		h.WriteError(w, http.StatusConflict, dto.NewAPIError(dto.ErrCodeProposalStale, httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrSyncAlreadyRunning):
+		h.WriteError(w, http.StatusConflict, dto.APIError{
+			Code:    "sync_conflict",
+			Message: httpsec.SanitizeDiagnosticText(err.Error()),
+		})
+	case errors.Is(err, service.ErrSyncNotConfigured):
+		h.WriteError(w, http.StatusServiceUnavailable, dto.NotConfiguredError(httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrServiceShuttingDown):
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError(err.Error()))
+	default:
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+	}
+}
+
 // GetSyncStatus handles GET /api/sync/{jobId} - gets sync job status.
 func (h *SyncHandler) GetSyncStatus(w http.ResponseWriter, r *http.Request) {
 	jobID := chi.URLParam(r, "jobId")
@@ -213,13 +292,14 @@ func (h *SyncHandler) CancelSync(w http.ResponseWriter, r *http.Request) {
 // toSyncJobResponse converts a service model to an API response.
 func toSyncJobResponse(job *service.SyncJob) dto.SyncJobResponse {
 	response := dto.SyncJobResponse{
-		JobID:     job.ID,
-		Provider:  job.Provider,
-		Account:   job.Account,
-		Status:    string(job.Status),
-		DryRun:    job.Request.DryRun,
-		StartedAt: job.StartedAt.Format(time.RFC3339),
-		Progress:  toProgressResponse(job.Progress),
+		JobID:       job.ID,
+		Provider:    job.Provider,
+		Account:     job.Account,
+		SourceJobID: job.SourceJobID,
+		Status:      string(job.Status),
+		DryRun:      job.Request.DryRun,
+		StartedAt:   job.StartedAt.Format(time.RFC3339),
+		Progress:    toProgressResponse(job.Progress),
 	}
 
 	if job.CompletedAt != nil {
@@ -229,6 +309,7 @@ func toSyncJobResponse(job *service.SyncJob) dto.SyncJobResponse {
 
 	response.Result = toSyncResultResponse(job.Result)
 	response.MultiResult = toMultiSyncResultResponse(job.MultiResult)
+	response.StagedProposal = toStagedProposalResponse(job.StagedProposal)
 
 	if job.Error != nil {
 		errMsg := httpsec.SanitizeDiagnosticText(job.Error.Error())
@@ -236,6 +317,25 @@ func toSyncJobResponse(job *service.SyncJob) dto.SyncJobResponse {
 	}
 
 	return response
+}
+
+func toStagedProposalResponse(sp *service.StagedProposalSummary) *dto.StagedProposalResponse {
+	if sp == nil {
+		return nil
+	}
+	out := &dto.StagedProposalResponse{
+		ProposalHash:     sp.ProposalHash,
+		Status:           string(sp.Status),
+		ApplicableOrders: sp.ApplicableOrders,
+		StagedAt:         sp.StagedAt.UTC().Format(time.RFC3339),
+		ExpiresAt:        sp.ExpiresAt.UTC().Format(time.RFC3339),
+		AppliedJobID:     sp.AppliedJobID,
+	}
+	if sp.AppliedAt != nil {
+		t := sp.AppliedAt.UTC().Format(time.RFC3339)
+		out.AppliedAt = &t
+	}
+	return out
 }
 
 func toMultiSyncResultResponse(res *appsync.MultiRunResult) *dto.MultiSyncResultResponse {
