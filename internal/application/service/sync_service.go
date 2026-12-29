@@ -743,7 +743,7 @@ func (s *SyncService) Shutdown(ctx context.Context) error {
 	}
 
 	s.jobsMutex.Lock()
-	now := time.Now()
+	now := s.nowTime()
 	s.shuttingDown = true
 	for _, job := range s.jobs {
 		if !job.Status.isTerminal() {
@@ -1381,7 +1381,7 @@ func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Dur
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	now := time.Now()
+	now := s.nowTime()
 	marked := 0
 
 	for id, job := range s.jobs {

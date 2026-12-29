@@ -42,14 +42,14 @@ type StartSyncResponse struct {
 // SyncItemOverrideRequest overrides one item's category when applying a staged
 // dry-run sync proposal via POST /api/sync/{jobId}/apply.
 type SyncItemOverrideRequest struct {
-	OrderID      string `json:"order_id"`
-	Provider     string `json:"provider,omitempty"`
-	Account      string `json:"account,omitempty"`
-	Kind         string `json:"kind,omitempty"`
-	ItemName     string `json:"item_name"`
-	ItemIndex    *int   `json:"item_index,omitempty"`
-	CategoryID   string `json:"category_id"`
-	CategoryName string `json:"category_name,omitempty"`
+	OrderID      string  `json:"order_id"`
+	Provider     string  `json:"provider,omitempty"`
+	Account      *string `json:"account,omitempty"`
+	Kind         string  `json:"kind,omitempty"`
+	ItemName     string  `json:"item_name"`
+	ItemIndex    *int    `json:"item_index,omitempty"`
+	CategoryID   string  `json:"category_id"`
+	CategoryName string  `json:"category_name,omitempty"`
 }
 
 // ApplySyncProposalRequest is the request body for POST /api/sync/{jobId}/apply.

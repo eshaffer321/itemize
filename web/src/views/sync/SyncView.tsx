@@ -593,10 +593,10 @@ function OrderReportCard(props: {
                                             props.overrideCtx?.onStageOverride(key(), {
                                               order_id: props.report.order_id,
                                               ...(props.targetProvider
-                                                ? { provider: props.targetProvider }
-                                                : {}),
-                                              ...(props.targetAccount
-                                                ? { account: props.targetAccount }
+                                                ? {
+                                                    provider: props.targetProvider,
+                                                    account: props.targetAccount ?? "",
+                                                  }
                                                 : {}),
                                               kind: overrideKind(),
                                               item_name: item.name,
@@ -1669,7 +1669,7 @@ export function SyncView() {
       const overrides: SyncItemOverrideRequest[] = Object.values(overrideMap).map((ov) => ({
         order_id: ov.order_id,
         ...(ov.provider ? { provider: ov.provider } : {}),
-        ...(ov.account ? { account: ov.account } : {}),
+        ...(ov.account !== undefined ? { account: ov.account } : {}),
         kind: ov.kind,
         item_name: ov.item_name,
         ...(ov.item_index !== undefined ? { item_index: ov.item_index } : {}),

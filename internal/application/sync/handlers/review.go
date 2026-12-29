@@ -51,6 +51,9 @@ type ReviewRequest struct {
 	// TransactionIDs lists the sorted unique Monarch transaction IDs backing
 	// this order or refund (including every charge to be consolidated).
 	TransactionIDs []string
+	// MemberOrderIDs lists the constituent order/refund IDs for grouped reviews
+	// (e.g., each "amazon-refund:<RMAID>" inside an Amazon refund group).
+	MemberOrderIDs []string
 	Result         *splitter.SplitResult
 	Categories     []categorizer.Category
 	Kind           ReviewKind
@@ -199,6 +202,7 @@ func (r *reviewer) gate(
 	order providers.Order,
 	tx *monarch.Transaction,
 	txIDs []string,
+	memberOrderIDs []string,
 	res *splitter.SplitResult,
 	cats []categorizer.Category,
 	kind ReviewKind,
@@ -220,6 +224,7 @@ func (r *reviewer) gate(
 		Order:            order,
 		Transaction:      tx,
 		TransactionIDs:   slices.Clone(txIDs),
+		MemberOrderIDs:   slices.Clone(memberOrderIDs),
 		Result:           res,
 		Categories:       cats,
 		Kind:             kind,
@@ -359,7 +364,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if err != nil {
 		return nil, nil, err
 	}
-	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, sortedTransactionIDs(matched...), res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
+	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, sortedTransactionIDs(matched...), nil, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -405,7 +410,7 @@ func (r *reviewer) gateInPlace(
 	kind ReviewKind,
 	dryRun bool,
 ) (*splitter.SplitResult, *ReviewOutcome, *ProcessResult, error) {
-	return r.gate(ctx, splitterImpl, order, tx, sortedTransactionIDs(tx), res, cats, kind, false, 1, dryRun)
+	return r.gate(ctx, splitterImpl, order, tx, sortedTransactionIDs(tx), nil, res, cats, kind, false, 1, dryRun)
 }
 
 // IsUserSkip reports whether a result came from a user skip or quit.

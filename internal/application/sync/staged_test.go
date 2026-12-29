@@ -757,7 +757,7 @@ func TestStagedReplay_SingleAmazonRefund_WalmartMixed_AndMultiTargetOverrides(t 
 		assert.Equal(t, 1, resolved[1].EntryIdx)
 	})
 
-	t.Run("multi-target overrides scoped by provider and account avoid collisions", func(t *testing.T) {
+	t.Run("multi-target overrides scoped by provider and account avoid collisions including unnamed default account", func(t *testing.T) {
 		mkTarget := func(account string) StagedTargetData {
 			return StagedTargetData{
 				Target: targets.Target{Provider: "amazon", Account: account},
@@ -777,9 +777,11 @@ func TestStagedReplay_SingleAmazonRefund_WalmartMixed_AndMultiTargetOverrides(t 
 		}
 
 		idx0 := 0
-		resolved, err := ValidateOverrides([]StagedTargetData{mkTarget("husband"), mkTarget("wife")}, []ItemOverrideInput{
-			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: "husband", Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_groc"},
-			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: "wife", Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_home"},
+		defaultAcct := ""
+		wifeAcct := "wife"
+		resolved, err := ValidateOverrides([]StagedTargetData{mkTarget(""), mkTarget("wife")}, []ItemOverrideInput{
+			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: &defaultAcct, Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_groc"},
+			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: &wifeAcct, Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_home"},
 		})
 		require.NoError(t, err)
 		require.Len(t, resolved, 2)
@@ -787,5 +789,60 @@ func TestStagedReplay_SingleAmazonRefund_WalmartMixed_AndMultiTargetOverrides(t 
 		assert.Equal(t, "cat_groc", resolved[0].CategoryID)
 		assert.Equal(t, 1, resolved[1].TargetIdx)
 		assert.Equal(t, "cat_home", resolved[1].CategoryID)
+
+		// Omitting Account when item_index is already provided reports target ambiguity hint.
+		_, err = ValidateOverrides([]StagedTargetData{mkTarget(""), mkTarget("wife")}, []ItemOverrideInput{
+			{OrderID: "2026-12-20|14.99", Provider: "amazon", Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_groc"},
+		})
+		require.ErrorIs(t, err, ErrInvalidOverride)
+		assert.Contains(t, err.Error(), "specify provider, account, or kind")
+	})
+
+	t.Run("refund group retains only constituent MemberOrderIDs and drops unstaged Amazon parent orders when order_id is empty", func(t *testing.T) {
+		retStaged1 := amazonprovider.ReturnRecord{OrderID: "AMZ-P1", RMAID: "RMA-S1", RefundAmount: 14.99, HasRefundTotal: true, RefundIssuedAt: &issued}
+		retStaged2 := amazonprovider.ReturnRecord{OrderID: "AMZ-P2", RMAID: "RMA-S2", RefundAmount: 14.99, HasRefundTotal: true, RefundIssuedAt: &issued}
+		retAlreadyProcessedSibling := amazonprovider.ReturnRecord{OrderID: "AMZ-P3", RMAID: "RMA-OLD", RefundAmount: 14.99, HasRefundTotal: true, RefundIssuedAt: &issued}
+		unstagedParent := stagedTestOrder{id: "AMZ-P1", date: issued, total: 14.99, providerName: "Amazon"}
+
+		rec := NewStageRecorder(targets.Target{Provider: "amazon"}, false, false, "")
+		rec.OnOrdersFetched(
+			[]providers.Order{unstagedParent},
+			[]amazonprovider.ReturnRecord{retStaged1, retStaged2, retAlreadyProcessedSibling},
+		)
+
+		groupView := stagedTestOrder{id: "refund-group-2026-12-20-$14.99", date: issued, total: 14.99, providerName: "Amazon"}
+		_, err := rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+			Order:          groupView,
+			Transaction:    &monarch.Transaction{ID: "tx-g1", Amount: 29.98},
+			TransactionIDs: []string{"tx-g1", "tx-g2"},
+			MemberOrderIDs: []string{
+				amazonprovider.NewRefundOrder(retStaged1).GetID(),
+				amazonprovider.NewRefundOrder(retStaged2).GetID(),
+			},
+			Result: &splitter.SplitResult{
+				Items: []categorizer.Item{
+					{Name: "Item 1", Price: 14.99, Quantity: 1},
+					{Name: "Item 2", Price: 14.99, Quantity: 1},
+				},
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Item 1", CategoryID: "cat_home", CategoryName: "Household"},
+					{ItemName: "Item 2", CategoryID: "cat_home", CategoryName: "Household"},
+				},
+			},
+			Categories:       eligible,
+			Kind:             handlers.ReviewKindRefund,
+			TransactionCount: 2,
+		})
+		require.NoError(t, err)
+
+		staged := rec.Finalize(&Result{
+			OrderReports: []OrderReport{
+				{OrderID: "2026-12-20|14.99", OrderDate: issued, OrderTotal: 14.99, Outcome: OutcomeRefundGroup},
+			},
+		})
+		require.NotNil(t, staged)
+		assert.Empty(t, staged.Orders, "unstaged Amazon parent orders must not leak into keptOrders on full-window syncs")
+		require.Len(t, staged.AmazonReturns, 2, "already-processed sibling return must be excluded from staged AmazonReturns")
+		assert.Equal(t, []string{"RMA-S1", "RMA-S2"}, []string{staged.AmazonReturns[0].RMAID, staged.AmazonReturns[1].RMAID})
 	})
 }

@@ -36,6 +36,7 @@ var (
 type StagedOrderEntry struct {
 	OrderID           string
 	AliasOrderIDs     []string
+	MemberOrderIDs    []string
 	Kind              handlers.ReviewKind
 	TransactionID     string
 	TransactionIDs    []string
@@ -63,10 +64,12 @@ type StagedTargetData struct {
 // ItemOverrideInput describes one user-supplied category override for a staged
 // dry-run item. Optional Provider, Account, and Kind disambiguate items when a
 // multi-target proposal or mixed purchase+refund order shares an order_id.
+// Account uses *string so an explicit empty string ("") targets the unnamed
+// default account while nil leaves account unconstrained.
 type ItemOverrideInput struct {
 	OrderID      string
 	Provider     string
-	Account      string
+	Account      *string
 	Kind         string
 	ItemName     string
 	ItemIndex    *int
@@ -142,6 +145,7 @@ func (r *StageRecorder) ReviewFunc(_ context.Context, req handlers.ReviewRequest
 	txIDs := normalizedTransactionIDs(req.TransactionIDs, req.Transaction)
 	entry := StagedOrderEntry{
 		OrderID:          req.Order.GetID(),
+		MemberOrderIDs:   slices.Clone(req.MemberOrderIDs),
 		Kind:             req.Kind,
 		TransactionIDs:   txIDs,
 		TransactionCount: req.TransactionCount,
@@ -243,8 +247,9 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 
 	keptEntries := make([]StagedOrderEntry, 0, len(r.entries))
 	entryOrderIDs := make(map[string]bool, len(r.entries))
+	keptReturnIDs := make(map[string]bool, len(r.entries))
+	fallbackGroupViewIDs := make(map[string]bool)
 	requiredOrderIDs := make(map[string]bool, len(r.entries))
-	hasRefundGroup := false
 	for _, entry := range r.entries {
 		keep := false
 		switch entry.Kind {
@@ -256,14 +261,21 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 		case handlers.ReviewKindRefund:
 			if alias, ok := groupAliases[entry.OrderID]; ok {
 				keep = true
-				hasRefundGroup = true
 				if alias != "" && alias != entry.OrderID {
 					entry.AliasOrderIDs = []string{alias}
+				}
+				if len(entry.MemberOrderIDs) > 0 {
+					for _, memberID := range entry.MemberOrderIDs {
+						keptReturnIDs[memberID] = true
+					}
+				} else {
+					fallbackGroupViewIDs[entry.OrderID] = true
 				}
 			} else if strings.HasSuffix(entry.OrderID, "#refund") {
 				parentID := strings.TrimSuffix(entry.OrderID, "#refund")
 				if matchesActionableRefund(parentID, entry.TransactionID) {
 					keep = true
+					// Walmart inline/refund-only handlers execute inside WalmartHandler.ProcessOrder(parentOrder).
 					requiredOrderIDs[parentID] = true
 					if parentID != "" && parentID != entry.OrderID {
 						entry.AliasOrderIDs = []string{parentID}
@@ -272,11 +284,9 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 			} else if parentID, ok := amazonRefundParent[entry.OrderID]; ok {
 				if matchesActionableRefund(parentID, entry.TransactionID) || matchesActionableRefund(entry.OrderID, entry.TransactionID) {
 					keep = true
-					if parentID != "" {
-						requiredOrderIDs[parentID] = true
-						if parentID != entry.OrderID {
-							entry.AliasOrderIDs = []string{parentID}
-						}
+					keptReturnIDs[entry.OrderID] = true
+					if parentID != "" && parentID != entry.OrderID {
+						entry.AliasOrderIDs = []string{parentID}
 					}
 				}
 			} else if matchesActionableRefund(entry.OrderID, entry.TransactionID) {
@@ -303,20 +313,14 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 	if len(r.amazonReturns) > 0 {
 		for _, rec := range r.amazonReturns {
 			refundID := amazonprovider.NewRefundOrder(rec).GetID()
-			if entryOrderIDs[refundID] {
+			if keptReturnIDs[refundID] {
 				keptReturns = append(keptReturns, rec)
-				if rec.OrderID != "" {
-					requiredOrderIDs[rec.OrderID] = true
-				}
 				continue
 			}
-			if hasRefundGroup && rec.RefundIssuedAt != nil {
+			if len(fallbackGroupViewIDs) > 0 && rec.RefundIssuedAt != nil {
 				viewID := fmt.Sprintf("refund-group-%s-$%.2f", rec.RefundIssuedAt.Format("2006-01-02"), rec.BankRefundAmount())
-				if entryOrderIDs[viewID] {
+				if fallbackGroupViewIDs[viewID] {
 					keptReturns = append(keptReturns, rec)
-					if rec.OrderID != "" {
-						requiredOrderIDs[rec.OrderID] = true
-					}
 				}
 			}
 		}
@@ -382,6 +386,7 @@ func ComputeProposalHash(jobID, provider, account string, force, noCache bool, s
 	}
 	type hashEntry struct {
 		OrderID          string     `json:"order_id"`
+		MemberOrderIDs   []string   `json:"member_order_ids,omitempty"`
 		Kind             string     `json:"kind"`
 		TransactionID    string     `json:"txn_id"`
 		TransactionIDs   []string   `json:"txn_ids,omitempty"`
@@ -421,6 +426,7 @@ func ComputeProposalHash(jobID, provider, account string, force, noCache bool, s
 		for _, e := range t.Entries {
 			he := hashEntry{
 				OrderID:          e.OrderID,
+				MemberOrderIDs:   slices.Clone(e.MemberOrderIDs),
 				Kind:             string(e.Kind),
 				TransactionID:    e.TransactionID,
 				TransactionIDs:   slices.Clone(e.TransactionIDs),
@@ -474,7 +480,11 @@ func ValidateOverrides(stagedTargets []StagedTargetData, overrides []ItemOverrid
 	for i, raw := range overrides {
 		orderID := strings.TrimSpace(raw.OrderID)
 		providerFilter := strings.ToLower(strings.TrimSpace(raw.Provider))
-		accountFilter := strings.TrimSpace(raw.Account)
+		hasAccountFilter := raw.Account != nil
+		accountFilter := ""
+		if hasAccountFilter {
+			accountFilter = strings.TrimSpace(*raw.Account)
+		}
 		kindFilter := strings.ToLower(strings.TrimSpace(raw.Kind))
 		itemName := strings.TrimSpace(raw.ItemName)
 		catID := strings.TrimSpace(raw.CategoryID)
@@ -506,7 +516,7 @@ func ValidateOverrides(stagedTargets []StagedTargetData, overrides []ItemOverrid
 			if providerFilter != "" && !strings.EqualFold(t.Target.Provider, providerFilter) {
 				continue
 			}
-			if accountFilter != "" && t.Target.Account != accountFilter {
+			if hasAccountFilter && t.Target.Account != accountFilter {
 				continue
 			}
 			for ei := range t.Entries {
@@ -551,7 +561,11 @@ func ValidateOverrides(stagedTargets []StagedTargetData, overrides []ItemOverrid
 			return nil, fmt.Errorf("%w: override[%d] item %q not found in staged order %q", ErrInvalidOverride, i, itemName, orderID)
 		}
 		if len(matches) > 1 {
-			return nil, fmt.Errorf("%w: override[%d] item %q is ambiguous in order %q; specify item_index", ErrInvalidOverride, i, itemName, orderID)
+			hint := "specify item_index"
+			if raw.ItemIndex != nil {
+				hint = "specify provider, account, or kind"
+			}
+			return nil, fmt.Errorf("%w: override[%d] item %q is ambiguous in order %q; %s", ErrInvalidOverride, i, itemName, orderID, hint)
 		}
 
 		m := matches[0]
