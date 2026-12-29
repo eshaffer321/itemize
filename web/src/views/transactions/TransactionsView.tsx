@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency } from "../../format";
@@ -534,7 +535,7 @@ export function TransactionsView() {
                         </p>
                       }
                     >
-                      <div class="table-wrap">
+                      <ScrollRegion label="Monarch transactions table">
                         <table class="txn-table">
                           <thead>
                             <tr>
@@ -599,7 +600,7 @@ export function TransactionsView() {
                             </For>
                           </tbody>
                         </table>
-                      </div>
+                      </ScrollRegion>
                     </Show>
 
                     <div class="pagination">
@@ -773,7 +774,7 @@ export function TransactionsView() {
                                 segments={detailSplitSegments()}
                                 label="Transaction split allocation"
                               />
-                              <div class="table-wrap">
+                              <ScrollRegion label="Transaction splits table">
                                 <table class="txn-table">
                                   <thead>
                                     <tr>
@@ -800,7 +801,7 @@ export function TransactionsView() {
                                     </For>
                                   </tbody>
                                 </table>
-                              </div>
+                              </ScrollRegion>
                             </Show>
                           </div>
                         </>
@@ -885,7 +886,7 @@ export function TransactionsView() {
                   when={cats().categories.length > 0}
                   fallback={<p class="empty-state">No categories returned.</p>}
                 >
-                  <div class="table-wrap">
+                  <ScrollRegion label="Monarch categories table">
                     <table class="txn-table">
                       <thead>
                         <tr>
@@ -922,7 +923,7 @@ export function TransactionsView() {
                         </For>
                       </tbody>
                     </table>
-                  </div>
+                  </ScrollRegion>
                 </Show>
               </>
             )}

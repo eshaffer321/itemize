@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
 import { onEscapeKey } from "../../keyboard";
@@ -1127,7 +1128,7 @@ export function CacheView() {
                   when={data().entries.length > 0}
                   fallback={<p class="empty-state">No cached entries found.</p>}
                 >
-                  <div class="table-wrap">
+                  <ScrollRegion label="Cached item categories table">
                     <table class="runs-table">
                       <thead>
                         <tr>
@@ -1271,7 +1272,7 @@ export function CacheView() {
                         </For>
                       </tbody>
                     </table>
-                  </div>
+                  </ScrollRegion>
                 </Show>
               </>
             )}
@@ -1441,7 +1442,7 @@ export function CacheView() {
                     when={result().proposals.length > 0}
                     fallback={<p class="empty-state">No category updates proposed.</p>}
                   >
-                    <div class="table-wrap">
+                    <ScrollRegion label="Learn proposals table">
                       <table class="runs-table">
                         <thead>
                           <tr>
@@ -1487,7 +1488,7 @@ export function CacheView() {
                           </For>
                         </tbody>
                       </table>
-                    </div>
+                    </ScrollRegion>
                   </Show>
                 </div>
 
@@ -1508,7 +1509,7 @@ export function CacheView() {
                     when={result().skips.length > 0}
                     fallback={<p class="empty-state">No skipped records.</p>}
                   >
-                    <div class="table-wrap">
+                    <ScrollRegion label="Learn skips table">
                       <table class="runs-table">
                         <thead>
                           <tr>
@@ -1535,7 +1536,7 @@ export function CacheView() {
                           </For>
                         </tbody>
                       </table>
-                    </div>
+                    </ScrollRegion>
                   </Show>
                 </div>
               </div>
@@ -1610,7 +1611,7 @@ export function CacheView() {
                   </p>
                 }
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Suggested rules table">
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -1649,7 +1650,7 @@ export function CacheView() {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
 
                 <div class="card cache-yaml-card">
                   <div class="cache-yaml-head">
@@ -1671,9 +1672,9 @@ export function CacheView() {
                       </p>
                     )}
                   </Show>
-                  <pre class="cache-yaml-pre">
+                  <ScrollRegion as="pre" class="cache-yaml-pre" label="Suggested config.yaml rules">
                     <code>{yamlSnippet()}</code>
-                  </pre>
+                  </ScrollRegion>
                 </div>
               </Show>
             )}

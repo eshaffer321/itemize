@@ -103,7 +103,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  min-height: 2.15rem;
+  min-height: 2rem;
   font-size: var(--text-sm);
   font-weight: 550;
   color: var(--text);
@@ -146,6 +146,15 @@
   white-space: nowrap;
 }
 
+.txn-splits .txn-table {
+  font-size: var(--text-xs);
+}
+
+.txn-splits .txn-table th,
+.txn-splits .txn-table td {
+  padding: 0.42rem 0.48rem;
+}
+
 .txn-table td:first-child {
   white-space: nowrap;
 }
@@ -165,8 +174,8 @@
 .txn-row-btn {
   display: inline-flex;
   align-items: center;
-  min-height: 1.75rem;
-  padding: 0.15rem 0;
+  min-height: 1.9rem;
+  padding: 0.18rem 0;
   border: 0;
   background: transparent;
   color: var(--accent);
@@ -277,6 +286,10 @@
   border-radius: 0.45rem;
 }
 
+.txn-splits .txn-table td:first-child {
+  white-space: normal;
+}
+
 .txn-splits h4 {
   margin: 0;
   font-size: var(--text-xs);
@@ -317,4 +330,34 @@
 .amount-positive {
   color: var(--ok-text);
   font-weight: 620;
+}
+
+@media (max-width: 1119.98px), (max-height: 680px) {
+  .transactions-stack {
+    gap: 0.65rem;
+  }
+
+  .transactions-header-copy h2 {
+    font-size: var(--text-lg);
+  }
+
+  .txn-panel {
+    gap: 0.55rem;
+  }
+
+  .txn-table th,
+  .txn-table td {
+    padding: 0.44rem 0.62rem;
+  }
+
+  .txn-panel .filter-bar .input,
+  .txn-panel .filter-bar .select {
+    padding: 0.3rem 0.52rem;
+    min-height: 2rem;
+  }
+
+  .txn-panel .filter-bar .btn-primary {
+    padding: 0.32rem 0.72rem;
+    min-height: 2rem;
+  }
 }

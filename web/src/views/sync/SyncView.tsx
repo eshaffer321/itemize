@@ -4,6 +4,7 @@ import { ConfidencePill } from "../../components/ConfidencePill";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "../../format";
@@ -2965,7 +2966,7 @@ export function SyncView() {
                 when={data().runs.length > 0}
                 fallback={<p class="empty-state">No sync runs match the current filters.</p>}
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Sync run history table">
                   <table class="runs-table sync-runs-table">
                     <thead>
                       <tr>
@@ -3036,7 +3037,7 @@ export function SyncView() {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
 
               <div class="pagination">

@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import {
   ErrCodeMonarchAuthFailed,
@@ -445,7 +446,7 @@ export function OwnersView() {
               when={loaded().mappings.length > 0}
               fallback={<p class="empty-state">No retail targets configured yet.</p>}
             >
-              <div class="table-wrap">
+              <ScrollRegion label="Household owner mappings table">
                 <table class="owners-table">
                   <thead>
                     <tr>
@@ -541,7 +542,7 @@ export function OwnersView() {
                     </For>
                   </tbody>
                 </table>
-              </div>
+              </ScrollRegion>
             </Show>
           </>
         )}

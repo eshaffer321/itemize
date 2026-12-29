@@ -197,7 +197,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  min-height: 2.15rem;
+  min-height: 2rem;
   font-size: var(--text-sm);
   font-weight: 550;
   color: var(--text);
@@ -344,6 +344,11 @@
   line-height: 1.48;
 }
 
+.unmatched-diagnostics-pre:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .unmatched-dismiss-form {
   display: flex;
   flex-direction: column;
@@ -371,6 +376,92 @@
   gap: 0.65rem;
 }
 
+@media (max-width: 1119.98px), (max-height: 680px) {
+  .unmatched-stack {
+    gap: 0.5rem;
+  }
+
+  .unmatched-header h2 {
+    font-size: var(--text-lg);
+  }
+
+  .unmatched-header .btn-secondary,
+  .unmatched-header .btn-danger {
+    min-height: 2rem;
+    padding: 0.32rem 0.72rem;
+  }
+
+  .unmatched-confirm {
+    padding: 0.48rem 0.75rem;
+    gap: 0.32rem;
+  }
+
+  .unmatched-confirm-controls .input {
+    padding: 0.28rem 0.52rem;
+    min-height: 1.95rem;
+  }
+
+  .unmatched-confirm-buttons .btn-danger,
+  .unmatched-confirm-buttons .btn-secondary {
+    min-height: 1.95rem;
+    padding: 0.28rem 0.68rem;
+  }
+
+  .unmatched-pill {
+    padding: 0.2rem 0.55rem;
+    font-size: var(--text-xs);
+  }
+
+  .unmatched-retries {
+    padding: 0.45rem 0.75rem;
+    gap: 0.32rem;
+  }
+
+  .unmatched-retries-list {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .unmatched-retry-item {
+    padding: 0.24rem 0.5rem;
+    gap: 0.32rem 0.48rem;
+    font-size: var(--text-xs);
+  }
+
+  .unmatched-retry-item .btn-secondary {
+    min-height: 1.85rem;
+    padding: 0.2rem 0.52rem;
+    font-size: var(--text-xs);
+  }
+
+  .unmatched-filters {
+    padding: 0.45rem 0.7rem;
+    gap: 0.38rem 0.5rem;
+  }
+
+  .unmatched-filters .field-provider {
+    flex: 1 1 9rem;
+    min-width: 8rem;
+  }
+
+  .unmatched-filters .input,
+  .unmatched-filters .select {
+    padding: 0.28rem 0.5rem;
+    min-height: 1.95rem;
+  }
+
+  .unmatched-filters .btn-secondary {
+    min-height: 1.95rem;
+    padding: 0.28rem 0.62rem;
+  }
+
+  .unmatched-row {
+    padding: 0.65rem 0.9rem;
+    gap: 0.32rem;
+  }
+}
+
 @media (max-width: 640px) {
   .unmatched-amount {
     margin-left: 0;
@@ -381,6 +472,6 @@
   }
 
   .unmatched-checkbox-label {
-    min-height: 0;
+    min-height: 1.9rem;
   }
 }

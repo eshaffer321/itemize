@@ -3,6 +3,7 @@ import { ApiError, isUnauthorizedError } from "../../api";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link, locationSearch, navigate } from "../../router";
@@ -722,7 +723,7 @@ export function OrdersView() {
                   />
                 }
               >
-                <div class="table-wrap" aria-busy={ordersLoading() ? "true" : "false"}>
+                <ScrollRegion label="Processed orders table" busy={ordersLoading()}>
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -788,7 +789,7 @@ export function OrdersView() {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
 
                 <div class="pagination orders-table-footer">
                   <span class="tabular">{pageRange()}</span>
@@ -920,7 +921,7 @@ export function OrdersView() {
                 <p class="meta-label tabular">
                   {data().count} result{data().count === 1 ? "" : "s"} for “{data().query}”
                 </p>
-                <div class="table-wrap" aria-busy={itemLoading() ? "true" : "false"}>
+                <ScrollRegion label="Item search results table" busy={itemLoading()}>
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -960,7 +961,7 @@ export function OrdersView() {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
             )}
           </Show>

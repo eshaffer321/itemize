@@ -1810,4 +1810,101 @@ describe("UnmatchedView", () => {
       expect(container.textContent).toContain("homedepot-refund:WN123456");
     });
   });
+
+  it("toggles All states with keyed rows without Solid reactivity warnings and exposes focusable diagnostics", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const allStatesResponse: UnmatchedListResponse = {
+      ...sampleOpenResponse,
+      include_all: true,
+      orders: [
+        ...sampleOpenResponse.orders.map((order) => ({ ...order })),
+        {
+          order_id: "WMT-RESOLVED-9",
+          provider: "walmart",
+          target: "Walmart",
+          state: "resolved",
+          status: "resolved",
+          stale: false,
+          age_days: 12,
+          order_date: "2026-12-16",
+          order_total: 64.12,
+          expected_amount: 64.12,
+          item_count: 3,
+          attempt_count: 2,
+          resolved_transaction_id: "txn-resolved-9",
+          resolved_at: "2026-12-17T18:30:00Z",
+        },
+      ],
+      suggested_retries: sampleOpenResponse.suggested_retries.map((retry) => ({ ...retry })),
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/unmatched") {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        if (url === "/api/unmatched?all=true") {
+          return Promise.resolve(jsonResponse(allStatesResponse));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    try {
+      const container = mountUnmatched();
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("homedepot-refund:WN123456");
+      });
+
+      // Expand diagnostics on the first row and assert keyboard-focusable ScrollRegion.
+      const firstRow = container.querySelector(".unmatched-row");
+      findButton(firstRow ?? container, "Details")?.click();
+      flush();
+      const diagRegion = firstRow?.querySelector<HTMLElement>(
+        'section.unmatched-diagnostics-pre[aria-label="Match diagnostics"]',
+      );
+      expect(diagRegion?.getAttribute("tabindex")).toBe("0");
+      expect(diagRegion?.querySelector("pre")?.textContent).toContain('"closest_amount": -45');
+
+      // Toggle All states on and off (fresh JSON objects for existing order_ids + resolved_at).
+      const allCheckbox = container.querySelector<HTMLInputElement>("#unmatched-all");
+      expect(allCheckbox).not.toBeNull();
+      if (allCheckbox) {
+        allCheckbox.checked = true;
+        allCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+        flush();
+      }
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("WMT-RESOLVED-9");
+        expect(container.textContent).toContain("txn-resolved-9");
+        expect(container.textContent).toContain("2026-12-17 18:30:00 UTC");
+      });
+
+      if (allCheckbox) {
+        allCheckbox.checked = false;
+        allCheckbox.dispatchEvent(new Event("change", { bubbles: true }));
+        flush();
+      }
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).not.toContain("WMT-RESOLVED-9");
+        expect(container.textContent).toContain("homedepot-refund:WN123456");
+      });
+
+      const reactivityWarnings = warnSpy.mock.calls
+        .map((args) => args.map(String).join(" "))
+        .filter(
+          (msg) => msg.includes("UNSTABLE_LIST_IDENTITY") || msg.includes("STRICT_READ_UNTRACKED"),
+        );
+      expect(reactivityWarnings).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
