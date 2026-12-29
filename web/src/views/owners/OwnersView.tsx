@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import {
   ErrCodeMonarchAuthFailed,
   type HouseholdResponse,
@@ -427,9 +428,13 @@ export function OwnersView() {
                 </div>
                 <div class="household-members">
                   <For each={loaded().household.members}>
-                    {(member) => <span class="badge badge-muted">{member.label}</span>}
+                    {(member) => (
+                      <StatusBadge tone="muted" showIcon={false}>
+                        {member.label}
+                      </StatusBadge>
+                    )}
                   </For>
-                  <span class="badge badge-ok">{loaded().household.shared_value || "Shared"}</span>
+                  <StatusBadge tone="ok">{loaded().household.shared_value || "Shared"}</StatusBadge>
                 </div>
               </div>
             </div>
@@ -471,7 +476,9 @@ export function OwnersView() {
                             </td>
                             <td>
                               <div class="owner-status-cell">
-                                <span class={["badge", badge().cls]}>{badge().label}</span>
+                                <StatusBadge tone={badgeClassToTone(badge().cls)}>
+                                  {badge().label}
+                                </StatusBadge>
                                 <Show when={row.error}>
                                   {(errMsg) => <p class="owner-error-text">{errMsg()}</p>}
                                 </Show>
@@ -491,7 +498,7 @@ export function OwnersView() {
                                 </span>
                               </Show>
                             </td>
-                            <td>
+                            <td class="owner-controls-cell">
                               <div class="owner-controls">
                                 <select
                                   class="select owner-select"

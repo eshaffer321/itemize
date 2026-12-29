@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
+import { badgeClassToTone, StatusBadge } from "./components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "./format";
 import { Link } from "./router";
 import type {
@@ -196,122 +197,95 @@ export function HealthView() {
     <div class="health-stack">
       {authGuard()}
 
-      <section class="health-section" aria-labelledby="subsystems-heading">
-        <div class="section-head">
-          <h2 id="subsystems-heading">Subsystems</h2>
-        </div>
-        <dl class="readiness-grid">
-          <div class="readiness-item">
-            <dt>Storage</dt>
-            <dd>
-              <span
-                class={[
-                  "badge",
-                  {
-                    "badge-ok": status().subsystems.storage_ok,
-                    "badge-fail": !status().subsystems.storage_ok,
-                  },
-                ]}
-              >
-                {status().subsystems.storage_ok ? "Ready" : "Unavailable"}
-              </span>
-            </dd>
+      <div class="health-overview-grid">
+        <section class="health-overview-card" aria-labelledby="subsystems-heading">
+          <div class="section-head">
+            <h2 id="subsystems-heading">Subsystems</h2>
           </div>
-          <div class="readiness-item">
-            <dt>Monarch</dt>
-            <dd>
-              <span
-                class={[
-                  "badge",
-                  {
-                    "badge-ok": status().subsystems.monarch_configured,
-                    "badge-warn": !status().subsystems.monarch_configured,
-                  },
-                ]}
-              >
-                {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
-              </span>
-            </dd>
-          </div>
-          <div class="readiness-item">
-            <dt>LLM</dt>
-            <dd>
-              <span
-                class={[
-                  "badge",
-                  {
-                    "badge-ok": status().subsystems.llm_configured,
-                    "badge-warn": !status().subsystems.llm_configured,
-                  },
-                ]}
-              >
-                {status().subsystems.llm_configured ? "Configured" : "Not configured"}
-              </span>
-            </dd>
-          </div>
-          <div class="readiness-item">
-            <dt>Sync</dt>
-            <dd>
-              <span
-                class={[
-                  "badge",
-                  {
-                    "badge-ok": status().subsystems.sync_available,
-                    "badge-muted": !status().subsystems.sync_available,
-                  },
-                ]}
-              >
-                {status().subsystems.sync_available ? "Available" : "Unavailable"}
-              </span>
-            </dd>
-          </div>
-        </dl>
-      </section>
+          <dl class="readiness-grid">
+            <div class="readiness-item">
+              <dt>Storage</dt>
+              <dd>
+                <StatusBadge tone={status().subsystems.storage_ok ? "ok" : "fail"}>
+                  {status().subsystems.storage_ok ? "Ready" : "Unavailable"}
+                </StatusBadge>
+              </dd>
+            </div>
+            <div class="readiness-item">
+              <dt>Monarch</dt>
+              <dd>
+                <StatusBadge tone={status().subsystems.monarch_configured ? "ok" : "warn"}>
+                  {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
+                </StatusBadge>
+              </dd>
+            </div>
+            <div class="readiness-item">
+              <dt>LLM</dt>
+              <dd>
+                <StatusBadge tone={status().subsystems.llm_configured ? "ok" : "warn"}>
+                  {status().subsystems.llm_configured ? "Configured" : "Not configured"}
+                </StatusBadge>
+              </dd>
+            </div>
+            <div class="readiness-item">
+              <dt>Sync</dt>
+              <dd>
+                <StatusBadge tone={status().subsystems.sync_available ? "ok" : "muted"}>
+                  {status().subsystems.sync_available ? "Available" : "Unavailable"}
+                </StatusBadge>
+              </dd>
+            </div>
+          </dl>
+        </section>
 
-      <section class="health-section" aria-labelledby="attention-heading">
-        <div class="section-head">
-          <h2 id="attention-heading">Attention</h2>
-          <span class="meta-label">{formatWindow(status())}</span>
-        </div>
-        <dl class="counts-grid">
-          <div class="count-item">
-            <dt>Pending</dt>
-            <dd class={["count-value", { "count-warn": status().counts.pending > 0 }]}>
-              {status().counts.pending}
-            </dd>
+        <section class="health-overview-card" aria-labelledby="attention-heading">
+          <div class="section-head">
+            <h2 id="attention-heading">Attention</h2>
+            <span class="meta-label">{formatWindow(status())}</span>
           </div>
-          <div class="count-item">
-            <dt>Provisional</dt>
-            <dd class={["count-value", { "count-warn": status().counts.provisional > 0 }]}>
-              {status().counts.provisional}
-            </dd>
-          </div>
-          <div class="count-item">
-            <dt>Failed</dt>
-            <dd class={["count-value", { "count-fail": status().counts.failed > 0 }]}>
-              {status().counts.failed}
-            </dd>
-          </div>
-          <div class="count-item">
-            <dt>Unmatched open</dt>
-            <dd class={["count-value", { "count-warn": status().counts.unmatched_open > 0 }]}>
-              {status().counts.unmatched_open}
-            </dd>
-          </div>
-          <div class="count-item">
-            <dt>Unmatched stale</dt>
-            <dd class={["count-value", { "count-fail": status().counts.unmatched_stale > 0 }]}>
-              {status().counts.unmatched_stale}
-            </dd>
-          </div>
-        </dl>
-        <Show
-          when={
-            status().pending_orders.length > 0 ||
-            status().provisional_orders.length > 0 ||
-            status().failed_orders.length > 0
-          }
-        >
+          <dl class="counts-grid">
+            <div class="count-item">
+              <dt>Pending</dt>
+              <dd class={["count-value", { "count-warn": status().counts.pending > 0 }]}>
+                {status().counts.pending}
+              </dd>
+            </div>
+            <div class="count-item">
+              <dt>Provisional</dt>
+              <dd class={["count-value", { "count-warn": status().counts.provisional > 0 }]}>
+                {status().counts.provisional}
+              </dd>
+            </div>
+            <div class="count-item">
+              <dt>Failed</dt>
+              <dd class={["count-value", { "count-fail": status().counts.failed > 0 }]}>
+                {status().counts.failed}
+              </dd>
+            </div>
+            <div class="count-item">
+              <dt>Unmatched open</dt>
+              <dd class={["count-value", { "count-warn": status().counts.unmatched_open > 0 }]}>
+                {status().counts.unmatched_open}
+              </dd>
+            </div>
+            <div class="count-item">
+              <dt>Unmatched stale</dt>
+              <dd class={["count-value", { "count-fail": status().counts.unmatched_stale > 0 }]}>
+                {status().counts.unmatched_stale}
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+
+      <Show
+        when={
+          status().pending_orders.length > 0 ||
+          status().provisional_orders.length > 0 ||
+          status().failed_orders.length > 0
+        }
+      >
+        <section class="health-section" aria-label="Orders needing attention">
           <div class="table-wrap">
             <table class="runs-table">
               <thead>
@@ -335,16 +309,16 @@ export function HealthView() {
                 >
                   {(order) => (
                     <tr>
-                      <td>
+                      <td class="nowrap">
                         <Link href={orderHref(order.order_id)} class="order-link mono">
                           {order.order_id}
                         </Link>
                       </td>
-                      <td>{order.provider}</td>
-                      <td>
-                        <span class={["badge", orderStatusClass(order.status)]}>
+                      <td class="nowrap">{order.provider}</td>
+                      <td class="nowrap">
+                        <StatusBadge tone={badgeClassToTone(orderStatusClass(order.status))}>
                           {order.status}
-                        </span>
+                        </StatusBadge>
                       </td>
                       <td class="num tabular">{formatCurrency(order.order_total)}</td>
                       <td>{order.reason || "—"}</td>
@@ -354,8 +328,8 @@ export function HealthView() {
               </tbody>
             </table>
           </div>
-        </Show>
-      </section>
+        </section>
+      </Show>
 
       <section class="health-section" aria-labelledby="diagnostics-heading">
         <div class="section-head">
@@ -364,17 +338,9 @@ export function HealthView() {
             <Show when={doctorReport()}>
               {(report) => (
                 <div class="doctor-meta">
-                  <span
-                    class={[
-                      "badge",
-                      {
-                        "badge-ok": report().healthy,
-                        "badge-fail": !report().healthy,
-                      },
-                    ]}
-                  >
+                  <StatusBadge tone={report().healthy ? "ok" : "fail"}>
                     {report().healthy ? "Healthy" : "Issues detected"}
-                  </span>
+                  </StatusBadge>
                   <span class="meta-label">
                     {report().offline ? "Offline" : "Live"} · {report().timeout}
                   </span>
@@ -437,9 +403,11 @@ export function HealthView() {
                           {(check) => (
                             <li class="check-row">
                               <div class="check-main">
-                                <span class={["badge", checkStatusClass(check.status)]}>
+                                <StatusBadge
+                                  tone={badgeClassToTone(checkStatusClass(check.status))}
+                                >
                                   {checkStatusLabel(check.status)}
-                                </span>
+                                </StatusBadge>
                                 <span class="check-name">{check.name}</span>
                                 <span class="check-duration tabular">
                                   {formatDuration(check.duration_ms)}
@@ -499,16 +467,18 @@ export function HealthView() {
                 <For each={status().last_runs}>
                   {(run) => (
                     <tr>
-                      <td>
+                      <td class="nowrap">
                         <span class="provider-cell">
                           {run.provider}
                           <Show when={run.dry_run}>
-                            <span class="badge badge-muted">dry-run</span>
+                            <StatusBadge tone="muted">dry-run</StatusBadge>
                           </Show>
                         </span>
                       </td>
-                      <td>
-                        <span class={["badge", runStatusClass(run.status)]}>{run.status}</span>
+                      <td class="nowrap">
+                        <StatusBadge tone={badgeClassToTone(runStatusClass(run.status))}>
+                          {run.status}
+                        </StatusBadge>
                       </td>
                       <td class="num tabular">{run.orders_found}</td>
                       <td class="num tabular">{run.orders_processed}</td>
@@ -516,7 +486,7 @@ export function HealthView() {
                       <td class={["num", "tabular", { "count-fail": run.orders_errored > 0 }]}>
                         {run.orders_errored}
                       </td>
-                      <td class="tabular">
+                      <td class="tabular nowrap">
                         <Show when={run.completed_at} fallback="—">
                           {(completedAt) => (
                             <time datetime={completedAt()}>{formatTimestamp(completedAt())}</time>

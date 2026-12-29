@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "../../format";
 import { Link } from "../../router";
 import {
@@ -267,15 +268,15 @@ function SourceCountsBar(props: { sources: SourceCounts; reviewThreshold?: numbe
   return (
     <div class="sync-source-bar tabular">
       <span>Sources:</span>
-      <span class="badge badge-muted">rules {props.sources.rules}</span>
-      <span class="badge badge-muted">cache {props.sources.cache}</span>
-      <span class="badge badge-muted">user {props.sources.user}</span>
-      <span class="badge badge-muted">llm {props.sources.llm}</span>
+      <StatusBadge tone="muted">rules {props.sources.rules}</StatusBadge>
+      <StatusBadge tone="muted">cache {props.sources.cache}</StatusBadge>
+      <StatusBadge tone="muted">user {props.sources.user}</StatusBadge>
+      <StatusBadge tone="muted">llm {props.sources.llm}</StatusBadge>
       <Show when={props.sources.unassigned > 0}>
-        <span class="badge badge-warn">unassigned {props.sources.unassigned}</span>
+        <StatusBadge tone="warn">unassigned {props.sources.unassigned}</StatusBadge>
       </Show>
       <Show when={props.sources.low_confidence > 0}>
-        <span class="badge badge-warn">low confidence {props.sources.low_confidence}</span>
+        <StatusBadge tone="warn">low confidence {props.sources.low_confidence}</StatusBadge>
         <Link href={ordersNeedsReviewHref()} class="order-link">
           Review queue
         </Link>
@@ -411,15 +412,15 @@ function OrderReportCard(props: {
     <article class="sync-order-card">
       <div class="sync-order-head">
         <div class="sync-order-title">
-          <span class={["badge", outcomeBadgeClass(props.report.outcome)]}>
+          <StatusBadge tone={badgeClassToTone(outcomeBadgeClass(props.report.outcome))}>
             {props.report.outcome}
-          </span>
-          <span class="tabular">{props.report.order_id}</span>
+          </StatusBadge>
+          <span class="mono nowrap">{props.report.order_id}</span>
           <Show when={props.report.group_size && props.report.group_size > 1}>
-            <span class="badge badge-muted">{props.report.group_size} grouped</span>
+            <StatusBadge tone="muted">{props.report.group_size} grouped</StatusBadge>
           </Show>
         </div>
-        <span class="tabular">{formatCurrency(props.report.order_total)}</span>
+        <span class="tabular nowrap">{formatCurrency(props.report.order_total)}</span>
       </div>
 
       <div class="sync-order-meta tabular">
@@ -482,37 +483,29 @@ function OrderReportCard(props: {
                               <div class="sync-item-badges">
                                 <Show when={item.source}>
                                   {(source) => (
-                                    <span class="badge badge-muted">
+                                    <StatusBadge tone="muted">
                                       {source()}
                                       <Show when={item.cache_source}>
                                         <span> ({item.cache_source})</span>
                                       </Show>
-                                    </span>
+                                    </StatusBadge>
                                   )}
                                 </Show>
                                 <Show when={formatConfidence(item)}>
                                   {(conf) => (
-                                    <span
-                                      class={[
-                                        "badge",
-                                        {
-                                          "badge-warn": Boolean(item.confidence_unknown),
-                                          "badge-muted": !item.confidence_unknown,
-                                        },
-                                      ]}
-                                    >
+                                    <StatusBadge tone={item.confidence_unknown ? "warn" : "muted"}>
                                       {conf()}
-                                    </span>
+                                    </StatusBadge>
                                   )}
                                 </Show>
                                 <Show when={item.needs_review && !stagedOverride()}>
-                                  <span class="badge badge-warn">needs review</span>
+                                  <StatusBadge tone="warn">needs review</StatusBadge>
                                 </Show>
                                 <Show when={stagedOverride()}>
                                   {(ov) => (
-                                    <span class="badge badge-ok">
+                                    <StatusBadge tone="ok">
                                       override → {ov().category_name}
-                                    </span>
+                                    </StatusBadge>
                                   )}
                                 </Show>
                               </div>
@@ -804,7 +797,7 @@ function SkippedTargetsList(props: { skipped: SkippedTarget[] }) {
           <For each={props.skipped}>
             {(target) => (
               <li class="sync-skipped-row">
-                <span class="badge badge-muted">{target.reason}</span>
+                <StatusBadge tone="muted">{target.reason}</StatusBadge>
                 <strong>{target.display_name}</strong>
                 <span class="meta-label">
                   ({formatTargetLabel(target.provider, target.account)})
@@ -903,17 +896,9 @@ function MultiResultReport(props: {
               >
                 <summary>
                   <span class="sync-target-summary">
-                    <span
-                      class={[
-                        "badge",
-                        {
-                          "badge-ok": target.ok,
-                          "badge-fail": !target.ok,
-                        },
-                      ]}
-                    >
+                    <StatusBadge tone={target.ok ? "ok" : "fail"}>
                       {target.ok ? "OK" : "Failed"}
-                    </span>
+                    </StatusBadge>
                     <span>{target.display_name}</span>
                     <span class="meta-label">
                       ({formatTargetLabel(target.provider, target.account)})
@@ -2156,9 +2141,9 @@ export function SyncView() {
                             }
                           />
                           <span>{target.display_name}</span>
-                          <span class={["badge", providerStatusClass(target.status)]}>
+                          <StatusBadge tone={badgeClassToTone(providerStatusClass(target.status))}>
                             {target.status}
-                          </span>
+                          </StatusBadge>
                         </label>
                       )}
                     </For>
@@ -2267,9 +2252,9 @@ export function SyncView() {
             <Show when={activeProviderTarget()}>
               {(target) => (
                 <div class="sync-provider-meta">
-                  <span class={["badge", providerStatusClass(target().status)]}>
+                  <StatusBadge tone={badgeClassToTone(providerStatusClass(target().status))}>
                     {target().status}
-                  </span>
+                  </StatusBadge>
                   <span class="tabular">
                     config lookback {target().lookback_days}d; blank single-target runs use 14d
                   </span>
@@ -2494,13 +2479,15 @@ export function SyncView() {
                 <article class="card sync-job-card">
                   <div class="sync-job-header">
                     <div class="sync-job-title">
-                      <span class={["badge", jobStatusClass(job.status)]}>{job.status}</span>
+                      <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
+                        {job.status}
+                      </StatusBadge>
                       <span>{formatTargetLabel(job.provider, job.account)}</span>
                       <Show when={job.dry_run}>
-                        <span class="badge badge-muted">dry-run</span>
+                        <StatusBadge tone="muted">dry-run</StatusBadge>
                       </Show>
                       <Show when={!job.dry_run}>
-                        <span class="badge badge-warn">live</span>
+                        <StatusBadge tone="warn">live</StatusBadge>
                       </Show>
                       <span class="sync-job-id">{job.job_id}</span>
                     </div>
@@ -2586,7 +2573,9 @@ export function SyncView() {
                     aria-selected={selectedJob()?.job_id === job.job_id ? "true" : "false"}
                     onClick={() => commitSelectedJobId(job.job_id)}
                   >
-                    <span class={["badge", jobStatusClass(job.status)]}>{job.status}</span>
+                    <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
+                      {job.status}
+                    </StatusBadge>
                     <span>{formatTargetLabel(job.provider, job.account)}</span>
                     <Show when={job.dry_run}>
                       <span class="meta-label">dry-run</span>
@@ -2602,13 +2591,15 @@ export function SyncView() {
               <article class="card sync-job-card">
                 <div class="sync-job-header">
                   <div class="sync-job-title">
-                    <span class={["badge", jobStatusClass(job().status)]}>{job().status}</span>
+                    <StatusBadge tone={badgeClassToTone(jobStatusClass(job().status))}>
+                      {job().status}
+                    </StatusBadge>
                     <span>{formatTargetLabel(job().provider, job().account)}</span>
                     <Show when={job().dry_run}>
-                      <span class="badge badge-muted">dry-run</span>
+                      <StatusBadge tone="muted">dry-run</StatusBadge>
                     </Show>
                     <Show when={!job().dry_run}>
-                      <span class="badge badge-warn">live</span>
+                      <StatusBadge tone="warn">live</StatusBadge>
                     </Show>
                     <span class="sync-job-id">{job().job_id}</span>
                   </div>
@@ -2681,16 +2672,16 @@ export function SyncView() {
                         <Show when={proposal().status === "ready"}>
                           <div class="sync-staged-head">
                             <div class="sync-staged-meta">
-                              <span class="badge badge-ok">Ready to apply</span>
+                              <StatusBadge tone="ok">Ready to apply</StatusBadge>
                               <span class="tabular">
                                 {proposal().applicable_orders} applicable{" "}
                                 {proposal().applicable_orders === 1 ? "order" : "orders"}
                               </span>
                               <Show when={pendingCount() > 0}>
-                                <span class="badge badge-warn tabular">
+                                <StatusBadge tone="warn" class="tabular">
                                   {pendingCount()} {pendingCount() === 1 ? "override" : "overrides"}{" "}
                                   staged
-                                </span>
+                                </StatusBadge>
                               </Show>
                               <span class="meta-label tabular">
                                 Expires {formatTimestamp(proposal().expires_at)}
@@ -2929,7 +2920,7 @@ export function SyncView() {
                 fallback={<p class="empty-state">No sync runs match the current filters.</p>}
               >
                 <div class="table-wrap">
-                  <table class="runs-table">
+                  <table class="runs-table sync-runs-table">
                     <thead>
                       <tr>
                         <th scope="col">ID</th>
@@ -2957,23 +2948,23 @@ export function SyncView() {
                       <For each={data().runs}>
                         {(run) => (
                           <tr>
-                            <td class="tabular">
+                            <td class="tabular nowrap">
                               <Link href={ordersRunHref(run.id)} class="order-link">
                                 #{run.id}
                               </Link>
                             </td>
-                            <td>
+                            <td class="nowrap">
                               <span class="provider-cell">
                                 {run.provider}
                                 <Show when={run.dry_run}>
-                                  <span class="badge badge-muted">dry-run</span>
+                                  <StatusBadge tone="muted">dry-run</StatusBadge>
                                 </Show>
                               </span>
                             </td>
-                            <td>
-                              <span class={["badge", jobStatusClass(run.status)]}>
+                            <td class="nowrap">
+                              <StatusBadge tone={badgeClassToTone(jobStatusClass(run.status))}>
                                 {run.status}
-                              </span>
+                              </StatusBadge>
                             </td>
                             <td class="num tabular">{run.lookback_days}d</td>
                             <td class="num tabular">{run.orders_found}</td>

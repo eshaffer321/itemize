@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
 import {
   type CacheEntryResponse,
@@ -883,104 +884,106 @@ export function CacheView() {
           aria-labelledby="cache-tab-explorer"
           class="cache-panel"
         >
-          <form class="filter-bar" onSubmit={handleCacheSearch} novalidate>
-            <div class="field cache-field-grow">
-              <label for="cache-search-input">Search</label>
-              <input
-                id="cache-search-input"
-                type="search"
-                class="input"
-                placeholder="Filter by item name or key"
-                value={searchDraft()}
-                onInput={(e) => setSearchDraft(e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label for="cache-source-select">Source</label>
-              <select
-                id="cache-source-select"
-                class="select"
-                value={sourceFilter()}
-                onChange={(e) =>
-                  handleExplorerFilterChange(e.currentTarget.value, needsReviewOnly())
-                }
-              >
-                <For each={SOURCE_OPTIONS}>
-                  {(opt) => <option value={opt.value}>{opt.label}</option>}
-                </For>
-              </select>
-            </div>
-            <label class="cache-checkbox" for="cache-needs-review-checkbox">
-              <input
-                id="cache-needs-review-checkbox"
-                type="checkbox"
-                checked={needsReviewOnly()}
-                onChange={(e) =>
-                  handleExplorerFilterChange(sourceFilter(), e.currentTarget.checked)
-                }
-              />
-              Needs review only
-            </label>
-            <div class="field cache-field-narrow">
-              <label for="cache-limit-input">Limit</label>
-              <input
-                id="cache-limit-input"
-                type="number"
-                class="input tabular"
-                min={1}
-                max={MAX_CACHE_LIMIT}
-                value={limitDraft()}
-                onInput={(e) => setLimitDraft(e.currentTarget.value)}
-              />
-            </div>
-            <button type="submit" class="btn-primary" disabled={cacheLoading()}>
-              {cacheLoading() ? "Loading…" : "Search"}
-            </button>
-          </form>
-
-          <div class="cache-toolbar">
-            <form class="cache-pattern-form" onSubmit={handleRequestPatternDelete} novalidate>
+          <div class="cache-controls-panel">
+            <form class="filter-bar" onSubmit={handleCacheSearch} novalidate>
               <div class="field cache-field-grow">
-                <label for="cache-pattern-input">Delete by pattern</label>
+                <label for="cache-search-input">Search</label>
                 <input
-                  id="cache-pattern-input"
-                  type="text"
+                  id="cache-search-input"
+                  type="search"
                   class="input"
-                  placeholder="Substring match (literal, case-insensitive)"
-                  disabled={bulkBusy()}
-                  value={patternDraft()}
-                  onInput={(e) => {
-                    setPatternDraft(e.currentTarget.value);
-                    if (confirmMode().kind === "pattern") {
-                      setConfirmMode({ kind: "none" });
-                    }
-                  }}
+                  placeholder="Filter by item name or key"
+                  value={searchDraft()}
+                  onInput={(e) => setSearchDraft(e.currentTarget.value)}
                 />
               </div>
-              <button
-                type="submit"
-                class="btn-secondary"
-                disabled={
-                  bulkBusy() ||
-                  deletingKey() !== null ||
-                  savingKey() !== null ||
-                  !patternDraft().trim()
-                }
-              >
-                Delete by pattern
+              <div class="field">
+                <label for="cache-source-select">Source</label>
+                <select
+                  id="cache-source-select"
+                  class="select"
+                  value={sourceFilter()}
+                  onChange={(e) =>
+                    handleExplorerFilterChange(e.currentTarget.value, needsReviewOnly())
+                  }
+                >
+                  <For each={SOURCE_OPTIONS}>
+                    {(opt) => <option value={opt.value}>{opt.label}</option>}
+                  </For>
+                </select>
+              </div>
+              <label class="cache-checkbox" for="cache-needs-review-checkbox">
+                <input
+                  id="cache-needs-review-checkbox"
+                  type="checkbox"
+                  checked={needsReviewOnly()}
+                  onChange={(e) =>
+                    handleExplorerFilterChange(sourceFilter(), e.currentTarget.checked)
+                  }
+                />
+                Needs review only
+              </label>
+              <div class="field cache-field-narrow">
+                <label for="cache-limit-input">Limit</label>
+                <input
+                  id="cache-limit-input"
+                  type="number"
+                  class="input tabular"
+                  min={1}
+                  max={MAX_CACHE_LIMIT}
+                  value={limitDraft()}
+                  onInput={(e) => setLimitDraft(e.currentTarget.value)}
+                />
+              </div>
+              <button type="submit" class="btn-primary" disabled={cacheLoading()}>
+                {cacheLoading() ? "Loading…" : "Search"}
               </button>
             </form>
-            <button
-              type="button"
-              class="btn-danger"
-              disabled={bulkBusy() || deletingKey() !== null || savingKey() !== null}
-              onClick={() => {
-                setCacheError(null);
-                setConfirmMode({ kind: "clear" });
-              }}
-            >
-              Clear all
-            </button>
+
+            <div class="cache-toolbar">
+              <form class="cache-pattern-form" onSubmit={handleRequestPatternDelete} novalidate>
+                <div class="field cache-field-grow">
+                  <label for="cache-pattern-input">Delete by pattern</label>
+                  <input
+                    id="cache-pattern-input"
+                    type="text"
+                    class="input"
+                    placeholder="Substring match (literal, case-insensitive)"
+                    disabled={bulkBusy()}
+                    value={patternDraft()}
+                    onInput={(e) => {
+                      setPatternDraft(e.currentTarget.value);
+                      if (confirmMode().kind === "pattern") {
+                        setConfirmMode({ kind: "none" });
+                      }
+                    }}
+                  />
+                </div>
+                <button
+                  type="submit"
+                  class="btn-secondary"
+                  disabled={
+                    bulkBusy() ||
+                    deletingKey() !== null ||
+                    savingKey() !== null ||
+                    !patternDraft().trim()
+                  }
+                >
+                  Delete by pattern
+                </button>
+              </form>
+              <button
+                type="button"
+                class="btn-danger"
+                disabled={bulkBusy() || deletingKey() !== null || savingKey() !== null}
+                onClick={() => {
+                  setCacheError(null);
+                  setConfirmMode({ kind: "clear" });
+                }}
+              >
+                Clear all
+              </button>
+            </div>
           </div>
 
           <Show when={confirmPattern()}>
@@ -1159,9 +1162,9 @@ export function CacheView() {
                                 </Show>
                               </td>
                               <td>
-                                <span class={["badge", sourceBadgeClass(entry)]}>
+                                <StatusBadge tone={badgeClassToTone(sourceBadgeClass(entry))}>
                                   {entry.source}
-                                </span>
+                                </StatusBadge>
                               </td>
                               <td class="num tabular">
                                 {entry.confidence !== undefined ? entry.confidence.toFixed(2) : "—"}
@@ -1169,14 +1172,14 @@ export function CacheView() {
                               <td>
                                 <Show
                                   when={entry.needs_review}
-                                  fallback={<span class="badge badge-muted">OK</span>}
+                                  fallback={<StatusBadge tone="muted">OK</StatusBadge>}
                                 >
-                                  <span class="badge badge-warn">Needs review</span>
+                                  <StatusBadge tone="warn">Needs review</StatusBadge>
                                 </Show>
                               </td>
                               <td class="num tabular">{entry.hit_count}</td>
                               <td>{entry.model || "—"}</td>
-                              <td>
+                              <td class="cache-actions-cell">
                                 <div class="cache-row-actions">
                                   <Show
                                     when={editingKey() === entry.cache_key}
@@ -1465,9 +1468,9 @@ export function CacheView() {
                     <div class="cache-skip-badges">
                       <For each={skipCountEntries()}>
                         {([reason, count]) => (
-                          <span class="badge badge-muted tabular">
+                          <StatusBadge tone="muted" class="tabular">
                             {reason}: {count}
-                          </span>
+                          </StatusBadge>
                         )}
                       </For>
                     </div>
@@ -1495,7 +1498,7 @@ export function CacheView() {
                                 <td>{skip.provider || "—"}</td>
                                 <td>{skip.item_name || "—"}</td>
                                 <td>
-                                  <span class="badge badge-warn">{skip.reason}</span>
+                                  <StatusBadge tone="warn">{skip.reason}</StatusBadge>
                                 </td>
                                 <td>{skip.detail || "—"}</td>
                               </tr>
@@ -1600,9 +1603,9 @@ export function CacheView() {
                         {(rule) => (
                           <tr>
                             <td>
-                              <span class={["badge", rule.contains ? "badge-muted" : "badge-ok"]}>
+                              <StatusBadge tone={rule.contains ? "muted" : "ok"}>
                                 {rule.contains ? "contains" : "exact"}
-                              </span>
+                              </StatusBadge>
                             </td>
                             <td>
                               <code class="cache-mono">{rule.contains ?? rule.exact ?? ""}</code>

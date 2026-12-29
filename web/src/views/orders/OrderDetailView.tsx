@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
 import {
@@ -521,10 +522,14 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
             <header class="detail-header">
               <div class="detail-title-row">
                 <h2 class="mono">{o().order_id}</h2>
-                <span class="badge badge-muted">{o().provider}</span>
-                <span class={["badge", orderStatusClass(o().status)]}>{o().status}</span>
+                <StatusBadge tone="muted" showIcon={false}>
+                  {o().provider}
+                </StatusBadge>
+                <StatusBadge tone={badgeClassToTone(orderStatusClass(o().status))}>
+                  {o().status}
+                </StatusBadge>
                 <Show when={o().dry_run}>
-                  <span class="badge badge-muted">dry-run</span>
+                  <StatusBadge tone="muted">dry-run</StatusBadge>
                 </Show>
               </div>
               <Show when={o().error_message}>
@@ -599,11 +604,11 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 <div class="card">
                   <div class="cell-badges">
                     <strong>Multi-delivery consolidation</strong>
-                    <span class="badge badge-muted">
+                    <StatusBadge tone="muted">
                       {o().multi_delivery_data?.charge_count ?? 0} charges
-                    </span>
+                    </StatusBadge>
                     <Show when={o().multi_delivery_data?.unfinished_merge}>
-                      <span class="badge badge-warn">Unfinished merge</span>
+                      <StatusBadge tone="warn">Unfinished merge</StatusBadge>
                     </Show>
                   </div>
                   <Show when={o().multi_delivery_data?.consolidated_transaction_id}>
@@ -696,7 +701,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                         {(item, idx) => (
                           <tr>
                             <td>{item.name}</td>
-                            <td class="mono">{item.sku || "—"}</td>
+                            <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
                             <td class="num tabular">{item.quantity}</td>
                             <td class="num tabular">{formatCurrency(item.unit_price)}</td>
                             <td class="num tabular">{formatCurrency(item.total_price)}</td>
@@ -708,13 +713,13 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                               </Show>
                             </td>
                             <td class="num tabular">{formatConfidence(item.confidence)}</td>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <span class="cell-badges">
                                 <Show when={item.needs_review}>
-                                  <span class="badge badge-warn">Needs review</span>
+                                  <StatusBadge tone="warn">Needs review</StatusBadge>
                                 </Show>
                                 <Show when={item.unmapped}>
-                                  <span class="badge badge-fail">Unmapped</span>
+                                  <StatusBadge tone="fail">Unmapped</StatusBadge>
                                 </Show>
                                 <Show when={!item.needs_review && !item.unmapped}>
                                   <span class="meta-label">—</span>
@@ -852,27 +857,27 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       <For each={o().transactions}>
                         {(txn) => (
                           <tr>
-                            <td class="mono">
+                            <td class="mono orders-cell-nowrap">
                               {txn.transaction_id}
                               <Show when={txn.notes}>
                                 {(notes) => <span class="cell-subtext">{notes()}</span>}
                               </Show>
                             </td>
-                            <td>{txn.role}</td>
+                            <td class="orders-cell-nowrap">{txn.role}</td>
                             <td class="num tabular">{formatCurrency(txn.amount)}</td>
                             <td>{txn.category_name || txn.category_id || "—"}</td>
-                            <td class="tabular">
+                            <td class="tabular orders-cell-nowrap">
                               {txn.observed_at ? formatTimestamp(txn.observed_at) : "—"}
                             </td>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <Show
                                 when={txn.superseded_at}
-                                fallback={<span class="badge badge-ok">Active</span>}
+                                fallback={<StatusBadge tone="ok">Active</StatusBadge>}
                               >
                                 {(ts) => (
-                                  <span class="badge badge-muted">
+                                  <StatusBadge tone="muted">
                                     Superseded {formatTimestamp(ts())}
-                                  </span>
+                                  </StatusBadge>
                                 )}
                               </Show>
                             </td>
@@ -910,23 +915,25 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       <For each={o().attempts}>
                         {(attempt) => (
                           <tr>
-                            <td class="tabular">#{attempt.id}</td>
-                            <td class="tabular">{attempt.run_id ?? "—"}</td>
-                            <td class="tabular">
+                            <td class="tabular orders-cell-nowrap">#{attempt.id}</td>
+                            <td class="tabular orders-cell-nowrap">{attempt.run_id ?? "—"}</td>
+                            <td class="tabular orders-cell-nowrap">
                               {formatTimestamp(attempt.created_at || attempt.processed_at)}
                             </td>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <span class="cell-badges">
-                                <span class={["badge", orderStatusClass(attempt.status)]}>
+                                <StatusBadge
+                                  tone={badgeClassToTone(orderStatusClass(attempt.status))}
+                                >
                                   {attempt.status}
-                                </span>
+                                </StatusBadge>
                                 <Show when={attempt.dry_run}>
-                                  <span class="badge badge-muted">dry-run</span>
+                                  <StatusBadge tone="muted">dry-run</StatusBadge>
                                 </Show>
                               </span>
                             </td>
                             <td class="num tabular">{formatCurrency(attempt.order_total)}</td>
-                            <td class="mono">{attempt.transaction_id || "—"}</td>
+                            <td class="mono orders-cell-nowrap">{attempt.transaction_id || "—"}</td>
                             <td>{attempt.error_message || "—"}</td>
                           </tr>
                         )}
@@ -965,44 +972,40 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       <div class="ledger-list">
                         <For each={data().ledgers}>
                           {(ledger) => (
-                            <div class="card">
-                              <div class="ledger-card-head">
-                                <span class="cell-badges">
-                                  <strong>Version {ledger.ledger_version}</strong>
-                                  <span class="badge badge-muted">{ledger.ledger_state}</span>
-                                  <span
-                                    class={[
-                                      "badge",
-                                      {
-                                        "badge-ok": ledger.is_valid,
-                                        "badge-fail": !ledger.is_valid,
-                                      },
-                                    ]}
-                                  >
-                                    {ledger.is_valid ? "Valid" : "Invalid"}
+                            <div class="card ledger-card">
+                              <div class="ledger-card-body">
+                                <div class="ledger-card-head">
+                                  <span class="cell-badges">
+                                    <strong>Version {ledger.ledger_version}</strong>
+                                    <StatusBadge tone="muted">{ledger.ledger_state}</StatusBadge>
+                                    <StatusBadge tone={ledger.is_valid ? "ok" : "fail"}>
+                                      {ledger.is_valid ? "Valid" : "Invalid"}
+                                    </StatusBadge>
+                                    <Show when={ledger.has_refunds}>
+                                      <StatusBadge tone="warn">Has refunds</StatusBadge>
+                                    </Show>
                                   </span>
-                                  <Show when={ledger.has_refunds}>
-                                    <span class="badge badge-warn">Has refunds</span>
+                                  <span class="tabular">
+                                    {formatCurrency(ledger.total_charged)}
+                                  </span>
+                                </div>
+                                <div class="ledger-meta">
+                                  <span>Fetched: {formatTimestamp(ledger.fetched_at)}</span>
+                                  <span class="tabular">
+                                    {ledger.charge_count} charge
+                                    {ledger.charge_count === 1 ? "" : "s"}
+                                  </span>
+                                  <Show when={ledger.payment_method_types}>
+                                    {(pm) => <span>Methods: {pm()}</span>}
                                   </Show>
-                                </span>
-                                <span class="tabular">{formatCurrency(ledger.total_charged)}</span>
-                              </div>
-                              <div class="ledger-meta">
-                                <span>Fetched: {formatTimestamp(ledger.fetched_at)}</span>
-                                <span class="tabular">
-                                  {ledger.charge_count} charge
-                                  {ledger.charge_count === 1 ? "" : "s"}
-                                </span>
-                                <Show when={ledger.payment_method_types}>
-                                  {(pm) => <span>Methods: {pm()}</span>}
-                                </Show>
-                                <Show when={ledger.sync_run_id !== undefined}>
-                                  <span>Run #{ledger.sync_run_id}</span>
+                                  <Show when={ledger.sync_run_id !== undefined}>
+                                    <span>Run #{ledger.sync_run_id}</span>
+                                  </Show>
+                                </div>
+                                <Show when={ledger.validation_notes}>
+                                  {(notes) => <p class="cell-subtext">{notes()}</p>}
                                 </Show>
                               </div>
-                              <Show when={ledger.validation_notes}>
-                                {(notes) => <p class="cell-subtext">{notes()}</p>}
-                              </Show>
                               <Show when={(ledger.charges?.length ?? 0) > 0}>
                                 <div class="table-wrap">
                                   <table class="runs-table">
@@ -1025,17 +1028,17 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                         {(charge) => (
                                           <tr>
                                             <td class="num tabular">{charge.charge_sequence}</td>
-                                            <td class="tabular">
+                                            <td class="tabular orders-cell-nowrap">
                                               {charge.charged_at
                                                 ? formatTimestamp(charge.charged_at)
                                                 : "—"}
                                             </td>
-                                            <td>{charge.charge_type}</td>
+                                            <td class="orders-cell-nowrap">{charge.charge_type}</td>
                                             <td class="num tabular">
                                               {formatCurrency(charge.charge_amount)}
                                             </td>
                                             <td>{charge.payment_method || "—"}</td>
-                                            <td>
+                                            <td class="orders-cell-nowrap">
                                               {charge.card_type || charge.card_last_four
                                                 ? `${charge.card_type ?? "Card"}${charge.card_last_four ? ` •••• ${charge.card_last_four}` : ""}`
                                                 : "—"}
@@ -1121,30 +1124,14 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                   {(s) => (
                     <>
                       <div class="cell-badges">
-                        <span
-                          class={[
-                            "badge",
-                            {
-                              "badge-ok": s().revertible,
-                              "badge-muted": !s().revertible,
-                            },
-                          ]}
-                        >
+                        <StatusBadge tone={s().revertible ? "ok" : "muted"}>
                           {s().revertible ? "Revertible" : "Not revertible"}
-                        </span>
-                        <span
-                          class={[
-                            "badge",
-                            {
-                              "badge-ok": s().has_snapshots,
-                              "badge-warn": !s().has_snapshots,
-                            },
-                          ]}
-                        >
+                        </StatusBadge>
+                        <StatusBadge tone={s().has_snapshots ? "ok" : "warn"}>
                           {s().has_snapshots
                             ? `${s().snapshots.length} snapshot${s().snapshots.length === 1 ? "" : "s"}`
                             : "No snapshots"}
-                        </span>
+                        </StatusBadge>
                         <span class="meta-label">Status: {s().status}</span>
                         <Show
                           when={s().snapshot_order_id && s().snapshot_order_id !== s().order_id}
@@ -1189,12 +1176,14 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                               <For each={s().snapshots}>
                                 {(item) => (
                                   <tr>
-                                    <td class="mono">{item.transaction_id}</td>
-                                    <td>{item.role}</td>
+                                    <td class="mono orders-cell-nowrap">{item.transaction_id}</td>
+                                    <td class="orders-cell-nowrap">{item.role}</td>
                                     <td class="num tabular">
                                       {formatCurrency(item.original_amount)}
                                     </td>
-                                    <td class="tabular">{item.original_date || "—"}</td>
+                                    <td class="tabular orders-cell-nowrap">
+                                      {item.original_date || "—"}
+                                    </td>
                                     <td>{item.original_merchant_name || "—"}</td>
                                     <td>
                                       {item.original_category_name ||
@@ -1204,20 +1193,22 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                     <td>
                                       <span class="cell-badges">
                                         <Show when={item.was_split}>
-                                          <span class="badge badge-muted">was split</span>
+                                          <StatusBadge tone="muted">was split</StatusBadge>
                                         </Show>
                                         <Show when={item.was_consolidated}>
-                                          <span class="badge badge-warn">consolidated</span>
+                                          <StatusBadge tone="warn">consolidated</StatusBadge>
                                         </Show>
                                         <Show when={item.owner_modified}>
-                                          <span class="badge badge-muted">owner modified</span>
+                                          <StatusBadge tone="muted">owner modified</StatusBadge>
                                         </Show>
                                         <Show when={item.original_needs_review}>
-                                          <span class="badge badge-warn">needs review</span>
+                                          <StatusBadge tone="warn">needs review</StatusBadge>
                                         </Show>
                                       </span>
                                     </td>
-                                    <td class="tabular">{formatTimestamp(item.captured_at)}</td>
+                                    <td class="tabular orders-cell-nowrap">
+                                      {formatTimestamp(item.captured_at)}
+                                    </td>
                                   </tr>
                                 )}
                               </For>
@@ -1285,41 +1276,45 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       <For each={plan().actions}>
                         {(action) => (
                           <div class="undo-action-card">
-                            <div class="undo-action-head">
-                              <span class="cell-badges">
-                                <span class={["badge", actionBadgeClass(action.kind)]}>
-                                  {formatActionKind(action.kind)}
+                            <div class="undo-action-body">
+                              <div class="undo-action-head">
+                                <span class="cell-badges">
+                                  <StatusBadge
+                                    tone={badgeClassToTone(actionBadgeClass(action.kind))}
+                                  >
+                                    {formatActionKind(action.kind)}
+                                  </StatusBadge>
+                                  <span class="mono">{action.transaction_id}</span>
+                                  <span class="meta-label">{action.role}</span>
                                 </span>
-                                <span class="mono">{action.transaction_id}</span>
-                                <span class="meta-label">{action.role}</span>
-                              </span>
-                              <span class="tabular">
-                                {formatCurrency(action.amount)}
-                                {action.date ? ` · ${action.date}` : ""}
-                              </span>
-                            </div>
-                            <Show when={action.merchant_name}>
-                              {(name) => <span class="meta-label">Merchant: {name()}</span>}
-                            </Show>
-                            <Show when={action.target_transaction_id}>
-                              {(target) => (
-                                <span class="meta-label">
-                                  Target txn: <code class="mono">{target()}</code>
+                                <span class="tabular">
+                                  {formatCurrency(action.amount)}
+                                  {action.date ? ` · ${action.date}` : ""}
                                 </span>
-                              )}
-                            </Show>
-                            <Show when={action.need_unsplit}>
-                              <span class="meta-label">
-                                Will unsplit ({action.current_split_count} current splits)
-                              </span>
-                            </Show>
-                            <Show when={(action.warnings?.length ?? 0) > 0}>
-                              <div role="status" class="warn-banner">
-                                <ul class="warning-list">
-                                  <For each={action.warnings ?? []}>{(w) => <li>{w}</li>}</For>
-                                </ul>
                               </div>
-                            </Show>
+                              <Show when={action.merchant_name}>
+                                {(name) => <span class="meta-label">Merchant: {name()}</span>}
+                              </Show>
+                              <Show when={action.target_transaction_id}>
+                                {(target) => (
+                                  <span class="meta-label">
+                                    Target txn: <code class="mono">{target()}</code>
+                                  </span>
+                                )}
+                              </Show>
+                              <Show when={action.need_unsplit}>
+                                <span class="meta-label">
+                                  Will unsplit ({action.current_split_count} current splits)
+                                </span>
+                              </Show>
+                              <Show when={(action.warnings?.length ?? 0) > 0}>
+                                <div role="status" class="warn-banner">
+                                  <ul class="warning-list">
+                                    <For each={action.warnings ?? []}>{(w) => <li>{w}</li>}</For>
+                                  </ul>
+                                </div>
+                              </Show>
+                            </div>
                             <Show when={action.changes.length > 0}>
                               <div class="table-wrap">
                                 <table class="runs-table">
