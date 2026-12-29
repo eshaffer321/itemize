@@ -1,3 +1,4 @@
+# secondchair-workflow-template: v2
 name: secondchair
 
 on:
@@ -16,8 +17,9 @@ on:
   check_run:
     types: [completed]
   schedule:
-    # Auto-disabled after 60 days of inactivity on public repos; may be delayed under load.
-    - cron: "*/15 * * * *"
+    # Auto-disabled after 60 days of inactivity on public repos; off-minute schedule
+    # avoids top-of-quarter-hour contention, though GitHub `schedule` offers no hard SLA.
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -88,7 +90,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: eshaffer321/secondchair@e04269220b5d1945ee5afe0d9aa89ac2e300feea # v0.2.3 # pin to full commit SHA in production
+      - uses: eshaffer321/secondchair@8ff719f4269d06d5c53ca0757d7efacd1e24b651 # v0.4.1
         with:
           github-read-token: ${{ github.token }}
           github-write-token: ${{ secrets.SECONDCHAIR_GITHUB_TOKEN }}
