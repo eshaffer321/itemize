@@ -111,6 +111,11 @@ export function computeSplitSegments(
   return result;
 }
 
+interface DisplaySplitSegment extends ComputedSplitSegment {
+  formattedAmount: string;
+  formattedPercent: string;
+}
+
 export function SplitBar(props: {
   segments: readonly SplitBarSegment[];
   compact?: boolean;
@@ -119,16 +124,23 @@ export function SplitBar(props: {
 }) {
   const [hoveredIndex, setHoveredIndex] = createSignal<number | null>(null);
   const [pinnedIndex, setPinnedIndex] = createSignal<number | null>(null);
-  const activeIndex = () => hoveredIndex() ?? pinnedIndex();
+  const activeIndex = createMemo(() => hoveredIndex() ?? pinnedIndex());
+  const hasActive = createMemo(() => activeIndex() !== null);
 
-  const computed = createMemo(() => computeSplitSegments(props.segments));
+  const computed = createMemo<DisplaySplitSegment[]>(() =>
+    computeSplitSegments(props.segments).map((seg) => ({
+      ...seg,
+      formattedAmount: formatCurrency(seg.amount),
+      formattedPercent: `${seg.percent.toFixed(1)}%`,
+    })),
+  );
   const barHeight = () => (props.compact ? 8 : 14);
   const barRadius = () => (props.compact ? 4 : 5);
 
   const ariaLabel = createMemo(() => {
     const prefix = props.label ?? "Split allocation";
     const parts = computed().map(
-      (seg) => `${seg.label} ${formatCurrency(seg.amount)} (${seg.percent.toFixed(1)}%)`,
+      (seg) => `${seg.label} ${seg.formattedAmount} (${seg.formattedPercent})`,
     );
     return parts.length > 0 ? `${prefix}: ${parts.join(", ")}` : prefix;
   });
@@ -153,56 +165,65 @@ export function SplitBar(props: {
           aria-label={ariaLabel()}
         >
           <For each={computed()}>
-            {(seg) => (
-              <rect
-                x={seg.x}
-                y={0}
-                width={seg.width}
-                height={barHeight()}
-                rx={barRadius()}
-                class={[
-                  "split-seg",
-                  `split-seg-${seg.colorIndex}`,
-                  {
-                    "split-seg-active": activeIndex() === seg.index,
-                    "split-seg-dimmed": activeIndex() !== null && activeIndex() !== seg.index,
-                  },
-                ]}
-              />
-            )}
+            {(seg) => {
+              const isActive = createMemo(() => activeIndex() === seg.index);
+              const isDimmed = createMemo(() => hasActive() && !isActive());
+              return (
+                <rect
+                  x={seg.x}
+                  y={0}
+                  width={seg.width}
+                  height={barHeight()}
+                  rx={barRadius()}
+                  class={[
+                    "split-seg",
+                    `split-seg-${seg.colorIndex}`,
+                    {
+                      "split-seg-active": isActive(),
+                      "split-seg-dimmed": isDimmed(),
+                    },
+                  ]}
+                />
+              );
+            }}
           </For>
         </svg>
 
         <ul class="split-legend" aria-label="Split categories">
           <For each={computed()}>
-            {(seg) => (
-              <li>
-                <button
-                  type="button"
-                  class={[
-                    "split-legend-item",
-                    {
-                      "split-legend-active": activeIndex() === seg.index,
-                      "split-legend-dimmed": activeIndex() !== null && activeIndex() !== seg.index,
-                    },
-                  ]}
-                  aria-pressed={pinnedIndex() === seg.index ? "true" : "false"}
-                  onMouseEnter={() => setHoveredIndex(seg.index)}
-                  onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
-                  onFocus={() => setHoveredIndex(seg.index)}
-                  onBlur={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
-                  onClick={() => handleTogglePin(seg.index)}
-                >
-                  <span
-                    class={["split-swatch", `split-swatch-${seg.colorIndex}`]}
-                    aria-hidden="true"
-                  />
-                  <span class="split-legend-name">{seg.label}</span>
-                  <span class="split-legend-amount tabular">{formatCurrency(seg.amount)}</span>
-                  <span class="split-legend-pct tabular">{seg.percent.toFixed(1)}%</span>
-                </button>
-              </li>
-            )}
+            {(seg) => {
+              const isActive = createMemo(() => activeIndex() === seg.index);
+              const isDimmed = createMemo(() => hasActive() && !isActive());
+              const isPinned = createMemo(() => pinnedIndex() === seg.index);
+              return (
+                <li>
+                  <button
+                    type="button"
+                    class={[
+                      "split-legend-item",
+                      {
+                        "split-legend-active": isActive(),
+                        "split-legend-dimmed": isDimmed(),
+                      },
+                    ]}
+                    aria-pressed={isPinned() ? "true" : "false"}
+                    onMouseEnter={() => setHoveredIndex(seg.index)}
+                    onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                    onFocus={() => setHoveredIndex(seg.index)}
+                    onBlur={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                    onClick={() => handleTogglePin(seg.index)}
+                  >
+                    <span
+                      class={["split-swatch", `split-swatch-${seg.colorIndex}`]}
+                      aria-hidden="true"
+                    />
+                    <span class="split-legend-name">{seg.label}</span>
+                    <span class="split-legend-amount tabular">{seg.formattedAmount}</span>
+                    <span class="split-legend-pct tabular">{seg.formattedPercent}</span>
+                  </button>
+                </li>
+              );
+            }}
           </For>
         </ul>
       </div>

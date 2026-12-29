@@ -1,13 +1,6 @@
-import type { Component } from "solid-js";
+import { type Component, lazy } from "solid-js";
 import { HealthView } from "./HealthView";
-import { CacheView } from "./views/cache/CacheView";
-import { ConnectView } from "./views/connect/ConnectView";
-import { OrderDetailView } from "./views/orders/OrderDetailView";
-import { OrdersView } from "./views/orders/OrdersView";
-import { OwnersView } from "./views/owners/OwnersView";
-import { SyncView } from "./views/sync/SyncView";
-import { TransactionsView } from "./views/transactions/TransactionsView";
-import { UnmatchedView } from "./views/unmatched/UnmatchedView";
+import { matchRoute, registerRoutePrefetcher } from "./router";
 
 export type NavGroupId = "reconcile" | "ledger" | "setup";
 
@@ -17,9 +10,27 @@ export interface RouteEntry {
   nav?: boolean;
   group?: NavGroupId;
   component: Component<{ params: Record<string, string> }>;
+  preload?: () => Promise<unknown>;
 }
 
+const SyncView = lazy(() => import("./views/sync/SyncView"), { export: "SyncView" });
+const UnmatchedView = lazy(() => import("./views/unmatched/UnmatchedView"), {
+  export: "UnmatchedView",
+});
+const OrdersView = lazy(() => import("./views/orders/OrdersView"), { export: "OrdersView" });
+const OrderDetailView = lazy(() => import("./views/orders/OrderDetailView"), {
+  export: "OrderDetailView",
+});
+const TransactionsView = lazy(() => import("./views/transactions/TransactionsView"), {
+  export: "TransactionsView",
+});
+const CacheView = lazy(() => import("./views/cache/CacheView"), { export: "CacheView" });
+const ConnectView = lazy(() => import("./views/connect/ConnectView"), { export: "ConnectView" });
+const OwnersView = lazy(() => import("./views/owners/OwnersView"), { export: "OwnersView" });
+
 // Each feature slice adds only its route entry here.
+// HealthView stays eager for instant initial `/` FCP; secondary views load in
+// per-route chunks and warm on <Link> hover/focus via prefetchRoute().
 export const routes: readonly RouteEntry[] = [
   {
     path: "/",
@@ -34,6 +45,7 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "reconcile",
     component: SyncView,
+    preload: SyncView.preload,
   },
   {
     path: "/unmatched",
@@ -41,6 +53,7 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "reconcile",
     component: UnmatchedView,
+    preload: UnmatchedView.preload,
   },
   {
     path: "/orders",
@@ -48,12 +61,14 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "ledger",
     component: OrdersView,
+    preload: OrdersView.preload,
   },
   {
     path: "/orders/:id",
     label: "Order detail",
     nav: false,
     component: OrderDetailView,
+    preload: OrderDetailView.preload,
   },
   {
     path: "/transactions",
@@ -61,6 +76,7 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "ledger",
     component: TransactionsView,
+    preload: TransactionsView.preload,
   },
   {
     path: "/cache",
@@ -68,6 +84,7 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "ledger",
     component: CacheView,
+    preload: CacheView.preload,
   },
   {
     path: "/connect",
@@ -75,6 +92,7 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "setup",
     component: ConnectView,
+    preload: ConnectView.preload,
   },
   {
     path: "/owners",
@@ -82,5 +100,40 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     group: "setup",
     component: OwnersView,
+    preload: OwnersView.preload,
   },
 ];
+
+const STATIC_PRELOADERS = new Map<string, () => Promise<unknown>>();
+const DYNAMIC_PRELOADERS: Array<{ path: string; preload: () => Promise<unknown> }> = [];
+
+for (const route of routes) {
+  if (!route.preload) {
+    continue;
+  }
+  if (route.path.includes(":")) {
+    DYNAMIC_PRELOADERS.push({ path: route.path, preload: route.preload });
+  } else {
+    STATIC_PRELOADERS.set(route.path, route.preload);
+  }
+}
+
+export function prefetchRoute(normalizedPathname: string): void {
+  const staticPreload = STATIC_PRELOADERS.get(normalizedPathname);
+  if (staticPreload) {
+    void staticPreload().catch(() => {
+      // Speculative hover/focus prefetch ignores transient failures; real navigation retries.
+    });
+    return;
+  }
+  for (const entry of DYNAMIC_PRELOADERS) {
+    if (matchRoute(entry.path, normalizedPathname) !== null) {
+      void entry.preload().catch(() => {
+        // Speculative hover/focus prefetch ignores transient failures; real navigation retries.
+      });
+      return;
+    }
+  }
+}
+
+registerRoutePrefetcher(prefetchRoute);

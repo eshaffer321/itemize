@@ -213,6 +213,18 @@ export function CacheView() {
     return mode.kind === "pattern" ? mode.pattern : null;
   });
 
+  const eligibleCategoryMap = createMemo(() => {
+    const map = new Map<string, CategoryItemResponse>();
+    for (const cat of eligibleCategories() ?? []) {
+      map.set(cat.id, cat);
+    }
+    return map;
+  });
+
+  const rowActionsDisabled = createMemo(
+    () => deletingKey() !== null || bulkBusy() || savingKey() !== null,
+  );
+
   const canApplyLearn = createMemo(() => {
     const preview = learnPreview();
     return preview !== null && preview.proposals.length > 0 && learnLoading() === null;
@@ -331,8 +343,7 @@ export function CacheView() {
       return;
     }
     const catId = editCategoryId().trim();
-    const cats = eligibleCategories() ?? [];
-    const selected = cats.find((c) => c.id === catId);
+    const selected = eligibleCategoryMap().get(catId);
     if (!catId || !selected) {
       setCacheError("Select a Monarch category before saving.");
       return;
@@ -1148,127 +1159,124 @@ export function CacheView() {
                       </thead>
                       <tbody>
                         <For each={data().entries}>
-                          {(entry) => (
-                            <tr>
-                              <td>
-                                <div class="cache-item-cell">
-                                  <span class="cache-item-name">{entry.item_name}</span>
-                                  <code class="cache-key-code">{entry.cache_key}</code>
-                                </div>
-                              </td>
-                              <td>
-                                <Show
-                                  when={editingKey() === entry.cache_key}
-                                  fallback={entry.category_name || entry.category_id || "—"}
-                                >
+                          {(entry) => {
+                            const isEditing = createMemo(() => editingKey() === entry.cache_key);
+                            const isSaving = createMemo(() => savingKey() === entry.cache_key);
+                            const isDeleting = createMemo(() => deletingKey() === entry.cache_key);
+                            return (
+                              <tr>
+                                <td>
+                                  <div class="cache-item-cell">
+                                    <span class="cache-item-name">{entry.item_name}</span>
+                                    <code class="cache-key-code">{entry.cache_key}</code>
+                                  </div>
+                                </td>
+                                <td>
                                   <Show
-                                    when={!categoriesLoading()}
-                                    fallback={<span class="meta-label">Loading categories…</span>}
+                                    when={isEditing()}
+                                    fallback={entry.category_name || entry.category_id || "—"}
                                   >
                                     <Show
-                                      when={(eligibleCategories()?.length ?? 0) > 0}
-                                      fallback={
-                                        <span class="meta-label">Categories unavailable</span>
-                                      }
+                                      when={!categoriesLoading()}
+                                      fallback={<span class="meta-label">Loading categories…</span>}
                                     >
-                                      <select
-                                        class="select cache-edit-select"
-                                        aria-label={`Category for ${entry.cache_key}`}
-                                        value={editCategoryId()}
-                                        disabled={savingKey() === entry.cache_key}
-                                        onChange={(e) => setEditCategoryId(e.currentTarget.value)}
+                                      <Show
+                                        when={(eligibleCategories()?.length ?? 0) > 0}
+                                        fallback={
+                                          <span class="meta-label">Categories unavailable</span>
+                                        }
                                       >
-                                        <option value="">Select category…</option>
-                                        <For each={eligibleCategories() ?? []}>
-                                          {(cat) => <option value={cat.id}>{cat.name}</option>}
-                                        </For>
-                                      </select>
+                                        <select
+                                          class="select cache-edit-select"
+                                          aria-label={`Category for ${entry.cache_key}`}
+                                          value={editCategoryId()}
+                                          disabled={isSaving()}
+                                          onChange={(e) => setEditCategoryId(e.currentTarget.value)}
+                                        >
+                                          <option value="">Select category…</option>
+                                          <For each={eligibleCategories() ?? []}>
+                                            {(cat) => <option value={cat.id}>{cat.name}</option>}
+                                          </For>
+                                        </select>
+                                      </Show>
                                     </Show>
                                   </Show>
-                                </Show>
-                              </td>
-                              <td>
-                                <StatusBadge tone={badgeClassToTone(sourceBadgeClass(entry))}>
-                                  {entry.source}
-                                </StatusBadge>
-                              </td>
-                              <td class="num tabular">
-                                <ConfidencePill
-                                  value={entry.confidence}
-                                  needsReview={entry.needs_review}
-                                  format="decimal"
-                                />
-                              </td>
-                              <td>
-                                <Show
-                                  when={entry.needs_review}
-                                  fallback={<StatusBadge tone="muted">OK</StatusBadge>}
-                                >
-                                  <StatusBadge tone="warn">Needs review</StatusBadge>
-                                </Show>
-                              </td>
-                              <td class="num tabular">{entry.hit_count}</td>
-                              <td>{entry.model || "—"}</td>
-                              <td class="cache-actions-cell">
-                                <div class="cache-row-actions">
+                                </td>
+                                <td>
+                                  <StatusBadge tone={badgeClassToTone(sourceBadgeClass(entry))}>
+                                    {entry.source}
+                                  </StatusBadge>
+                                </td>
+                                <td class="num tabular">
+                                  <ConfidencePill
+                                    value={entry.confidence}
+                                    needsReview={entry.needs_review}
+                                    format="decimal"
+                                  />
+                                </td>
+                                <td>
                                   <Show
-                                    when={editingKey() === entry.cache_key}
-                                    fallback={
+                                    when={entry.needs_review}
+                                    fallback={<StatusBadge tone="muted">OK</StatusBadge>}
+                                  >
+                                    <StatusBadge tone="warn">Needs review</StatusBadge>
+                                  </Show>
+                                </td>
+                                <td class="num tabular">{entry.hit_count}</td>
+                                <td>{entry.model || "—"}</td>
+                                <td class="cache-actions-cell">
+                                  <div class="cache-row-actions">
+                                    <Show
+                                      when={isEditing()}
+                                      fallback={
+                                        <button
+                                          type="button"
+                                          class="btn-secondary cache-btn-compact"
+                                          aria-label={`Edit ${entry.cache_key}`}
+                                          disabled={rowActionsDisabled()}
+                                          onClick={() => handleStartEdit(entry)}
+                                        >
+                                          Edit
+                                        </button>
+                                      }
+                                    >
+                                      <button
+                                        type="button"
+                                        class="btn-primary cache-btn-compact"
+                                        aria-label={`Save ${entry.cache_key}`}
+                                        disabled={
+                                          savingKey() !== null ||
+                                          categoriesLoading() ||
+                                          !editCategoryId().trim() ||
+                                          !eligibleCategoryMap().has(editCategoryId().trim())
+                                        }
+                                        onClick={() => void handleSaveOverride(entry)}
+                                      >
+                                        {isSaving() ? "Saving…" : "Save"}
+                                      </button>
                                       <button
                                         type="button"
                                         class="btn-secondary cache-btn-compact"
-                                        aria-label={`Edit ${entry.cache_key}`}
-                                        disabled={
-                                          deletingKey() !== null ||
-                                          bulkBusy() ||
-                                          savingKey() !== null
-                                        }
-                                        onClick={() => handleStartEdit(entry)}
+                                        disabled={isSaving()}
+                                        onClick={() => setEditingKey(null)}
                                       >
-                                        Edit
+                                        Cancel
                                       </button>
-                                    }
-                                  >
+                                    </Show>
                                     <button
                                       type="button"
-                                      class="btn-primary cache-btn-compact"
-                                      aria-label={`Save ${entry.cache_key}`}
-                                      disabled={
-                                        savingKey() !== null ||
-                                        categoriesLoading() ||
-                                        !editCategoryId().trim() ||
-                                        !(eligibleCategories() ?? []).some(
-                                          (c) => c.id === editCategoryId().trim(),
-                                        )
-                                      }
-                                      onClick={() => void handleSaveOverride(entry)}
+                                      class="btn-danger cache-btn-compact"
+                                      aria-label={`Delete ${entry.cache_key}`}
+                                      disabled={rowActionsDisabled()}
+                                      onClick={() => void handleDeleteKey(entry.cache_key)}
                                     >
-                                      {savingKey() === entry.cache_key ? "Saving…" : "Save"}
+                                      {isDeleting() ? "Deleting…" : "Delete"}
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="btn-secondary cache-btn-compact"
-                                      disabled={savingKey() === entry.cache_key}
-                                      onClick={() => setEditingKey(null)}
-                                    >
-                                      Cancel
-                                    </button>
-                                  </Show>
-                                  <button
-                                    type="button"
-                                    class="btn-danger cache-btn-compact"
-                                    aria-label={`Delete ${entry.cache_key}`}
-                                    disabled={
-                                      deletingKey() !== null || bulkBusy() || savingKey() !== null
-                                    }
-                                    onClick={() => void handleDeleteKey(entry.cache_key)}
-                                  >
-                                    {deletingKey() === entry.cache_key ? "Deleting…" : "Delete"}
-                                  </button>
-                                </div>
-                              </td>
-                            </tr>
-                          )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          }}
                         </For>
                       </tbody>
                     </table>

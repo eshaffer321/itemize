@@ -227,14 +227,17 @@ function formatLaunchError(err: unknown): { message: string; isConflict: boolean
 }
 
 function sortJobsNewestFirst(jobs: readonly SyncJobResponse[]): SyncJobResponse[] {
-  return [...jobs].sort((a, b) => {
-    const tA = Date.parse(a.started_at);
-    const tB = Date.parse(b.started_at);
-    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
-      return tB - tA;
+  if (jobs.length <= 1) {
+    return [...jobs];
+  }
+  const keyed = jobs.map((job) => ({ job, ts: Date.parse(job.started_at) }));
+  keyed.sort((a, b) => {
+    if (Number.isFinite(a.ts) && Number.isFinite(b.ts) && a.ts !== b.ts) {
+      return b.ts - a.ts;
     }
-    return b.job_id.localeCompare(a.job_id);
+    return b.job.job_id.localeCompare(a.job.job_id);
   });
+  return keyed.map((entry) => entry.job);
 }
 
 function upsertJob(list: readonly SyncJobResponse[], job: SyncJobResponse): SyncJobResponse[] {
@@ -300,6 +303,7 @@ interface DryRunOverrideContext {
   canStage: boolean;
   isApplying: () => boolean;
   categories: () => CategoryItemResponse[] | null;
+  categoryMap: () => ReadonlyMap<string, CategoryItemResponse>;
   categoriesLoading: () => boolean;
   overrides: () => Record<string, StagedOverrideEntry>;
   savingCacheKey: () => string | null;
@@ -487,7 +491,7 @@ function OrderReportCard(props: {
                   <ul class="sync-item-list">
                     <For each={split.items}>
                       {(item, itemIdx) => {
-                        const key = () =>
+                        const key = createMemo(() =>
                           itemOverrideKey(
                             props.targetProvider,
                             props.targetAccount,
@@ -495,8 +499,15 @@ function OrderReportCard(props: {
                             overrideOrderId(),
                             item,
                             itemIdx(),
-                          );
-                        const stagedOverride = () => props.overrideCtx?.overrides()[key()];
+                          ),
+                        );
+                        const isEditing = createMemo(() => editingKey() === key());
+                        const isSavingThis = createMemo(
+                          () => props.overrideCtx?.savingCacheKey() === key(),
+                        );
+                        const stagedOverride = createMemo(
+                          () => props.overrideCtx?.overrides()[key()],
+                        );
                         return (
                           <li class="sync-item-row">
                             <div class="sync-item-main">
@@ -544,7 +555,7 @@ function OrderReportCard(props: {
                               <span class="tabular">{formatCurrency(item.price)}</span>
                               <Show when={allowItemEdit()}>
                                 <Show
-                                  when={editingKey() === key()}
+                                  when={isEditing()}
                                   fallback={
                                     <div class="sync-item-actions">
                                       <button
@@ -586,10 +597,7 @@ function OrderReportCard(props: {
                                         class="select sync-override-select"
                                         aria-label={`Override category for ${item.name}`}
                                         value={draftCategoryId()}
-                                        disabled={
-                                          props.overrideCtx?.isApplying() ||
-                                          props.overrideCtx?.savingCacheKey() === key()
-                                        }
+                                        disabled={props.overrideCtx?.isApplying() || isSavingThis()}
                                         onChange={(e) => setDraftCategoryId(e.currentTarget.value)}
                                       >
                                         <option value="">Select category…</option>
@@ -603,17 +611,15 @@ function OrderReportCard(props: {
                                           class="btn-primary sync-btn-compact"
                                           disabled={
                                             props.overrideCtx?.isApplying() ||
-                                            !(props.overrideCtx?.categories() ?? []).some(
-                                              (c) => c.id === draftCategoryId(),
-                                            )
+                                            !props.overrideCtx?.categoryMap().has(draftCategoryId())
                                           }
                                           onClick={() => {
                                             if (props.overrideCtx?.isApplying()) {
                                               return;
                                             }
-                                            const cat = (
-                                              props.overrideCtx?.categories() ?? []
-                                            ).find((c) => c.id === draftCategoryId());
+                                            const cat = props.overrideCtx
+                                              ?.categoryMap()
+                                              .get(draftCategoryId());
                                             if (!cat) {
                                               return;
                                             }
@@ -644,14 +650,12 @@ function OrderReportCard(props: {
                                         class="btn-secondary sync-btn-compact"
                                         disabled={
                                           props.overrideCtx?.savingCacheKey() !== null ||
-                                          !(props.overrideCtx?.categories() ?? []).some(
-                                            (c) => c.id === draftCategoryId(),
-                                          )
+                                          !props.overrideCtx?.categoryMap().has(draftCategoryId())
                                         }
                                         onClick={() => {
-                                          const cat = (props.overrideCtx?.categories() ?? []).find(
-                                            (c) => c.id === draftCategoryId(),
-                                          );
+                                          const cat = props.overrideCtx
+                                            ?.categoryMap()
+                                            .get(draftCategoryId());
                                           if (!cat || !props.overrideCtx) {
                                             return;
                                           }
@@ -665,15 +669,13 @@ function OrderReportCard(props: {
                                             });
                                         }}
                                       >
-                                        {props.overrideCtx?.savingCacheKey() === key()
-                                          ? "Saving…"
-                                          : "Save to cache"}
+                                        {isSavingThis() ? "Saving…" : "Save to cache"}
                                       </button>
                                     </Show>
                                     <button
                                       type="button"
                                       class="btn-secondary sync-btn-compact"
-                                      disabled={props.overrideCtx?.savingCacheKey() === key()}
+                                      disabled={isSavingThis()}
                                       onClick={() => setEditingKey(null)}
                                     >
                                       Cancel
@@ -1624,6 +1626,14 @@ export function SyncView() {
     }
   }
 
+  const eligibleCategoryMap = createMemo(() => {
+    const map = new Map<string, CategoryItemResponse>();
+    for (const cat of eligibleCategories() ?? []) {
+      map.set(cat.id, cat);
+    }
+    return map;
+  });
+
   function makeDryRunOverrideCtx(job: SyncJobResponse): DryRunOverrideContext | undefined {
     if (!job.dry_run || job.status !== "completed") {
       return undefined;
@@ -1633,6 +1643,7 @@ export function SyncView() {
       canStage: job.staged_proposal?.status === "ready",
       isApplying: () => applyingJobId() === jobId,
       categories: eligibleCategories,
+      categoryMap: eligibleCategoryMap,
       categoriesLoading,
       overrides: () => stagedOverridesByJob()[jobId] ?? {},
       savingCacheKey,
@@ -2607,27 +2618,27 @@ export function SyncView() {
           <Show when={recentJobs().length > 1}>
             <div class="sync-job-tabs" role="tablist" aria-label="Completed jobs">
               <For each={recentJobs()}>
-                {(job) => (
-                  <button
-                    type="button"
-                    role="tab"
-                    class={[
-                      "sync-job-chip",
-                      { "sync-job-chip-active": selectedJob()?.job_id === job.job_id },
-                    ]}
-                    aria-selected={selectedJob()?.job_id === job.job_id ? "true" : "false"}
-                    onClick={() => commitSelectedJobId(job.job_id)}
-                  >
-                    <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
-                      {job.status}
-                    </StatusBadge>
-                    <ProviderMark provider={job.provider} size="sm" />
-                    <span>{formatTargetLabel(job.provider, job.account)}</span>
-                    <Show when={job.dry_run}>
-                      <span class="meta-label">dry-run</span>
-                    </Show>
-                  </button>
-                )}
+                {(job) => {
+                  const isSelected = createMemo(() => selectedJob()?.job_id === job.job_id);
+                  return (
+                    <button
+                      type="button"
+                      role="tab"
+                      class={["sync-job-chip", { "sync-job-chip-active": isSelected() }]}
+                      aria-selected={isSelected() ? "true" : "false"}
+                      onClick={() => commitSelectedJobId(job.job_id)}
+                    >
+                      <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
+                        {job.status}
+                      </StatusBadge>
+                      <ProviderMark provider={job.provider} size="sm" />
+                      <span>{formatTargetLabel(job.provider, job.account)}</span>
+                      <Show when={job.dry_run}>
+                        <span class="meta-label">dry-run</span>
+                      </Show>
+                    </button>
+                  );
+                }}
               </For>
             </div>
           </Show>

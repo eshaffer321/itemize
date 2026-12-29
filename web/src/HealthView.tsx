@@ -164,6 +164,15 @@ export function HealthView() {
     return res.kind === "error" ? res.message : undefined;
   });
 
+  const attentionOrders = createMemo(() => {
+    const s = status();
+    return [...s.failed_orders, ...s.pending_orders, ...s.provisional_orders];
+  });
+  const groupedChecks = createMemo(() => {
+    const report = doctorReport();
+    return report ? groupChecks(report.checks) : [];
+  });
+
   async function handleRunLiveCheck() {
     if (liveChecking()) {
       return;
@@ -308,13 +317,7 @@ export function HealthView() {
         </section>
       </div>
 
-      <Show
-        when={
-          status().pending_orders.length > 0 ||
-          status().provisional_orders.length > 0 ||
-          status().failed_orders.length > 0
-        }
-      >
+      <Show when={attentionOrders().length > 0}>
         <section class="health-section" aria-label="Orders needing attention">
           <ScrollRegion label="Orders needing attention table">
             <table class="runs-table">
@@ -330,13 +333,7 @@ export function HealthView() {
                 </tr>
               </thead>
               <tbody>
-                <For
-                  each={[
-                    ...status().failed_orders,
-                    ...status().pending_orders,
-                    ...status().provisional_orders,
-                  ]}
-                >
+                <For each={attentionOrders()}>
                   {(order) => (
                     <tr>
                       <td class="nowrap">
@@ -429,7 +426,7 @@ export function HealthView() {
               fallback={<p class="empty-state">No diagnostic checks reported.</p>}
             >
               <div class="check-groups">
-                <For each={groupChecks(report().checks)}>
+                <For each={groupedChecks()}>
                   {(section) => (
                     <div class="check-group">
                       <h3 class="group-heading">{groupLabel(section.group)}</h3>

@@ -188,14 +188,23 @@ afterEach(() => {
 
 describe("OwnersView", () => {
   it("renders household members, Shared option, mapping statuses, and active nav link", async () => {
+    let resolveOwners!: (res: Response) => void;
+    const ownersPending = new Promise<Response>((resolve) => {
+      resolveOwners = resolve;
+    });
     const fetchMock = vi.fn((url: string) => {
-      if (url === "/api/owners") return Promise.resolve(jsonResponse(sampleOwners));
+      if (url === "/api/owners") return ownersPending;
       throw new Error(`unexpected fetch URL: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
 
     const container = mountOwners();
-    expect(container.textContent).toContain("Loading household owners…");
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Loading household owners…");
+    });
+
+    resolveOwners(jsonResponse(sampleOwners));
 
     await vi.waitFor(() => {
       flush();

@@ -492,6 +492,7 @@ code {
   border: 1px solid var(--border);
   border-radius: 0.625rem;
   box-shadow: var(--shadow-sheet);
+  contain: layout style;
 }
 
 .health-section {
@@ -715,6 +716,7 @@ code {
   border-radius: 0.625rem;
   box-shadow: var(--shadow-sheet);
   overflow: hidden;
+  contain: layout style;
 }
 
 .check-row {
@@ -772,6 +774,7 @@ code {
   border-radius: 0.625rem;
   background: var(--surface);
   box-shadow: var(--shadow-sheet);
+  contain: layout style;
 }
 
 .table-wrap:focus-visible {
@@ -1093,6 +1096,7 @@ code {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
+  contain: layout style;
 }
 
 .split-bar-compact {
@@ -1423,6 +1427,7 @@ code {
   border: 1px solid var(--border);
   border-radius: 0.625rem;
   box-shadow: var(--shadow-sheet);
+  contain: layout style;
 }
 
 .field {
@@ -1467,6 +1472,7 @@ code {
   border: 1px solid var(--border);
   border-radius: 0.625rem;
   box-shadow: var(--shadow-sheet);
+  contain: layout style;
 }
 
 .drawer {

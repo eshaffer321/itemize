@@ -244,16 +244,25 @@ afterEach(() => {
 
 describe("TransactionsView", () => {
   it("loads default transactions without fetching categories on mount and marks nav active", async () => {
+    let resolveTxns!: (res: Response) => void;
+    const txnsPending = new Promise<Response>((resolve) => {
+      resolveTxns = resolve;
+    });
     const fetchMock = vi.fn((url: string) => {
       if (url === "/api/transactions?days_back=30&limit=50&offset=0") {
-        return Promise.resolve(jsonResponse(page1Response));
+        return txnsPending;
       }
       throw new Error(`unexpected fetch URL: ${url}`);
     });
     vi.stubGlobal("fetch", fetchMock);
 
     const container = mountTransactions();
-    expect(container.textContent).toContain("Loading transactions…");
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Loading transactions…");
+    });
+
+    resolveTxns(jsonResponse(page1Response));
 
     await vi.waitFor(() => {
       flush();
