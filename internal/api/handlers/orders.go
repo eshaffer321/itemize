@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,37 +38,64 @@ func (h *OrdersHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid query string"))
+		return
+	}
+
 	var runID int64
-	if rawRunID := strings.TrimSpace(r.URL.Query().Get("run_id")); rawRunID != "" {
-		parsed, err := strconv.ParseInt(rawRunID, 10, 64)
-		if err != nil || parsed < 1 {
+	if rawRunID := strings.TrimSpace(q.Get("run_id")); rawRunID != "" {
+		parsed, parseErr := strconv.ParseInt(rawRunID, 10, 64)
+		if parseErr != nil || parsed < 1 {
 			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid run_id parameter: must be a positive integer"))
 			return
 		}
 		runID = parsed
 	}
 
-	needsReview, err := ParseOptionalBoolParam(r, "needs_review")
-	if err != nil {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid needs_review parameter: must be a boolean"))
-		return
+	var needsReview *bool
+	if rawNeedsReview := strings.TrimSpace(q.Get("needs_review")); rawNeedsReview != "" {
+		parsed, parseErr := strconv.ParseBool(rawNeedsReview)
+		if parseErr != nil {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid needs_review parameter: must be a boolean"))
+			return
+		}
+		needsReview = &parsed
 	}
 
 	threshold := appcache.ResolveReviewThreshold(h.cfg)
 
+	parseInt := func(name string, defaultVal int) int {
+		if raw := q.Get(name); raw != "" {
+			if v, parseErr := strconv.Atoi(raw); parseErr == nil {
+				return v
+			}
+		}
+		return defaultVal
+	}
+	parseBool := func(name string, defaultVal bool) bool {
+		if raw := q.Get(name); raw != "" {
+			if v, parseErr := strconv.ParseBool(raw); parseErr == nil {
+				return v
+			}
+		}
+		return defaultVal
+	}
+
 	// Parse query parameters
 	filters := storage.OrderFilters{
-		Provider:        r.URL.Query().Get("provider"),
-		Status:          r.URL.Query().Get("status"),
-		Search:          r.URL.Query().Get("search"),
+		Provider:        q.Get("provider"),
+		Status:          q.Get("status"),
+		Search:          q.Get("search"),
 		RunID:           runID,
 		NeedsReview:     needsReview,
 		ReviewThreshold: threshold,
-		DaysBack:        ParseIntParam(r, "days_back", 0),
-		Limit:           ParseIntParam(r, "limit", 50),
-		Offset:          ParseIntParam(r, "offset", 0),
-		OrderBy:         r.URL.Query().Get("order_by"),
-		OrderDesc:       ParseBoolParam(r, "order_desc", true),
+		DaysBack:        parseInt("days_back", 0),
+		Limit:           parseInt("limit", 50),
+		Offset:          parseInt("offset", 0),
+		OrderBy:         q.Get("order_by"),
+		OrderDesc:       parseBool("order_desc", true),
 	}
 	if filters.Offset < 0 {
 		filters.Offset = 0

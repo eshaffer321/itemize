@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -119,11 +121,15 @@ func (b *syncApplyQueryBuilder) Execute(context.Context) (*monarch.TransactionLi
 }
 
 type syncApplyTxSvc struct {
-	txns map[string]*monarch.Transaction
-	cats []*monarch.TransactionCategory
+	mu      sync.Mutex
+	txns    map[string]*monarch.Transaction
+	updates map[string]*monarch.UpdateTransactionParams
+	cats    []*monarch.TransactionCategory
 }
 
 func (s *syncApplyTxSvc) Query() monarch.TransactionQueryBuilder {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	list := make([]*monarch.Transaction, 0, len(s.txns))
 	for _, tx := range s.txns {
 		list = append(list, tx)
@@ -131,6 +137,8 @@ func (s *syncApplyTxSvc) Query() monarch.TransactionQueryBuilder {
 	return &syncApplyQueryBuilder{txns: list}
 }
 func (s *syncApplyTxSvc) Get(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if tx, ok := s.txns[id]; ok {
 		return &monarch.TransactionDetails{Transaction: tx}, nil
 	}
@@ -139,7 +147,14 @@ func (s *syncApplyTxSvc) Get(_ context.Context, id string) (*monarch.Transaction
 func (s *syncApplyTxSvc) Create(context.Context, *monarch.CreateTransactionParams) (*monarch.Transaction, error) {
 	return nil, nil
 }
-func (s *syncApplyTxSvc) Update(_ context.Context, id string, _ *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+func (s *syncApplyTxSvc) Update(_ context.Context, id string, params *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.updates == nil {
+		s.updates = make(map[string]*monarch.UpdateTransactionParams)
+	}
+	cp := *params
+	s.updates[id] = &cp
 	return s.txns[id], nil
 }
 func (s *syncApplyTxSvc) Delete(context.Context, string) error { return nil }
@@ -255,7 +270,15 @@ func TestSyncHandler_ApplySync(t *testing.T) {
 			return err == nil && j.Status == service.StatusCompleted
 		}, 3*time.Second, 10*time.Millisecond)
 
-		// GET /api/sync/{dryID} reflects applied state.
+		// Assert the HTTP override actually reached Monarch Update with cat_home.
+		txSvc.mu.Lock()
+		upd := txSvc.updates["tx-h-1"]
+		txSvc.mu.Unlock()
+		require.NotNil(t, upd, "Monarch Update must have been called for tx-h-1")
+		require.NotNil(t, upd.CategoryID)
+		assert.Equal(t, "cat_home", *upd.CategoryID)
+
+		// GET /api/sync/{dryID} reflects applied state and RFC3339 UTC timestamps.
 		statusReq := httptest.NewRequest(http.MethodGet, "/api/sync/"+dryID, nil)
 		rctx := chi.NewRouteContext()
 		rctx.URLParams.Add("jobId", dryID)
@@ -268,6 +291,17 @@ func TestSyncHandler_ApplySync(t *testing.T) {
 		require.NotNil(t, jobResp.StagedProposal)
 		assert.Equal(t, "applied", jobResp.StagedProposal.Status)
 		assert.Equal(t, resp.JobID, jobResp.StagedProposal.AppliedJobID)
+		assert.True(t, strings.HasSuffix(jobResp.StagedProposal.StagedAt, "Z"), "staged_at must be RFC3339 UTC")
+		assert.True(t, strings.HasSuffix(jobResp.StagedProposal.ExpiresAt, "Z"), "expires_at must be RFC3339 UTC")
+		stagedAt, err := time.Parse(time.RFC3339, jobResp.StagedProposal.StagedAt)
+		require.NoError(t, err)
+		expiresAt, err := time.Parse(time.RFC3339, jobResp.StagedProposal.ExpiresAt)
+		require.NoError(t, err)
+		assert.True(t, expiresAt.After(stagedAt))
+		require.NotNil(t, jobResp.StagedProposal.AppliedAt)
+		assert.True(t, strings.HasSuffix(*jobResp.StagedProposal.AppliedAt, "Z"), "applied_at must be RFC3339 UTC")
+		_, err = time.Parse(time.RFC3339, *jobResp.StagedProposal.AppliedAt)
+		require.NoError(t, err)
 
 		// Second apply returns 409 proposal_already_applied.
 		rec2 := callApplyHandler(h, dryID, body, "application/json")

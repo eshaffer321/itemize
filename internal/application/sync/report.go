@@ -132,6 +132,7 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 
 	return FormattedOrderReport{
 		OrderID:                 r.OrderID,
+		StagedOrderID:           r.StagedOrderID,
 		OrderDate:               orderDate,
 		OrderTotal:              r.OrderTotal,
 		Outcome:                 string(r.Outcome),
@@ -182,6 +183,7 @@ type SplitReport struct {
 // pending, refunded, or errored order.
 type OrderReport struct {
 	OrderID                 string
+	StagedOrderID           string
 	OrderDate               time.Time
 	OrderTotal              float64
 	Outcome                 OrderOutcome
@@ -341,6 +343,7 @@ func buildOrderReportAt(
 	if len(res.Refunds) > 0 && res.Transaction != nil && res.Refunds[0].Transaction != nil &&
 		res.Transaction.ID == res.Refunds[0].Transaction.ID {
 		report.Outcome = OutcomeRefund
+		report.StagedOrderID = order.GetID() + "#refund"
 		refundOffset = 1
 	}
 	populateProcessedReport(&report, order, res, catNames, refundOffset)
@@ -384,10 +387,11 @@ func formatFreshPendingReason(skipReason string, age int) string {
 
 func buildInlineRefundReport(order providers.Order, refund handlers.RefundProcessResult, catNames map[string]string) OrderReport {
 	r := OrderReport{
-		OrderID:    order.GetID(),
-		OrderDate:  order.GetDate(),
-		OrderTotal: refund.Amount,
-		Outcome:    OutcomeRefund,
+		OrderID:       order.GetID(),
+		StagedOrderID: order.GetID() + "#refund",
+		OrderDate:     order.GetDate(),
+		OrderTotal:    refund.Amount,
+		Outcome:       OutcomeRefund,
 	}
 	if refund.Transaction != nil {
 		r.TransactionID = refund.Transaction.ID

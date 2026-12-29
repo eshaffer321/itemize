@@ -44,6 +44,7 @@ type FormattedSplitReport struct {
 // by CLI JSON output and HTTP API responses.
 type FormattedOrderReport struct {
 	OrderID                 string                 `json:"order_id"`
+	StagedOrderID           string                 `json:"staged_order_id,omitempty"`
 	OrderDate               string                 `json:"order_date,omitempty"`
 	OrderTotal              float64                `json:"order_total"`
 	Outcome                 string                 `json:"outcome"`

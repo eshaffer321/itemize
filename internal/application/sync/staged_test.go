@@ -845,4 +845,115 @@ func TestStagedReplay_SingleAmazonRefund_WalmartMixed_AndMultiTargetOverrides(t 
 		require.Len(t, staged.AmazonReturns, 2, "already-processed sibling return must be excluded from staged AmazonReturns")
 		assert.Equal(t, []string{"RMA-S1", "RMA-S2"}, []string{staged.AmazonReturns[0].RMAID, staged.AmazonReturns[1].RMAID})
 	})
+
+	t.Run("unchanged staged category removed in live Monarch fails drift unless replaced by eligible override", func(t *testing.T) {
+		ord := stagedTestOrder{id: "COSTCO-CAT-1", date: issued, total: 15.00, providerName: "Costco"}
+		staged := StagedTargetData{
+			Target: targets.Target{Provider: "costco"},
+			Entries: []StagedOrderEntry{
+				{
+					OrderID:           "COSTCO-CAT-1",
+					Kind:              handlers.ReviewKindOrder,
+					TransactionID:     "tx-c1",
+					TransactionIDs:    []string{"tx-c1"},
+					TransactionAmount: -15.00,
+					TransactionCount:  1,
+					Items:             []categorizer.Item{{Name: "Milk", Price: 15.00, Quantity: 1}},
+					Categorizations:   []categorizer.ItemCategorization{{ItemName: "Milk", CategoryID: "cat_home", CategoryName: "Household", Source: categorizer.SourceLLM, Confidence: 0.9}},
+				},
+			},
+			Categories: eligible,
+		}
+
+		// Without overrides: cat_home was disabled in live Monarch -> must reject before writing.
+		replayNoOv := BuildStagedReplay(staged, 0, nil, true)
+		_, err := replayNoOv.Reviewer(context.Background(), handlers.ReviewRequest{
+			Order:            ord,
+			Transaction:      &monarch.Transaction{ID: "tx-c1", Amount: -15.00},
+			TransactionIDs:   []string{"tx-c1"},
+			Result:           &splitter.SplitResult{Items: staged.Entries[0].Items, Categorizations: staged.Entries[0].Categorizations},
+			Categories:       []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}},
+			Kind:             handlers.ReviewKindOrder,
+			TransactionCount: 1,
+		})
+		require.ErrorIs(t, err, ErrStagedProposalDrift)
+		assert.False(t, replayNoOv.AllEntriesApplied())
+
+		// With an eligible override replacing obsolete cat_home -> cat_groc -> must succeed.
+		resolved, err := ValidateOverrides([]StagedTargetData{staged}, []ItemOverrideInput{
+			{OrderID: "COSTCO-CAT-1", ItemName: "Milk", CategoryID: "cat_groc"},
+		})
+		require.NoError(t, err)
+		replayOv := BuildStagedReplay(staged, 0, resolved, true)
+		dec, err := replayOv.Reviewer(context.Background(), handlers.ReviewRequest{
+			Order:            ord,
+			Transaction:      &monarch.Transaction{ID: "tx-c1", Amount: -15.00},
+			TransactionIDs:   []string{"tx-c1"},
+			Result:           &splitter.SplitResult{Items: staged.Entries[0].Items, Categorizations: staged.Entries[0].Categorizations},
+			Categories:       []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}},
+			Kind:             handlers.ReviewKindOrder,
+			TransactionCount: 1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "cat_groc", dec.Categorizations[0].CategoryID)
+		assert.True(t, replayOv.AllEntriesApplied())
+	})
+
+	t.Run("two single Amazon returns from same parent order disambiguate via canonical staged_order_id", func(t *testing.T) {
+		ret1 := amazonprovider.ReturnRecord{OrderID: "AMZ-DUP", RMAID: "RMA-A", RefundAmount: 10.00, HasRefundTotal: true, RefundIssuedAt: &issued}
+		ret2 := amazonprovider.ReturnRecord{OrderID: "AMZ-DUP", RMAID: "RMA-B", RefundAmount: 12.00, HasRefundTotal: true, RefundIssuedAt: &issued}
+		rf1 := amazonprovider.NewRefundOrder(ret1)
+		rf2 := amazonprovider.NewRefundOrder(ret2)
+
+		rec := NewStageRecorder(targets.Target{Provider: "amazon"}, false, false, "")
+		rec.OnOrdersFetched(nil, []amazonprovider.ReturnRecord{ret1, ret2})
+		for _, pair := range []struct {
+			rf    *amazonprovider.RefundOrder
+			txnID string
+			amt   float64
+		}{
+			{rf1, "tx-ra", 10.00},
+			{rf2, "tx-rb", 12.00},
+		} {
+			_, err := rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+				Order:          pair.rf,
+				Transaction:    &monarch.Transaction{ID: pair.txnID, Amount: pair.amt},
+				TransactionIDs: []string{pair.txnID},
+				Result: &splitter.SplitResult{
+					Items:           []categorizer.Item{{Name: "Lamp", Price: pair.amt, Quantity: 1}},
+					Categorizations: []categorizer.ItemCategorization{{ItemName: "Lamp", CategoryID: "cat_home", CategoryName: "Household"}},
+				},
+				Categories:       eligible,
+				Kind:             handlers.ReviewKindRefund,
+				TransactionCount: 1,
+			})
+			require.NoError(t, err)
+		}
+
+		staged := rec.Finalize(&Result{
+			OrderReports: []OrderReport{
+				{OrderID: "AMZ-DUP", StagedOrderID: rf1.GetID(), TransactionID: "tx-ra", Outcome: OutcomeRefund},
+				{OrderID: "AMZ-DUP", StagedOrderID: rf2.GetID(), TransactionID: "tx-rb", Outcome: OutcomeRefund},
+			},
+		})
+		require.NotNil(t, staged)
+		require.Len(t, staged.Entries, 2)
+
+		idx0 := 0
+		// Using canonical staged_order_id disambiguates both returns cleanly.
+		resolved, err := ValidateOverrides([]StagedTargetData{*staged}, []ItemOverrideInput{
+			{OrderID: rf1.GetID(), Kind: "refund", ItemName: "Lamp", ItemIndex: &idx0, CategoryID: "cat_groc"},
+			{OrderID: rf2.GetID(), Kind: "refund", ItemName: "Lamp", ItemIndex: &idx0, CategoryID: "cat_home"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resolved, 2)
+		assert.Equal(t, 0, resolved[0].EntryIdx)
+		assert.Equal(t, 1, resolved[1].EntryIdx)
+
+		// Ambiguous parent order ID without canonical staged refund ID is still rejected.
+		_, err = ValidateOverrides([]StagedTargetData{*staged}, []ItemOverrideInput{
+			{OrderID: "AMZ-DUP", Kind: "refund", ItemName: "Lamp", ItemIndex: &idx0, CategoryID: "cat_groc"},
+		})
+		require.ErrorIs(t, err, ErrInvalidOverride)
+	})
 }

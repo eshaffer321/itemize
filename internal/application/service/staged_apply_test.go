@@ -734,3 +734,83 @@ func TestSyncService_ApplyStagedProposal_DriftMarksSourceFailedAndChecksRefundDe
 	})
 	require.ErrorIs(t, err, ErrProposalStale)
 }
+
+func TestSyncService_ApplyStagedProposal_PartialSkipMarksSourceFailed(t *testing.T) {
+	testenv.Isolate(t)
+
+	orderDate := time.Now().AddDate(0, 0, -1).Truncate(24 * time.Hour)
+	order1 := syncTestOrder{
+		id:           "COSTCO-PART-1",
+		date:         orderDate,
+		total:        20.00,
+		providerName: "Costco",
+		items:        []providers.OrderItem{syncTestItem{name: "Coffee", price: 20.00}},
+	}
+	order2 := syncTestOrder{
+		id:           "COSTCO-PART-2",
+		date:         orderDate,
+		total:        30.00,
+		providerName: "Costco",
+		items:        []providers.OrderItem{syncTestItem{name: "Olive Oil", price: 30.00}},
+	}
+
+	txSvc := &applyTestTxService{
+		txns: map[string]*monarch.Transaction{
+			"tx-part-1": {
+				ID:       "tx-part-1",
+				Amount:   -20.00,
+				Date:     monarch.Date{Time: orderDate},
+				Merchant: &monarch.Merchant{ID: "m1", Name: "Costco"},
+			},
+			"tx-part-2": {
+				ID:       "tx-part-2",
+				Amount:   -30.00,
+				Date:     monarch.Date{Time: orderDate},
+				Merchant: &monarch.Merchant{ID: "m1", Name: "Costco"},
+			},
+		},
+		splits: make(map[string][]*monarch.TransactionSplit),
+		categories: []*monarch.TransactionCategory{
+			{ID: "cat_groc", Name: "Groceries", Group: &monarch.CategoryGroup{ID: "g1", Name: "Food", Type: "expense"}},
+		},
+	}
+	sc := &clients.Clients{
+		Monarch:     &monarch.Client{Transactions: txSvc},
+		Categorizer: categorizer.NewCategorizerWithBackend(&applyTestBackend{}, nil),
+	}
+	repo := storage.NewMockRepository()
+	svc := NewSyncService(&config.Config{}, sc, repo, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &applyTestProvider{name: "costco", display: "Costco", orders: []providers.Order{order1, order2}}, nil
+		},
+	})
+
+	dryID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true, LookbackDays: 14})
+	require.NoError(t, err)
+	dryJob := waitJobTerminal(t, svc, dryID)
+	require.NotNil(t, dryJob.StagedProposal)
+	assert.Equal(t, 2, dryJob.StagedProposal.ApplicableOrders)
+
+	// Before apply, tx-part-1 gains HasSplits in Monarch -> order1 skips before review while order2 applies.
+	txSvc.mu.Lock()
+	txSvc.txns["tx-part-1"].HasSplits = true
+	txSvc.mu.Unlock()
+
+	applyStart, err := svc.ApplyStagedProposal(context.Background(), dryID, ApplyProposalRequest{
+		ProposalHash: dryJob.StagedProposal.ProposalHash,
+		Confirm:      true,
+	})
+	require.NoError(t, err)
+	applyJob := waitJobTerminal(t, svc, applyStart.JobID)
+	require.Equal(t, StatusCompleted, applyJob.Status)
+	require.NotNil(t, applyJob.Result)
+	assert.Equal(t, 1, applyJob.Result.ProcessedCount)
+	assert.Equal(t, 1, applyJob.Result.SkippedCount)
+
+	// Because only 1 of 2 staged entries applied, source proposal must NOT be marked applied.
+	sourceAfter, err := svc.GetSyncJob(dryID)
+	require.NoError(t, err)
+	require.NotNil(t, sourceAfter.StagedProposal)
+	assert.Equal(t, ProposalStatusFailed, sourceAfter.StagedProposal.Status)
+	assert.Nil(t, sourceAfter.StagedProposal.AppliedAt)
+}

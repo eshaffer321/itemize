@@ -549,7 +549,7 @@ export function CacheView() {
   }
 
   async function handleDeleteKey(key: string) {
-    if (deletingKey() !== null || bulkBusy()) {
+    if (deletingKey() !== null || bulkBusy() || savingKey() !== null) {
       return;
     }
     setDeletingKey(key);
@@ -602,7 +602,7 @@ export function CacheView() {
   }
 
   async function handleConfirmPatternDelete(pattern: string) {
-    if (bulkBusy() || deletingKey() !== null) {
+    if (bulkBusy() || deletingKey() !== null || savingKey() !== null) {
       return;
     }
     setBulkBusy(true);
@@ -640,7 +640,7 @@ export function CacheView() {
   }
 
   async function handleConfirmClearAll() {
-    if (bulkBusy() || deletingKey() !== null) {
+    if (bulkBusy() || deletingKey() !== null || savingKey() !== null) {
       return;
     }
     setBulkBusy(true);
@@ -960,7 +960,12 @@ export function CacheView() {
               <button
                 type="submit"
                 class="btn-secondary"
-                disabled={bulkBusy() || deletingKey() !== null || !patternDraft().trim()}
+                disabled={
+                  bulkBusy() ||
+                  deletingKey() !== null ||
+                  savingKey() !== null ||
+                  !patternDraft().trim()
+                }
               >
                 Delete by pattern
               </button>
@@ -968,7 +973,7 @@ export function CacheView() {
             <button
               type="button"
               class="btn-danger"
-              disabled={bulkBusy() || deletingKey() !== null}
+              disabled={bulkBusy() || deletingKey() !== null || savingKey() !== null}
               onClick={() => {
                 setCacheError(null);
                 setConfirmMode({ kind: "clear" });
@@ -988,7 +993,7 @@ export function CacheView() {
                   <button
                     type="button"
                     class="btn-danger"
-                    disabled={bulkBusy()}
+                    disabled={bulkBusy() || savingKey() !== null}
                     onClick={() => void handleConfirmPatternDelete(pattern())}
                   >
                     {bulkBusy() ? "Deleting…" : "Confirm delete pattern"}
@@ -1013,7 +1018,7 @@ export function CacheView() {
                 <button
                   type="button"
                   class="btn-danger"
-                  disabled={bulkBusy()}
+                  disabled={bulkBusy() || savingKey() !== null}
                   onClick={() => void handleConfirmClearAll()}
                 >
                   {bulkBusy() ? "Clearing…" : "Confirm clear all"}

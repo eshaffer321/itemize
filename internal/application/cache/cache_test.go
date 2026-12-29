@@ -373,4 +373,34 @@ func TestUpsertUserOverride(t *testing.T) {
 		assert.Equal(t, "Organic Oats 32oz", entry.ItemName)
 		assert.Equal(t, storage.CacheSourceUser, entry.Source)
 	})
+
+	t.Run("returns lookup error before writing when updating by cache_key only", func(t *testing.T) {
+		peekErr := errors.New("sqlite busy")
+		repo := &failingPeekCacheRepo{
+			Repository: storage.NewMockRepository(),
+			peekErr:    peekErr,
+		}
+		_, err := UpsertUserOverride(repo, UpsertUserOverrideInput{
+			CacheKey:     "organic oats",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+		})
+		require.ErrorIs(t, err, peekErr)
+		assert.False(t, repo.upserted, "must not overwrite display name when lookup fails")
+	})
+}
+
+type failingPeekCacheRepo struct {
+	storage.Repository
+	peekErr  error
+	upserted bool
+}
+
+func (r *failingPeekCacheRepo) PeekCachedCategory(string) (*storage.CategoryCacheEntry, error) {
+	return nil, r.peekErr
+}
+
+func (r *failingPeekCacheRepo) UpsertCachedCategoryPreserving(*storage.CategoryCacheEntry) (bool, error) {
+	r.upserted = true
+	return true, nil
 }

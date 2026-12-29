@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"math"
 	"path/filepath"
 	"testing"
 	"time"
@@ -62,6 +63,14 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 				Source:       CacheSourceLLM,
 				Confidence:   nil,
 			},
+			{
+				CacheKey:     "llm inf confidence",
+				ItemName:     "LLM Inf Confidence",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       CacheSourceLLM,
+				Confidence:   floatPtr(math.Inf(1)),
+			},
 		}
 		for i := range entries {
 			require.NoError(t, repo.UpsertCachedCategory(&entries[i]))
@@ -84,10 +93,10 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 
 			llm, err := repo.ListCachedCategoriesFiltered(CategoryCacheFilter{Source: CacheSourceLLM})
 			require.NoError(t, err)
-			assert.Len(t, llm, 3)
+			assert.Len(t, llm, 4)
 		})
 
-		t.Run("needs_review=true returns only low/nil confidence llm entries", func(t *testing.T) {
+		t.Run("needs_review=true returns only low/nil/non-finite confidence llm entries", func(t *testing.T) {
 			rows, err := repo.ListCachedCategoriesFiltered(CategoryCacheFilter{
 				NeedsReview:     boolPtr(true),
 				ReviewThreshold: 0.75,
@@ -97,7 +106,7 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 			for _, r := range rows {
 				keys = append(keys, r.CacheKey)
 			}
-			assert.ElementsMatch(t, []string{"llm mid gadget", "llm unknown milk"}, keys)
+			assert.ElementsMatch(t, []string{"llm mid gadget", "llm unknown milk", "llm inf confidence"}, keys)
 		})
 
 		t.Run("needs_review=false returns confirmed and high-confidence llm entries", func(t *testing.T) {
@@ -119,8 +128,11 @@ func TestListCachedCategoriesFiltered_SQLiteAndMockParity(t *testing.T) {
 				ReviewThreshold: 0.50,
 			})
 			require.NoError(t, err)
-			require.Len(t, rows, 1)
-			assert.Equal(t, "llm unknown milk", rows[0].CacheKey)
+			keys := make([]string, 0, len(rows))
+			for _, r := range rows {
+				keys = append(keys, r.CacheKey)
+			}
+			assert.ElementsMatch(t, []string{"llm unknown milk", "llm inf confidence"}, keys)
 		})
 
 		t.Run("query + source + needs_review + limit apply limit after filtering", func(t *testing.T) {
@@ -350,6 +362,38 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 			}
 			assert.ElementsMatch(t, []string{"ORD-UNASSIGNED", "ORD-EXPLICIT"}, ids)
 		})
+
+		t.Run("padded provenance whitespace matches RecordNeedsReview across SQLite and mock", func(t *testing.T) {
+			paddedRec := &ProcessingRecord{
+				RunID:       run2,
+				OrderID:     "ORD-PADDED-LLM",
+				Provider:    "costco",
+				OrderDate:   time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC),
+				ProcessedAt: time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC),
+				Status:      "success",
+				Items: []OrderItem{
+					{Name: "Padded Item", CategoryID: "cat_groc", Source: " llm ", Confidence: 0.50},
+				},
+			}
+			require.NoError(t, repo.SaveRecord(paddedRec))
+			assert.True(t, RecordNeedsReview(paddedRec, 0.75))
+
+			resTrue, err := repo.ListOrders(OrderFilters{NeedsReview: boolPtr(true), ReviewThreshold: 0.75})
+			require.NoError(t, err)
+			var idsTrue []string
+			for _, o := range resTrue.Orders {
+				idsTrue = append(idsTrue, o.OrderID)
+			}
+			assert.Contains(t, idsTrue, "ORD-PADDED-LLM")
+
+			resFalse, err := repo.ListOrders(OrderFilters{NeedsReview: boolPtr(false), ReviewThreshold: 0.75})
+			require.NoError(t, err)
+			var idsFalse []string
+			for _, o := range resFalse.Orders {
+				idsFalse = append(idsFalse, o.OrderID)
+			}
+			assert.NotContains(t, idsFalse, "ORD-PADDED-LLM")
+		})
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
@@ -364,7 +408,7 @@ func TestListOrders_RunIDAndNeedsReview_SQLiteAndMockParity(t *testing.T) {
 		require.NoError(t, err)
 		res, err := store.ListOrders(OrderFilters{NeedsReview: boolPtr(true)})
 		require.NoError(t, err)
-		assert.Equal(t, 3, res.TotalCount)
+		assert.Equal(t, 4, res.TotalCount)
 	})
 
 	t.Run("mock", func(t *testing.T) {

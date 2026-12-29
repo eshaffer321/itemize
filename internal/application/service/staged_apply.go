@@ -500,7 +500,7 @@ func (s *SyncService) runStagedSingleApplyJob(
 		return
 	}
 
-	s.completeJobWithStage(job.ID, result, nil)
+	s.completeJobWithStage(job.ID, result, nil, replay.AllEntriesApplied())
 }
 
 func (s *SyncService) runStagedMultiApplyJob(
@@ -545,12 +545,14 @@ func (s *SyncService) runStagedMultiApplyJob(
 	var completedFetchedOrders int
 	var currentTargetTotal int
 	targetIndex := 0
+	targetReplays := make([]appsync.StagedReplay, 0, len(stagedTargets))
 
 	runTargetFn := func(tctx context.Context, target targets.Target, claims *appsync.TransactionClaims) (*appsync.Result, error) {
 		idx := targetIndex
 		targetIndex++
 		st := stagedTargets[idx]
 		replay := appsync.BuildStagedReplay(st, idx, resolvedOverrides, saveOverrides)
+		targetReplays = append(targetReplays, replay)
 
 		var targetProcessed, targetSkipped, targetErrored int
 		reportProgress := func() {
@@ -671,7 +673,14 @@ func (s *SyncService) runStagedMultiApplyJob(
 		return
 	}
 
-	s.completeMultiJobWithStage(job.ID, completedFetchedOrders, nil)
+	allApplied := len(targetReplays) == len(stagedTargets)
+	for _, replay := range targetReplays {
+		if !replay.AllEntriesApplied() {
+			allApplied = false
+			break
+		}
+	}
+	s.completeMultiJobWithStage(job.ID, completedFetchedOrders, nil, allApplied)
 }
 
 func (s *SyncService) checkStagedOrdersUnprocessed(stagedTargets []appsync.StagedTargetData) error {

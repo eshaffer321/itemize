@@ -136,7 +136,11 @@ func UpsertUserOverride(repo storage.CategoryCacheRepository, in UpsertUserOverr
 
 	itemName := strings.TrimSpace(in.ItemName)
 	if itemName == "" {
-		if existing, err := repo.PeekCachedCategory(key); err == nil && existing != nil && strings.TrimSpace(existing.ItemName) != "" {
+		existing, err := repo.PeekCachedCategory(key)
+		if err != nil {
+			return nil, fmt.Errorf("lookup existing category cache entry: %w", err)
+		}
+		if existing != nil && strings.TrimSpace(existing.ItemName) != "" {
 			itemName = existing.ItemName
 		} else {
 			itemName = key

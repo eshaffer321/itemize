@@ -3030,6 +3030,9 @@ describe("SyncView", () => {
       expect(document.body.querySelector('a[href="/orders?run_id=99"]')?.textContent).toBe(
         "run #99",
       );
+      expect(document.body.querySelector('a[href="/orders?needs_review=true"]')?.textContent).toBe(
+        "Review queue",
+      );
     });
   });
 
@@ -3509,7 +3512,22 @@ describe("SyncView", () => {
     flush();
     expect(document.body.textContent).toContain("Saving…");
 
-    // Resolve the in-flight cache save -> editor closes and notice appears.
+    // While Item A's PUT is still in flight, open Item B (Sparkling Water) and assert its Save to cache is disabled.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    const siblingSaveBtn = findButton("Save to cache");
+    expect(siblingSaveBtn.disabled).toBe(true);
+
+    // Resolve Item A's in-flight cache save -> notice appears and Item B's Save to cache re-enables.
     resolvePut(
       jsonResponse({
         entry: {
@@ -3531,7 +3549,10 @@ describe("SyncView", () => {
       expect(document.body.textContent).toContain(
         'Saved user cache override for "Coffee Beans" → Home Improvement.',
       );
+      expect(findButton("Save to cache").disabled).toBe(false);
     });
+    findButton("Cancel").click();
+    flush();
 
     // 2. While apply submission is in flight, Edit buttons are disabled; on 202 Accepted, dry-run transitions immediately to Applying.
     findButton("Review & apply to Monarch…").click();
@@ -3581,6 +3602,262 @@ describe("SyncView", () => {
       expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
         "Staged dry-run expired: proposal TTL elapsed",
       );
+    });
+  });
+
+  it("recovers from dry-run editor category 502 and cache PUT 500 errors, and clears token on 401", async () => {
+    setStoredToken("editor-token-1");
+    let catAttempt = 0;
+    let putAttempt = 0;
+    const baseRes = singleCompletedJob.result;
+    if (!baseRes) {
+      throw new Error("missing base fixture");
+    }
+    const cleanDryJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      result: { ...baseRes, non_order_errors: [] },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [cleanDryJob], count: 1 }),
+        categories: async () => {
+          catAttempt += 1;
+          if (catAttempt === 1) {
+            return jsonResponse(
+              { code: ErrCodeMonarchAuthFailed, message: "Monarch login expired" },
+              502,
+            );
+          }
+          return jsonResponse({
+            count: 2,
+            categories: [
+              { id: "cat-groceries", name: "Groceries", eligible: true },
+              { id: "cat-home", name: "Home Improvement", eligible: true },
+            ],
+          });
+        },
+        putCache: async () => {
+          putAttempt += 1;
+          if (putAttempt === 1) {
+            return jsonResponse({ code: "internal_error", message: "sqlite write failed" }, 500);
+          }
+          if (putAttempt === 2) {
+            return jsonResponse({
+              entry: {
+                cache_key: "sparkling water",
+                item_name: "Sparkling Water",
+                category_id: "cat-home",
+                category_name: "Home Improvement",
+                source: "user",
+                confidence: 1,
+                needs_review: false,
+                hit_count: 1,
+                created_at: "2026-12-26T12:00:00Z",
+                updated_at: "2026-12-26T12:00:00Z",
+                last_used_at: "2026-12-26T12:00:00Z",
+              },
+            });
+          }
+          return jsonResponse({ code: ErrCodeUnauthorized, message: "token rejected" }, 401);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Sparkling Water");
+    });
+
+    // 1. Category load fails with 502 -> token preserved, Retry categories recovers cleanly.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch authentication failed: Monarch login expired. Local API token preserved.",
+      );
+    });
+    expect(getStoredToken()).toBe("editor-token-1");
+
+    findButton("Retry categories").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        document.body.querySelector<HTMLSelectElement>(
+          'select[aria-label="Override category for Sparkling Water"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    // 2. PUT /api/cache fails with 500 -> editor stays open, retry succeeds and unmounts alert.
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Save to cache").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "sqlite write failed",
+      );
+    });
+    expect(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ),
+    ).not.toBeNull();
+    expect(getStoredToken()).toBe("editor-token-1");
+
+    findButton("Save to cache").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.textContent).toContain(
+        'Saved user cache override for "Sparkling Water" → Home Improvement.',
+      );
+    });
+
+    // 3. Subsequent 401 on PUT /api/cache clears stored token and opens TokenPrompt.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Coffee Beans"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Coffee Beans"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Save to cache").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("surfaces failed source-proposal refresh after apply completes and recovers via Retry status refresh", async () => {
+    let sourceGetCount = 0;
+    const baseProposal = {
+      status: "ready",
+      proposal_hash: "sha256-src-err",
+      staged_at: "2026-12-26T12:00:10Z",
+      expires_at: "2026-12-26T12:30:00Z",
+      applicable_orders: 1,
+    };
+    const baseRes = singleCompletedJob.result;
+    if (!baseRes) {
+      throw new Error("missing base fixture");
+    }
+    const cleanRes = { ...baseRes, non_order_errors: [] };
+    const dryJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-src-1",
+      staged_proposal: baseProposal,
+      result: cleanRes,
+    };
+    const liveDone: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "apply-src-1",
+      source_job_id: "dry-src-1",
+      dry_run: false,
+      status: "completed",
+      result: cleanRes,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [dryJob], count: 1 }),
+        applyProposal: async () =>
+          jsonResponse(
+            {
+              job_id: "apply-src-1",
+              source_job_id: "dry-src-1",
+              provider: "costco",
+              account: "personal",
+              status: "pending",
+              proposal_hash: "sha256-src-err",
+            },
+            202,
+          ),
+        getJob: async (jobId) => {
+          if (jobId === "apply-src-1") {
+            return jsonResponse(liveDone);
+          }
+          if (jobId === "dry-src-1") {
+            sourceGetCount += 1;
+            if (sourceGetCount === 1) {
+              return jsonResponse(
+                { code: "internal_error", message: "temporary backend hiccup" },
+                500,
+              );
+            }
+            return jsonResponse({
+              ...dryJob,
+              staged_proposal: {
+                ...baseProposal,
+                status: "applied",
+                applied_job_id: "apply-src-1",
+                applied_at: "2026-12-26T12:01:00Z",
+              },
+            });
+          }
+          throw new Error(`unexpected jobId: ${jobId}`);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Review & apply to Monarch…");
+    });
+
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    // Wait for live apply job to finish and source refresh attempt #1 to fail.
+    await vi.waitFor(() => {
+      expect(sourceGetCount).toBe(1);
+    });
+
+    // Switch back to the dry-run job tab -> shows Applying + recoverable refresh error alert.
+    const dryTab = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Completed jobs"] [role="tab"]',
+      ),
+    ).find((el) => el.textContent?.includes("dry-run"));
+    expect(dryTab).toBeDefined();
+    dryTab?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not refresh proposal status: temporary backend hiccup",
+      );
+    });
+
+    // Clicking Retry status refresh recovers to Applied to Monarch and unmounts the error alert.
+    findButton("Retry status refresh").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.textContent).toContain("Applied to Monarch");
     });
   });
 });

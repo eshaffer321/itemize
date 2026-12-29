@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
 // GetCachedCategory returns the cached entry for cacheKey (nil, nil when absent)
@@ -139,8 +141,10 @@ func (s *Storage) ListCachedCategoriesFiltered(filter CategoryCacheFilter) ([]Ca
 		args = append(args, trimmedSource)
 	}
 	if filter.NeedsReview != nil {
-		threshold := NormalizeReviewThreshold(filter.ReviewThreshold)
-		needsReviewExpr := `(` + normalizedSourceExpr + ` NOT IN ('user', 'learned') AND (confidence IS NULL OR confidence < ?))`
+		threshold := categorizer.ResolveReviewThreshold(&filter.ReviewThreshold, nil)
+		// SQLite stores ±Inf as IEEE-754 infinity outside [-1e308, 1e308]; treat
+		// non-finite confidence as unknown (needs review) to match CacheEntryNeedsReview.
+		needsReviewExpr := `(` + normalizedSourceExpr + ` NOT IN ('user', 'learned') AND (confidence IS NULL OR confidence > 1e308 OR confidence < -1e308 OR confidence < ?))`
 		if *filter.NeedsReview {
 			conds = append(conds, needsReviewExpr)
 		} else {

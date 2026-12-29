@@ -292,7 +292,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			}
 		}
 		var skip *ProcessResult
-		groupSplit, groupOutcome, skip, err = h.gate(ctx, h.splitter, groupView, previewTx, sortedTransactionIDs(candidates...), memberOrderIDs, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
+		groupSplit, groupOutcome, skip, err = h.gate(ctx, h.splitter, groupView, previewTx, SortedTransactionIDs(candidates...), memberOrderIDs, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
 		if err != nil {
 			return nil, "", err
 		}

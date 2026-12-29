@@ -17,6 +17,7 @@ import (
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	// Import migrations package to register Go migrations
 	_ "github.com/eshaffer321/itemize/internal/infrastructure/storage/migrations"
@@ -1104,7 +1105,7 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 		args = append(args, "%"+escapeLikePattern(filters.Search)+"%")
 	}
 	if filters.NeedsReview != nil {
-		threshold := NormalizeReviewThreshold(filters.ReviewThreshold)
+		threshold := categorizer.ResolveReviewThreshold(&filters.ReviewThreshold, nil)
 		existsClause := `EXISTS (
 			SELECT 1
 			FROM json_each(CASE
@@ -1114,13 +1115,13 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 			END) AS item
 			WHERE item.type = 'object'
 			  AND (
-				LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'none'
+				LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'none'
 				OR (
 					(
-						LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'llm'
+						LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'llm'
 						OR (
-							LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'cache'
-							AND LOWER(COALESCE(json_extract(item.value, '$.cache_source'), '')) = 'llm'
+							LOWER(TRIM(COALESCE(json_extract(item.value, '$.source'), ''))) = 'cache'
+							AND LOWER(TRIM(COALESCE(json_extract(item.value, '$.cache_source'), ''))) = 'llm'
 						)
 					)
 					AND (

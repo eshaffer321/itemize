@@ -115,6 +115,32 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 		}
 	}
 
+	startServe := func(t *testing.T, flags *ServeFlags, deps serveDeps) func() error {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		var stopOnce sync.Once
+		var stopErr error
+		stop := func() error {
+			stopOnce.Do(func() {
+				cancel()
+				select {
+				case stopErr = <-errCh:
+				case <-time.After(5 * time.Second):
+					stopErr = errors.New("timed out waiting for runServe shutdown")
+				}
+			})
+			return stopErr
+		}
+		t.Cleanup(func() {
+			_ = stop()
+		})
+		go func() {
+			errCh <- runServe(ctx, &config.Config{}, flags, deps)
+		}()
+		return stop
+	}
+
 	t.Run("opens actual bound loopback URL after listening on ephemeral port 0", func(t *testing.T) {
 		type probeResult struct {
 			url    string
@@ -135,11 +161,7 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			return nil
 		})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, &config.Config{}, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
-		}()
+		stop := startServe(t, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
 
 		select {
 		case got := <-openedCh:
@@ -151,8 +173,7 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			t.Fatal("timed out waiting for OpenBrowser to be called")
 		}
 
-		cancel()
-		require.NoError(t, <-errCh)
+		require.NoError(t, stop())
 		assert.Contains(t, out.String(), "Web UI available at http://127.0.0.1:")
 	})
 
@@ -191,11 +212,7 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			return nil
 		})
 
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, &config.Config{}, &ServeFlags{Host: "localhost", Port: freePort, Open: true}, deps)
-		}()
+		stop := startServe(t, &ServeFlags{Host: "localhost", Port: freePort, Open: true}, deps)
 
 		select {
 		case got := <-openedCh:
@@ -206,8 +223,7 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			t.Fatal("timed out waiting for OpenBrowser on localhost")
 		}
 
-		cancel()
-		require.NoError(t, <-errCh)
+		require.NoError(t, stop())
 	})
 
 	t.Run("browser launch errors and ErrBrowserLaunchUnconfirmed are non-fatal", func(t *testing.T) {
@@ -226,25 +242,19 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 					called <- struct{}{}
 					return tc.openErr
 				})
-				ctx, cancel := context.WithCancel(context.Background())
-				errCh := make(chan error, 1)
-				go func() {
-					errCh <- runServe(ctx, &config.Config{}, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
-				}()
+				stop := startServe(t, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
 
 				select {
 				case <-called:
 				case <-time.After(5 * time.Second):
 					t.Fatal("timed out waiting for OpenBrowser")
 				}
-				// Give non-fatal goroutine a moment to finish writing output before cancelling.
 				if tc.wantMsg != "" {
 					require.Eventually(t, func() bool {
 						return strings.Contains(out.String(), tc.wantMsg)
 					}, 2*time.Second, 10*time.Millisecond)
 				}
-				cancel()
-				require.NoError(t, <-errCh)
+				require.NoError(t, stop())
 			})
 		}
 	})
@@ -256,17 +266,12 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			called = true
 			return nil
 		})
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, &config.Config{}, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
-		}()
+		stop := startServe(t, &ServeFlags{Host: "127.0.0.1", Port: 0, Open: true}, deps)
 
 		require.Eventually(t, func() bool {
 			return strings.Contains(out.String(), "Skipping automatic browser launch in non-interactive environment")
 		}, 5*time.Second, 10*time.Millisecond)
-		cancel()
-		require.NoError(t, <-errCh)
+		require.NoError(t, stop())
 		assert.False(t, called)
 	})
 
@@ -277,22 +282,17 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 			called = true
 			return nil
 		})
-		ctx, cancel := context.WithCancel(context.Background())
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, &config.Config{}, &ServeFlags{
-				Host:                "0.0.0.0",
-				Port:                0,
-				Open:                true,
-				AllowInsecureRemote: true,
-			}, deps)
-		}()
+		stop := startServe(t, &ServeFlags{
+			Host:                "0.0.0.0",
+			Port:                0,
+			Open:                true,
+			AllowInsecureRemote: true,
+		}, deps)
 
 		require.Eventually(t, func() bool {
 			return strings.Contains(out.String(), "Skipping automatic browser launch for non-loopback bind")
 		}, 5*time.Second, 10*time.Millisecond)
-		cancel()
-		require.NoError(t, <-errCh)
+		require.NoError(t, stop())
 		assert.False(t, called)
 	})
 }

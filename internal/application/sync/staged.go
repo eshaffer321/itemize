@@ -18,7 +18,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 var (
@@ -142,7 +141,7 @@ func (r *StageRecorder) ReviewFunc(_ context.Context, req handlers.ReviewRequest
 		return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
 	}
 
-	txIDs := normalizedTransactionIDs(req.TransactionIDs, req.Transaction)
+	txIDs := handlers.NormalizeTransactionIDs(req.TransactionIDs, req.Transaction)
 	entry := StagedOrderEntry{
 		OrderID:          req.Order.GetID(),
 		MemberOrderIDs:   slices.Clone(req.MemberOrderIDs),
@@ -166,20 +165,6 @@ func (r *StageRecorder) ReviewFunc(_ context.Context, req handlers.ReviewRequest
 	r.mu.Unlock()
 
 	return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
-}
-
-func normalizedTransactionIDs(ids []string, tx *monarch.Transaction) []string {
-	out := make([]string, 0, len(ids)+1)
-	for _, id := range ids {
-		if id != "" {
-			out = append(out, id)
-		}
-	}
-	if len(out) == 0 && tx != nil && tx.ID != "" {
-		out = append(out, tx.ID)
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
 }
 
 // Finalize filters captured orders, returns, and entries to those that finished
@@ -614,6 +599,27 @@ type StagedReplay struct {
 	Provider    providers.OrderProvider
 	Categorizer splitter.Categorizer
 	Reviewer    handlers.ReviewFunc
+	rev         *stagedApplyReviewer
+}
+
+// AllEntriesApplied reports whether every staged order/refund entry in this
+// target reached the replay review gate and was approved (false when any staged
+// order was skipped before review, e.g. already split in Monarch).
+func (r StagedReplay) AllEntriesApplied() bool {
+	if r.rev == nil {
+		return false
+	}
+	r.rev.mu.Lock()
+	defer r.rev.mu.Unlock()
+	if len(r.rev.approvedEntries) == 0 {
+		return false
+	}
+	for _, ok := range r.rev.approvedEntries {
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildStagedReplay builds the replay collaborators for one StagedTargetData.
@@ -653,12 +659,14 @@ func BuildStagedReplay(
 		overridesByEntry: overridesByEntry,
 		saveOverrides:    saveOverrides,
 		usedEntries:      make([]bool, len(data.Entries)),
+		approvedEntries:  make([]bool, len(data.Entries)),
 	}
 
 	return StagedReplay{
 		Provider:    provider,
 		Categorizer: cat,
 		Reviewer:    rev.review,
+		rev:         rev,
 	}
 }
 
@@ -768,6 +776,7 @@ type stagedApplyReviewer struct {
 	overridesByEntry map[int]map[int]ResolvedOverride
 	saveOverrides    bool
 	usedEntries      []bool
+	approvedEntries  []bool
 }
 
 func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewRequest) (handlers.ReviewDecision, error) {
@@ -775,7 +784,7 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 		return handlers.ReviewDecision{}, fmt.Errorf("%w: missing order, split result, or Monarch transaction", ErrStagedProposalDrift)
 	}
 
-	liveIDs := normalizedTransactionIDs(req.TransactionIDs, req.Transaction)
+	liveIDs := handlers.NormalizeTransactionIDs(req.TransactionIDs, req.Transaction)
 
 	r.mu.Lock()
 	entryIdx := -1
@@ -787,7 +796,7 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 		}
 		e := &r.entries[i]
 		if e.OrderID == req.Order.GetID() && e.Kind == req.Kind && itemsMatchSignature(e.Items, req.Result.Items) {
-			stagedIDs := normalizedTransactionIDs(e.TransactionIDs, nil)
+			stagedIDs := handlers.NormalizeTransactionIDs(e.TransactionIDs, nil)
 			if len(stagedIDs) == 0 && e.TransactionID != "" {
 				stagedIDs = []string{e.TransactionID}
 			}
@@ -824,7 +833,7 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 			ErrStagedProposalDrift, entry.OrderID, entry.TransactionCount, req.TransactionCount,
 		)
 	}
-	stagedIDs := normalizedTransactionIDs(entry.TransactionIDs, nil)
+	stagedIDs := handlers.NormalizeTransactionIDs(entry.TransactionIDs, nil)
 	if len(stagedIDs) == 0 && entry.TransactionID != "" {
 		stagedIDs = []string{entry.TransactionID}
 	}
@@ -847,21 +856,13 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 		)
 	}
 
-	entryOverrides := r.overridesByEntry[entryIdx]
-	if len(entryOverrides) == 0 {
-		return handlers.ReviewDecision{
-			Action:          handlers.ReviewApprove,
-			Categorizations: slices.Clone(entry.Categorizations),
-			SaveOverrides:   false,
-		}, nil
-	}
-
 	liveCats := make(map[string]string, len(req.Categories))
 	for _, cat := range req.Categories {
 		liveCats[cat.ID] = cat.Name
 	}
 
 	finalCats := slices.Clone(entry.Categorizations)
+	entryOverrides := r.overridesByEntry[entryIdx]
 	for itemIdx, ov := range entryOverrides {
 		liveName, ok := liveCats[ov.CategoryID]
 		if !ok {
@@ -878,10 +879,34 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 		finalCats[itemIdx].CacheSource = ""
 	}
 
+	// Validate every non-empty final category (including unchanged staged items)
+	// against live Monarch categories so disabled/deleted categories fail before
+	// writing, while still allowing an eligible override above to replace one.
+	if len(liveCats) > 0 {
+		for i := range finalCats {
+			catID := strings.TrimSpace(finalCats[i].CategoryID)
+			if catID == "" {
+				continue
+			}
+			liveName, ok := liveCats[catID]
+			if !ok {
+				return handlers.ReviewDecision{}, fmt.Errorf(
+					"%w: staged category %q for item %q is no longer eligible in Monarch",
+					ErrStagedProposalDrift, catID, finalCats[i].ItemName,
+				)
+			}
+			finalCats[i].CategoryName = liveName
+		}
+	}
+
+	r.mu.Lock()
+	r.approvedEntries[entryIdx] = true
+	r.mu.Unlock()
+
 	return handlers.ReviewDecision{
 		Action:          handlers.ReviewApprove,
 		Categorizations: finalCats,
-		SaveOverrides:   r.saveOverrides,
+		SaveOverrides:   len(entryOverrides) > 0 && r.saveOverrides,
 	}, nil
 }
 

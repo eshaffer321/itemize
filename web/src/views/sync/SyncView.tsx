@@ -25,7 +25,7 @@ import {
   type SyncRunListResponse,
 } from "../../types.generated";
 import { listEligibleCategories, upsertCacheOverride } from "../cache/api";
-import { ordersRunHref } from "../orders/api";
+import { ordersNeedsReviewHref, ordersRunHref } from "../orders/api";
 import {
   applySyncProposal,
   cancelSyncJob,
@@ -276,6 +276,9 @@ function SourceCountsBar(props: { sources: SourceCounts; reviewThreshold?: numbe
       </Show>
       <Show when={props.sources.low_confidence > 0}>
         <span class="badge badge-warn">low confidence {props.sources.low_confidence}</span>
+        <Link href={ordersNeedsReviewHref()} class="order-link">
+          Review queue
+        </Link>
       </Show>
       <Show when={props.reviewThreshold !== undefined}>
         <span>review threshold {Math.round((props.reviewThreshold ?? 0) * 100)}%</span>
@@ -393,6 +396,7 @@ function OrderReportCard(props: {
   const allowItemEdit = () =>
     props.overrideCtx !== undefined && isActionableOutcome(props.report.outcome);
   const overrideKind = () => reportOverrideKind(props.report.outcome);
+  const overrideOrderId = () => props.report.staged_order_id || props.report.order_id;
 
   function startEdit(key: string, currentCategoryId: string) {
     if (props.overrideCtx?.isApplying()) {
@@ -463,7 +467,7 @@ function OrderReportCard(props: {
                             props.targetProvider,
                             props.targetAccount,
                             overrideKind(),
-                            props.report.order_id,
+                            overrideOrderId(),
                             item,
                             itemIdx(),
                           );
@@ -591,7 +595,7 @@ function OrderReportCard(props: {
                                               return;
                                             }
                                             props.overrideCtx?.onStageOverride(key(), {
-                                              order_id: props.report.order_id,
+                                              order_id: overrideOrderId(),
                                               ...(props.targetProvider
                                                 ? {
                                                     provider: props.targetProvider,
@@ -1013,6 +1017,8 @@ export function SyncView() {
   const [confirmApplyJobId, setConfirmApplyJobId] = createSignal<string | null>(null);
   const [applyingJobId, setApplyingJobId] = createSignal<string | null>(null);
   const [applyError, setApplyError] = createSignal<{ jobId: string; message: string } | null>(null);
+  const [sourceRefreshErrors, setSourceRefreshErrors] = createSignal<Record<string, string>>({});
+  const [refreshingSourceId, setRefreshingSourceId] = createSignal<string | null>(null);
   const [cacheOverrideNotice, setCacheOverrideNotice] = createSignal<string | null>(null);
   const [cacheOverrideError, setCacheOverrideError] = createSignal<string | null>(null);
   const [savingCacheKey, setSavingCacheKey] = createSignal<string | null>(null);
@@ -1203,6 +1209,42 @@ export function SyncView() {
     }
   }
 
+  async function refreshSourceProposal(sourceId: string) {
+    setRefreshingSourceId(sourceId);
+    setSourceRefreshErrors((prev) => {
+      if (!(sourceId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[sourceId];
+      return next;
+    });
+    try {
+      const refreshed = await getSyncJob(sourceId);
+      if (disposed) {
+        return;
+      }
+      commitRecentJobs(upsertJob(recentJobsSnapshot, refreshed));
+    } catch (err) {
+      if (disposed || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return;
+      }
+      setSourceRefreshErrors((prev) => ({
+        ...prev,
+        [sourceId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      if (!disposed) {
+        setRefreshingSourceId((cur) => (cur === sourceId ? null : cur));
+      }
+    }
+  }
+
   async function pollOnce(gen: number) {
     if (disposed || gen !== pollGeneration) {
       return;
@@ -1271,18 +1313,7 @@ export function SyncView() {
     if (anyFinished) {
       void loadRuns(undefined, false);
       for (const sourceId of finishedSourceJobIds) {
-        void getSyncJob(sourceId)
-          .then((refreshed) => {
-            if (!disposed) {
-              commitRecentJobs(upsertJob(recentJobsSnapshot, refreshed));
-            }
-          })
-          .catch((err) => {
-            if (!disposed && isUnauthorizedError(err)) {
-              stopPolling();
-              setAuthError(err);
-            }
-          });
+        void refreshSourceProposal(sourceId);
       }
     }
 
@@ -2740,6 +2771,23 @@ export function SyncView() {
                             </Show>
                             …
                           </p>
+                          <Show when={sourceRefreshErrors()[job().job_id]}>
+                            {(msg) => (
+                              <div role="alert" class="error-banner error-panel">
+                                <p>Could not refresh proposal status: {msg()}</p>
+                                <button
+                                  type="button"
+                                  class="btn-secondary sync-btn-compact"
+                                  disabled={refreshingSourceId() === job().job_id}
+                                  onClick={() => void refreshSourceProposal(job().job_id)}
+                                >
+                                  {refreshingSourceId() === job().job_id
+                                    ? "Refreshing…"
+                                    : "Retry status refresh"}
+                                </button>
+                              </div>
+                            )}
+                          </Show>
                         </Show>
 
                         <Show when={proposal().status === "applied"}>

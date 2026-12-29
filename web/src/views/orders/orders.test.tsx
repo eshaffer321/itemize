@@ -2209,7 +2209,13 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
       flush();
       expect(container.textContent).toContain("Showing orders from sync run #42");
       expect(container.textContent).toContain("WM-REV-1");
-      expect(container.textContent).toContain("Needs review");
+      const row = Array.from(container.querySelectorAll("tbody tr")).find((tr) =>
+        tr.textContent?.includes("WM-REV-1"),
+      );
+      const warnBadges = Array.from(row?.querySelectorAll(".badge-warn") ?? []).map((el) =>
+        el.textContent?.trim(),
+      );
+      expect(warnBadges).toContain("Needs review");
     });
 
     const reviewBox = container.querySelector("#orders-needs-review") as HTMLInputElement;
@@ -2217,6 +2223,26 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     expect(
       requestedUrls.some((u) => u.includes("run_id=42") && u.includes("needs_review=true")),
     ).toBe(true);
+
+    // Changing provider keeps URL synchronized with active filters (not stale initial URL params).
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "costco";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?run_id=42&needs_review=true&provider=costco");
+
+    // Reset provider back before checking Clear run filter URL behavior.
+    providerSelect.value = "";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?run_id=42&needs_review=true");
+    await vi.waitFor(() => {
+      flush();
+      const btn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Clear run filter",
+      );
+      expect(btn?.disabled).toBe(false);
+    });
 
     // Clear run filter keeps needs_review=true while removing run_id from URL and query.
     requestedUrls.length = 0;

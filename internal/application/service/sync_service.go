@@ -845,7 +845,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *
 	}
 
 	// Mark as completed
-	s.completeJobWithStage(job.ID, result, stagedTargets)
+	s.completeJobWithStage(job.ID, result, stagedTargets, true)
 }
 
 func (s *SyncService) jobSyncLogger(verbose bool) *slog.Logger {
@@ -923,7 +923,7 @@ func (s *SyncService) runMultiSyncJob(
 		j.Status = StatusRunning
 		j.Progress.CurrentPhase = "preflight"
 		j.Progress.CurrentTarget = ""
-		j.Progress.LastUpdate = time.Now()
+		j.Progress.LastUpdate = s.nowTime()
 	})
 
 	syncLogger := s.jobSyncLogger(req.Verbose)
@@ -1037,7 +1037,7 @@ func (s *SyncService) runMultiSyncJob(
 					Targets:   make([]appsync.TargetRunResult, 0, len(runnable)),
 					Skipped:   append([]targets.SkippedTarget(nil), skipped...),
 				}
-				j.Progress.LastUpdate = time.Now()
+				j.Progress.LastUpdate = s.nowTime()
 			})
 		},
 		OnTargetStart: func(index, total int, target targets.Target) {
@@ -1048,7 +1048,7 @@ func (s *SyncService) runMultiSyncJob(
 				j.Progress.CurrentTarget = target.DisplayName
 				j.Progress.TargetsTotal = total
 				j.Progress.TargetsCompleted = index
-				j.Progress.LastUpdate = time.Now()
+				j.Progress.LastUpdate = s.nowTime()
 			})
 		},
 		OnTargetDone: func(index, _ int, tr appsync.TargetRunResult) {
@@ -1073,7 +1073,7 @@ func (s *SyncService) runMultiSyncJob(
 		return
 	}
 
-	s.completeMultiJobWithStage(job.ID, completedFetchedOrders, stagedTargets)
+	s.completeMultiJobWithStage(job.ID, completedFetchedOrders, stagedTargets, true)
 }
 
 // mutateJob runs fn on jobID under jobsMutex if the job exists and is not yet
@@ -1112,7 +1112,7 @@ func (s *SyncService) recordMultiTargetOutcome(jobID string, completed int, tr a
 		job.Progress.ProcessedOrders = job.MultiResult.TotalProcessed
 		job.Progress.SkippedOrders = job.MultiResult.TotalAllSkipped()
 		job.Progress.ErroredOrders = job.MultiResult.TotalOrderErrors
-		job.Progress.LastUpdate = time.Now()
+		job.Progress.LastUpdate = s.nowTime()
 	}
 }
 
@@ -1126,7 +1126,7 @@ func markJobCompletedLocked(job *SyncJob, now time.Time, processed, skipped, err
 	job.Progress.LastUpdate = now
 }
 
-func (s *SyncService) completeMultiJobWithStage(jobID string, totalFetched int, stagedTargets []appsync.StagedTargetData) {
+func (s *SyncService) completeMultiJobWithStage(jobID string, totalFetched int, stagedTargets []appsync.StagedTargetData, allStagedApplied bool) {
 	s.mutateJob(jobID, func(job *SyncJob) {
 		now := s.nowTime()
 		var processed, refundProcessed, skipped, errored, failedTargets int
@@ -1143,7 +1143,7 @@ func (s *SyncService) completeMultiJobWithStage(jobID string, totalFetched int, 
 		job.Progress.TotalOrders = totalFetched
 		s.attachStagedProposalLocked(job, now, stagedTargets)
 		sourceStatus := ProposalStatusApplied
-		if failedTargets > 0 || errored > 0 || (processed == 0 && refundProcessed == 0) {
+		if !allStagedApplied || failedTargets > 0 || errored > 0 || (processed == 0 && refundProcessed == 0) {
 			sourceStatus = ProposalStatusFailed
 		}
 		s.finalizeSourceProposalLocked(job.SourceJobID, sourceStatus, now)
@@ -1179,7 +1179,7 @@ func (s *SyncService) updateJobProgress(jobID string, update appsync.ProgressUpd
 }
 
 // completeJobWithStage marks a job as completed with results and optional staged proposal.
-func (s *SyncService) completeJobWithStage(jobID string, result *appsync.Result, stagedTargets []appsync.StagedTargetData) {
+func (s *SyncService) completeJobWithStage(jobID string, result *appsync.Result, stagedTargets []appsync.StagedTargetData, allStagedApplied bool) {
 	s.mutateJob(jobID, func(job *SyncJob) {
 		now := s.nowTime()
 		// Preserve TotalOrders from existing progress while finalizing counters.
@@ -1187,7 +1187,7 @@ func (s *SyncService) completeJobWithStage(jobID string, result *appsync.Result,
 		job.Result = result
 		s.attachStagedProposalLocked(job, now, stagedTargets)
 		sourceStatus := ProposalStatusApplied
-		if result == nil || result.ErrorCount > 0 || len(result.NonOrderErrors) > 0 || (result.ProcessedCount == 0 && result.RefundProcessedCount == 0) {
+		if !allStagedApplied || result == nil || result.ErrorCount > 0 || len(result.NonOrderErrors) > 0 || (result.ProcessedCount == 0 && result.RefundProcessedCount == 0) {
 			sourceStatus = ProposalStatusFailed
 		}
 		s.finalizeSourceProposalLocked(job.SourceJobID, sourceStatus, now)

@@ -829,7 +829,7 @@ func TestOrdersHandler_List_RunIDAndNeedsReview(t *testing.T) {
 	handler := handlers.NewOrdersHandler(repo, nil)
 
 	t.Run("rejects invalid run_id and needs_review params with 400", func(t *testing.T) {
-		for _, q := range []string{"run_id=0", "run_id=-5", "run_id=abc", "needs_review=maybe"} {
+		for _, q := range []string{"run_id=0", "run_id=-5", "run_id=abc", "run_id=%ZZ", "needs_review=maybe", "needs_review=%ZZ"} {
 			rec := httptest.NewRecorder()
 			handler.List(rec, httptest.NewRequest(http.MethodGet, "/api/orders?"+q, nil))
 			assert.Equal(t, http.StatusBadRequest, rec.Code, q)

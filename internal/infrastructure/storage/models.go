@@ -2,52 +2,29 @@ package storage
 
 import (
 	"encoding/json"
-	"math"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
-const defaultReviewThreshold = 0.75
-
-// NormalizeReviewThreshold returns threshold when finite and in (0, 1],
-// otherwise falling back to defaultReviewThreshold (0.75).
-func NormalizeReviewThreshold(threshold float64) float64 {
-	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 1 {
-		return defaultReviewThreshold
-	}
-	return threshold
-}
-
 // OrderItemNeedsReview reports whether one stored OrderItem requires human
-// review under threshold, mirroring categorizer.IsLowConfidence and
-// recordCategorizations provenance rules.
+// review under threshold, delegating provenance/confidence rules to
+// categorizer.IsLowConfidenceSignals.
 func OrderItemNeedsReview(item OrderItem, recordCategoryID string, threshold float64) bool {
-	threshold = NormalizeReviewThreshold(threshold)
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
 	source := strings.ToLower(strings.TrimSpace(item.Source))
 	cacheSource := strings.ToLower(strings.TrimSpace(item.CacheSource))
 
-	switch source {
-	case "none":
-		return true
-	case "llm":
-		// evaluate below
-	case "cache":
-		if cacheSource != "llm" {
-			return false
-		}
-	default:
-		return false
-	}
-
-	if item.NeedsReview || item.Unmapped {
+	if categorizer.IsLowConfidenceSignals(source, cacheSource, item.Confidence, false, item.NeedsReview || item.Unmapped, threshold) {
 		return true
 	}
-	if strings.TrimSpace(item.CategoryID) == "" &&
-		strings.TrimSpace(recordCategoryID) == "" &&
-		strings.TrimSpace(item.Category) == "" {
-		return true
+	if source == categorizer.SourceLLM || (source == categorizer.SourceCache && cacheSource == categorizer.SourceLLM) {
+		return strings.TrimSpace(item.CategoryID) == "" &&
+			strings.TrimSpace(recordCategoryID) == "" &&
+			strings.TrimSpace(item.Category) == ""
 	}
-	return item.Confidence < threshold
+	return false
 }
 
 // RecordNeedsReview reports whether record contains at least one item
@@ -56,7 +33,7 @@ func RecordNeedsReview(record *ProcessingRecord, threshold float64) bool {
 	if record == nil || len(record.Items) == 0 {
 		return false
 	}
-	threshold = NormalizeReviewThreshold(threshold)
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
 	for _, item := range record.Items {
 		if OrderItemNeedsReview(item, record.CategoryID, threshold) {
 			return true
@@ -66,17 +43,22 @@ func RecordNeedsReview(record *ProcessingRecord, threshold float64) bool {
 }
 
 // CacheEntryNeedsReview reports whether a category cache entry requires human
-// review under threshold.
+// review under threshold, delegating threshold/confidence checks to categorizer.
 func CacheEntryNeedsReview(entry CategoryCacheEntry, threshold float64) bool {
-	threshold = NormalizeReviewThreshold(threshold)
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
 	source := strings.ToLower(strings.TrimSpace(entry.Source))
 	if source == CacheSourceUser || source == CacheSourceLearned {
 		return false
 	}
-	if entry.Confidence == nil || math.IsNaN(*entry.Confidence) || math.IsInf(*entry.Confidence, 0) {
-		return true
+	var conf float64
+	confUnknown := true
+	if entry.Confidence != nil {
+		if c, ok := categorizer.ClampFiniteConfidence(*entry.Confidence); ok {
+			conf = c
+			confUnknown = false
+		}
 	}
-	return *entry.Confidence < threshold
+	return categorizer.IsLowConfidenceSignals(categorizer.SourceLLM, "", conf, confUnknown, false, threshold)
 }
 
 // ProcessingRecord includes detailed split information

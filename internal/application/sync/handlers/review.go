@@ -179,8 +179,8 @@ func llmItemNames(cats []categorizer.ItemCategorization) []string {
 	return names
 }
 
-// sortedTransactionIDs returns sorted unique non-empty transaction IDs.
-func sortedTransactionIDs(txns ...*monarch.Transaction) []string {
+// SortedTransactionIDs returns sorted unique non-empty transaction IDs.
+func SortedTransactionIDs(txns ...*monarch.Transaction) []string {
 	ids := make([]string, 0, len(txns))
 	for _, t := range txns {
 		if t == nil || t.ID == "" {
@@ -188,8 +188,23 @@ func sortedTransactionIDs(txns ...*monarch.Transaction) []string {
 		}
 		ids = append(ids, t.ID)
 	}
-	slices.Sort(ids)
-	return slices.Compact(ids)
+	return NormalizeTransactionIDs(ids, nil)
+}
+
+// NormalizeTransactionIDs returns a canonical sorted unique slice of non-empty
+// transaction IDs, falling back to tx.ID when ids has no non-empty entries.
+func NormalizeTransactionIDs(ids []string, tx *monarch.Transaction) []string {
+	out := make([]string, 0, len(ids)+1)
+	for _, id := range ids {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && tx != nil && tx.ID != "" {
+		out = append(out, tx.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // gate shows the proposal to the reviewer. On approval it returns the result
@@ -217,9 +232,7 @@ func (r *reviewer) gate(
 	if threshold <= 0 {
 		threshold = LowConfidenceThreshold
 	}
-	if len(txIDs) == 0 && tx != nil && tx.ID != "" {
-		txIDs = []string{tx.ID}
-	}
+	txIDs = NormalizeTransactionIDs(txIDs, tx)
 	dec, err := r.review(ctx, ReviewRequest{
 		Order:            order,
 		Transaction:      tx,
@@ -364,7 +377,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if err != nil {
 		return nil, nil, err
 	}
-	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, sortedTransactionIDs(matched...), nil, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
+	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, SortedTransactionIDs(matched...), nil, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -410,7 +423,7 @@ func (r *reviewer) gateInPlace(
 	kind ReviewKind,
 	dryRun bool,
 ) (*splitter.SplitResult, *ReviewOutcome, *ProcessResult, error) {
-	return r.gate(ctx, splitterImpl, order, tx, sortedTransactionIDs(tx), nil, res, cats, kind, false, 1, dryRun)
+	return r.gate(ctx, splitterImpl, order, tx, SortedTransactionIDs(tx), nil, res, cats, kind, false, 1, dryRun)
 }
 
 // IsUserSkip reports whether a result came from a user skip or quit.

@@ -244,9 +244,35 @@ export function OrdersView() {
     }
   }
 
+  function syncURLFromFilters(f: OrdersFilterState) {
+    const next = new URLSearchParams();
+    if (f.run_id !== undefined) {
+      next.set("run_id", String(f.run_id));
+    }
+    if (f.needs_review) {
+      next.set("needs_review", "true");
+    }
+    if (f.provider) {
+      next.set("provider", f.provider);
+    }
+    if (f.status) {
+      next.set("status", f.status);
+    }
+    if (f.search) {
+      next.set("search", f.search);
+    }
+    const qs = next.toString();
+    const nextSearch = qs ? `?${qs}` : "";
+    if (nextSearch !== window.location.search) {
+      lastObservedSearch = nextSearch;
+      navigate(qs ? `/orders?${qs}` : "/orders", { replace: true });
+    }
+  }
+
   function applyFilterChange(patch: Partial<OrdersFilterState>) {
     latestFilters = { ...latestFilters, search: searchDraft().trim(), ...patch };
     setFilters(latestFilters);
+    syncURLFromFilters(latestFilters);
     void loadOrders(latestFilters);
   }
 
@@ -336,30 +362,10 @@ export function OrdersView() {
 
   function handleClearRunFilter() {
     applyFilterChange({ run_id: undefined, offset: 0 });
-    const currentSearch = window.location.search;
-    if (currentSearch.includes("run_id=")) {
-      const next = new URLSearchParams(currentSearch);
-      next.delete("run_id");
-      const qs = next.toString();
-      lastObservedSearch = qs ? `?${qs}` : "";
-      navigate(qs ? `/orders?${qs}` : "/orders", { replace: true });
-    }
   }
 
   function handleNeedsReviewToggle(checked: boolean) {
     applyFilterChange({ needs_review: checked, offset: 0 });
-    const next = new URLSearchParams(window.location.search);
-    if (checked) {
-      next.set("needs_review", "true");
-    } else {
-      next.delete("needs_review");
-    }
-    const qs = next.toString();
-    const nextSearch = qs ? `?${qs}` : "";
-    if (nextSearch !== window.location.search) {
-      lastObservedSearch = nextSearch;
-      navigate(qs ? `/orders?${qs}` : "/orders", { replace: true });
-    }
   }
 
   function handleItemSubmit(e: SubmitEvent) {

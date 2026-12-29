@@ -53,6 +53,7 @@ export interface FormattedSplitReport {
  */
 export interface FormattedOrderReport {
   order_id: string;
+  staged_order_id?: string;
   order_date?: string;
   order_total: number /* float64 */;
   outcome: string;
