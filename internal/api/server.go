@@ -245,6 +245,15 @@ func WithUIAssets(assets fs.FS) ServerOption {
 	}
 }
 
+// WithOnListening registers a callback invoked once the server's TCP listener
+// has bound and is ready to accept connections, receiving the actual bound
+// host:port address (useful for ephemeral -port 0 and launching a browser).
+func WithOnListening(fn func(boundAddr string)) ServerOption {
+	return func(s *Server) {
+		s.onListening = fn
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -271,6 +280,7 @@ type Server struct {
 	connectDeps     handlers.ConnectDeps
 	connectHandler  *handlers.ConnectHandler
 	uiAssets        fs.FS
+	onListening     func(boundAddr string)
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -663,6 +673,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server error: %w", err)
 	}
 
+	boundAddr := ln.Addr().String()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -670,10 +681,14 @@ func (s *Server) Start() error {
 		return nil
 	}
 	s.httpServer = httpSrv
-	s.boundAddr = ln.Addr().String()
+	s.boundAddr = boundAddr
+	onListening := s.onListening
 	s.mu.Unlock()
 
-	s.logger.Info("starting API server", "addr", addr)
+	s.logger.Info("starting API server", "addr", boundAddr)
+	if onListening != nil {
+		onListening(boundAddr)
+	}
 
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)

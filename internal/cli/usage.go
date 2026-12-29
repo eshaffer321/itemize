@@ -21,7 +21,8 @@ Commands:
   status      Show recent sync runs, pending/provisional/failed orders, or order details
   history     List stored orders from local SQLite, or inspect a single order ID
   doctor      Check storage, Monarch, LLM categorizer, rules, and provider logins
-  serve       Start the API server
+  serve       Start the local HTTP API server and embedded Web UI
+  ui          Start the local Web UI server and open it in your default browser
   amazon      Sync Amazon orders
   amazon setup -account <name>
               Create an Amazon account and open Chromium for sign-in
@@ -80,9 +81,10 @@ Doctor Flags:
   -providers list  Filter checks (e.g. monarch,costco,amazon:wife)
   -exclude list    Skip checks (e.g. walmart,amazon:old)
 
-Serve Flags:
+Serve / UI Flags:
   -host string     Host address to bind to (default "127.0.0.1"; overrides server.host)
   -port int        Port to listen on (default 8080; overrides server.port)
+  -open            Open the local Web UI in the default browser once listening (default true on 'ui', false on 'serve'; loopback interactive sessions only)
   -allowed-origins list
                   Comma-separated CORS origins; replaces defaults, "" disables
   -allow-insecure-remote
