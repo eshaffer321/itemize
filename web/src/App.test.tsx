@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { clearStoredToken } from "./api";
 import { navigate } from "./router";
+import { initTheme, THEME_STORAGE_KEY } from "./theme";
 import {
   type DoctorResponse,
   ErrCodeMonarchAuthFailed,
@@ -155,6 +156,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   clearStoredToken();
   window.sessionStorage.clear();
+  if (typeof window.localStorage?.clear === "function") {
+    window.localStorage.clear();
+  }
+  delete document.documentElement.dataset.theme;
+  initTheme();
   navigate("/", { replace: true });
   flush();
 });
@@ -972,6 +978,87 @@ describe("App Health view", () => {
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.textContent).toContain("Subsystems");
       expect(container.textContent).toContain("Diagnostics");
+    });
+  });
+
+  it("renders grouped primary navigation, dual-coded status badges, and interactive theme toggle", async () => {
+    const themeStore = new Map<string, string>([[THEME_STORAGE_KEY, "dark"]]);
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => themeStore.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        themeStore.set(key, String(value));
+      },
+      removeItem: (key: string) => {
+        themeStore.delete(key);
+      },
+      clear: () => {
+        themeStore.clear();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+        if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp();
+
+    // Hydrates stored dark theme synchronously on mount.
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    const themeGroup = container.querySelector('section[aria-label="Color theme"]');
+    expect(themeGroup).not.toBeNull();
+    const darkBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Dark theme"]');
+    const lightBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Light theme"]');
+    const systemBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="System theme"]',
+    );
+    expect(darkBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(lightBtn?.getAttribute("aria-pressed")).toBe("false");
+
+    // Switching Light -> System updates DOM attribute, aria-pressed, and localStorage.
+    lightBtn?.click();
+    flush();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(themeStore.get(THEME_STORAGE_KEY)).toBe("light");
+    expect(lightBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(darkBtn?.getAttribute("aria-pressed")).toBe("false");
+
+    systemBtn?.click();
+    flush();
+    expect(document.documentElement.dataset.theme).toBeUndefined();
+    expect(themeStore.get(THEME_STORAGE_KEY)).toBe("system");
+    expect(systemBtn?.getAttribute("aria-pressed")).toBe("true");
+
+    // Primary nav renders all 8 routes in the 3 workflow groups with aria-hidden SVG icons.
+    const navLinks = Array.from(container.querySelectorAll('nav[aria-label="Primary"] a.nav-link'));
+    expect(navLinks.map((a) => a.textContent)).toEqual([
+      "Health",
+      "Sync",
+      "Unmatched",
+      "Orders",
+      "Transactions",
+      "Cache",
+      "Connect",
+      "Owners",
+    ]);
+    for (const link of navLinks) {
+      const icon = link.querySelector("svg.nav-icon");
+      expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    }
+
+    // Dual-coded StatusBadge icons render inside semantic badges without altering badge textContent.
+    await vi.waitFor(() => {
+      flush();
+      const badges = Array.from(container.querySelectorAll(".badge"));
+      expect(badges.length).toBeGreaterThan(0);
+      for (const badge of badges) {
+        const icon = badge.querySelector("svg.badge-icon");
+        expect(icon).not.toBeNull();
+        expect(icon?.getAttribute("aria-hidden")).toBe("true");
+      }
     });
   });
 });

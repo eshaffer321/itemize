@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
 import {
   type AuthStatusResponse,
@@ -1663,17 +1664,9 @@ export function ConnectView() {
                       <h3 id={`connect-${target.name}`} class="connect-card-title">
                         {target.display_name}
                       </h3>
-                      <span
-                        class={[
-                          "badge",
-                          {
-                            "badge-ok": Boolean(target.status?.connected),
-                            "badge-muted": !target.status?.connected,
-                          },
-                        ]}
-                      >
+                      <StatusBadge tone={target.status?.connected ? "ok" : "muted"}>
                         {target.status?.connected ? "Connected" : "Not connected"}
-                      </span>
+                      </StatusBadge>
                     </div>
 
                     <Show when={target.status?.connected}>
@@ -1802,51 +1795,56 @@ export function ConnectView() {
                     </Show>
 
                     <Show when={target.supports_paste}>
-                      <div class="connect-paste">
-                        <div class="field">
-                          <label for={`connect-paste-${target.name}`}>Paste credentials</label>
-                          <textarea
-                            id={`connect-paste-${target.name}`}
-                            class="textarea"
-                            autocomplete="off"
-                            spellcheck={false}
-                            placeholder="Paste session data or cookie payload"
-                            value={pasteValue()}
-                            onInput={(e) => {
-                              const val = e.currentTarget.value;
-                              setPasteDrafts((prev) => ({ ...prev, [target.name]: val }));
-                            }}
-                          />
-                        </div>
-                        <div class="connect-actions">
-                          <button
-                            type="button"
-                            class="btn-secondary"
-                            disabled={busy() || disconnecting() || flowActive()}
-                            onClick={() => void handleStartConnect(target, "paste")}
-                          >
-                            Submit paste
-                          </button>
-                          <Show when={pasteValue().length > 0}>
+                      <details class="connect-paste-disclosure">
+                        <summary class="connect-paste-summary">
+                          Paste session token / cookies
+                        </summary>
+                        <div class="connect-paste">
+                          <div class="field">
+                            <label for={`connect-paste-${target.name}`}>Paste credentials</label>
+                            <textarea
+                              id={`connect-paste-${target.name}`}
+                              class="textarea"
+                              autocomplete="off"
+                              spellcheck={false}
+                              placeholder="Paste session data or cookie payload"
+                              value={pasteValue()}
+                              onInput={(e) => {
+                                const val = e.currentTarget.value;
+                                setPasteDrafts((prev) => ({ ...prev, [target.name]: val }));
+                              }}
+                            />
+                          </div>
+                          <div class="connect-actions">
                             <button
                               type="button"
                               class="btn-secondary"
-                              onClick={() => clearPasteDraft(target.name)}
+                              disabled={busy() || disconnecting() || flowActive()}
+                              onClick={() => void handleStartConnect(target, "paste")}
                             >
-                              Clear paste
+                              Submit paste
                             </button>
-                          </Show>
+                            <Show when={pasteValue().length > 0}>
+                              <button
+                                type="button"
+                                class="btn-secondary"
+                                onClick={() => clearPasteDraft(target.name)}
+                              >
+                                Clear paste
+                              </button>
+                            </Show>
+                          </div>
                         </div>
-                      </div>
+                      </details>
                     </Show>
 
                     <Show when={flow()}>
                       {(f) => (
                         <div class="connect-flow-box" role="status">
                           <div class="connect-flow-head">
-                            <span class={["badge", flowBadgeClass(f().state)]}>
+                            <StatusBadge tone={badgeClassToTone(flowBadgeClass(f().state))}>
                               {flowStateLabel(f().state)}
-                            </span>
+                            </StatusBadge>
                             <div class="connect-actions">
                               <Show when={!isConnectTerminal(f().state) && pollStopped()}>
                                 <button
@@ -1953,10 +1951,12 @@ export function ConnectView() {
                     <div class="connect-card-head">
                       <h4 class="connect-card-title">{provider.display_name}</h4>
                       <div class="connect-badges">
-                        <span class={["badge", providerStatusBadgeClass(provider.status)]}>
+                        <StatusBadge
+                          tone={badgeClassToTone(providerStatusBadgeClass(provider.status))}
+                        >
                           {provider.status}
-                        </span>
-                        <span class="badge badge-muted">CLI only</span>
+                        </StatusBadge>
+                        <StatusBadge tone="muted">CLI only</StatusBadge>
                       </div>
                     </div>
                     <Show when={provider.detail}>
@@ -2016,17 +2016,9 @@ export function ConnectView() {
               <div class="card connect-card">
                 <div class="connect-card-head">
                   <h3 class="connect-card-title">Effective backend</h3>
-                  <span
-                    class={[
-                      "badge",
-                      {
-                        "badge-ok": st().effective_backend.configured,
-                        "badge-warn": !st().effective_backend.configured,
-                      },
-                    ]}
-                  >
+                  <StatusBadge tone={st().effective_backend.configured ? "ok" : "warn"}>
                     {st().effective_backend.configured ? "Configured" : "Not configured"}
-                  </span>
+                  </StatusBadge>
                 </div>
                 <dl class="connect-dl">
                   <div class="connect-dl-item">
@@ -2037,9 +2029,9 @@ export function ConnectView() {
                     <dt>Model</dt>
                     <dd>{st().effective_backend.model || "—"}</dd>
                   </div>
-                  <div class="connect-dl-item">
+                  <div class="connect-dl-item connect-dl-item-wide">
                     <dt>Endpoint</dt>
-                    <dd>{st().effective_backend.endpoint || "—"}</dd>
+                    <dd class="mono">{st().effective_backend.endpoint || "—"}</dd>
                   </div>
                   <div class="connect-dl-item">
                     <dt>Precedence source</dt>
@@ -2098,22 +2090,15 @@ export function ConnectView() {
                           <article class="card connect-card">
                             <div class="connect-card-head">
                               <h4 class="connect-card-title">{providerLabel(provider)}</h4>
-                              <span
-                                class={[
-                                  "badge",
-                                  {
-                                    "badge-ok": Boolean(saved() && !saved()?.expired),
-                                    "badge-fail": Boolean(saved()?.expired),
-                                    "badge-muted": !saved(),
-                                  },
-                                ]}
+                              <StatusBadge
+                                tone={saved() ? (saved()?.expired ? "fail" : "ok") : "muted"}
                               >
                                 {saved()
                                   ? saved()?.expired
                                     ? "Expired"
                                     : "Connected"
                                   : "Not connected"}
-                              </span>
+                              </StatusBadge>
                             </div>
 
                             <div class="connect-actions">
@@ -2131,9 +2116,11 @@ export function ConnectView() {
                               {(f) => (
                                 <div class="connect-flow-box" role="status">
                                   <div class="connect-flow-head">
-                                    <span class={["badge", flowBadgeClass(f().status)]}>
+                                    <StatusBadge
+                                      tone={badgeClassToTone(flowBadgeClass(f().status))}
+                                    >
                                       {flowStateLabel(f().status)}
-                                    </span>
+                                    </StatusBadge>
                                     <div class="connect-actions">
                                       <Show when={!isAuthTerminal(f().status) && pollStopped()}>
                                         <button
@@ -2247,9 +2234,9 @@ export function ConnectView() {
                             <div class="connect-cred-main">
                               <div class="connect-cred-info">
                                 <strong>{providerLabel(cred.provider)}</strong>
-                                <span class="badge badge-muted">{cred.kind}</span>
+                                <StatusBadge tone="muted">{cred.kind}</StatusBadge>
                                 <Show when={cred.expired}>
-                                  <span class="badge badge-fail">Expired</span>
+                                  <StatusBadge tone="fail">Expired</StatusBadge>
                                 </Show>
                                 <Show when={cred.model}>
                                   {(model) => <span class="meta-label">{model()}</span>}
@@ -2364,17 +2351,9 @@ export function ConnectView() {
                         <article class="card connect-card">
                           <div class="connect-card-head">
                             <h4 class="connect-card-title">{server.name}</h4>
-                            <span
-                              class={[
-                                "badge",
-                                {
-                                  "badge-ok": server.reachable,
-                                  "badge-fail": !server.reachable,
-                                },
-                              ]}
-                            >
+                            <StatusBadge tone={server.reachable ? "ok" : "fail"}>
                               {server.reachable ? "Reachable" : "Unreachable"}
-                            </span>
+                            </StatusBadge>
                           </div>
                           <p class="meta-label">{server.base_url}</p>
                           <Show when={server.error}>

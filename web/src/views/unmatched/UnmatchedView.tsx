@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
 import { routes } from "../../routes";
@@ -795,11 +796,20 @@ export function UnmatchedView() {
                       order.expected_amount !== 0 &&
                       Math.abs(order.expected_amount - order.order_total) >= 0.01;
                     return (
-                      <li class="card unmatched-row">
+                      <li
+                        class={[
+                          "card",
+                          "unmatched-row",
+                          {
+                            "unmatched-row-stale": order.status === "stale",
+                            "unmatched-row-pending": order.status === "pending",
+                          },
+                        ]}
+                      >
                         <div class="unmatched-row-top">
-                          <span class={["badge", orderStatusClass(order.status)]}>
+                          <StatusBadge tone={badgeClassToTone(orderStatusClass(order.status))}>
                             {orderStatusLabel(order.status)}
-                          </span>
+                          </StatusBadge>
                           <code class="unmatched-order-id">{order.order_id}</code>
                           <span class="unmatched-target">{order.target || order.provider}</span>
                           <span class="unmatched-amount tabular">
@@ -811,7 +821,9 @@ export function UnmatchedView() {
                           <Show when={order.order_date}>
                             {(orderDate) => <time datetime={orderDate()}>{orderDate()}</time>}
                           </Show>
-                          <span>{order.age_days}d old</span>
+                          <span class={{ "unmatched-age-stale": order.status === "stale" }}>
+                            {order.age_days}d old
+                          </span>
                           <span>
                             {order.item_count} item{order.item_count === 1 ? "" : "s"}
                           </span>

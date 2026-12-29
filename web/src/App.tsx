@@ -16,13 +16,27 @@ import {
   setStoredToken,
   subscribeTokenChange,
 } from "./api";
+import { BrandSealIcon, NavIcon, ThemeIcon } from "./components/Icons";
 import { Link, matchRoute, pathname } from "./router";
-import { type RouteEntry, routes } from "./routes";
+import { type NavGroupId, type RouteEntry, routes } from "./routes";
+import { initTheme, setThemePreference, type ThemePreference, themePreference } from "./theme";
 
 interface RouteMatch {
   route: RouteEntry;
   params: Record<string, string>;
 }
+
+const NAV_GROUP_ORDER: readonly { id: NavGroupId; label: string }[] = [
+  { id: "reconcile", label: "Reconcile" },
+  { id: "ledger", label: "Ledger" },
+  { id: "setup", label: "Setup" },
+];
+
+const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
+  { id: "system", label: "System" },
+  { id: "light", label: "Light" },
+  { id: "dark", label: "Dark" },
+];
 
 function findRoute(path: string): RouteMatch | null {
   for (const route of routes) {
@@ -45,6 +59,14 @@ function unauthorizedError(err: unknown): ApiError | undefined {
   return isUnauthorizedError(err) ? err : undefined;
 }
 
+function groupedNavRoutes(): Array<{ id: NavGroupId; label: string; routes: RouteEntry[] }> {
+  const navRoutes = routes.filter((r) => r.nav);
+  return NAV_GROUP_ORDER.map((group) => ({
+    ...group,
+    routes: navRoutes.filter((r) => r.group === group.id),
+  })).filter((group) => group.routes.length > 0);
+}
+
 function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
   const [draft, setDraft] = createSignal("");
   const [validationError, setValidationError] = createSignal<string | null>(null);
@@ -63,7 +85,10 @@ function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
 
   return (
     <section class="token-card" aria-labelledby="token-prompt-heading">
-      <h2 id="token-prompt-heading">API token required</h2>
+      <div class="token-card-head">
+        <BrandSealIcon class="token-brand-mark" />
+        <h2 id="token-prompt-heading">API token required</h2>
+      </div>
       <p class="token-hint">
         Enter this server&apos;s <code>ITEMIZE_API_TOKEN</code> to continue. Stored in{" "}
         <code>sessionStorage</code> for this tab only.
@@ -119,11 +144,12 @@ function NotFoundView(props: { path: string }) {
 export function App() {
   const [hasToken, setHasToken] = createSignal(getStoredToken() !== null);
   const [sessionEpoch, setSessionEpoch] = createSignal(1);
-  const navRoutes = routes.filter((r) => r.nav);
+  const navGroups = groupedNavRoutes();
   const matched = createMemo(() => findRoute(pathname()));
   const boundaryKey = () => `${sessionEpoch()}:${pathname()}`;
 
   onSettled(() => {
+    initTheme();
     setHasToken(getStoredToken() !== null);
     return subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
   });
@@ -138,64 +164,106 @@ export function App() {
   }
 
   return (
-    <main>
-      <header class="app-header">
-        <div class="brand">
+    <div class="app-shell">
+      <header class="app-rail">
+        <div class="rail-brand">
           <h1 class="brand-title">
             <Link href="/" class="brand-link">
-              itemize
+              <BrandSealIcon class="brand-mark" />
+              <span class="brand-wordmark">itemize</span>
             </Link>
           </h1>
-          <nav class="app-nav" aria-label="Primary">
-            <For each={navRoutes}>
-              {(route) => (
-                <Link
-                  href={route.path}
-                  class="nav-link"
-                  aria-current={isNavActive(route.path, pathname()) ? "page" : undefined}
+          <span class="brand-caption">Receipt ledger</span>
+        </div>
+
+        <nav class="app-nav" aria-label="Primary">
+          <For each={navGroups}>
+            {(group) => (
+              <div class="nav-group">
+                <span class="nav-group-label" aria-hidden="true">
+                  {group.label}
+                </span>
+                <ul class="nav-group-list">
+                  <For each={group.routes}>
+                    {(route) => (
+                      <li>
+                        <Link
+                          href={route.path}
+                          class="nav-link"
+                          aria-current={isNavActive(route.path, pathname()) ? "page" : undefined}
+                        >
+                          <NavIcon path={route.path} class="nav-icon" />
+                          <span>{route.label}</span>
+                        </Link>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            )}
+          </For>
+        </nav>
+
+        <div class="rail-footer">
+          <section class="theme-switcher" aria-label="Color theme">
+            <For each={THEME_OPTIONS}>
+              {(option) => (
+                <button
+                  type="button"
+                  class="theme-btn"
+                  title={`${option.label} theme`}
+                  aria-label={`${option.label} theme`}
+                  aria-pressed={themePreference() === option.id ? "true" : "false"}
+                  onClick={() => setThemePreference(option.id)}
                 >
-                  {route.label}
-                </Link>
+                  <ThemeIcon mode={option.id} class="theme-icon" />
+                  <span class="theme-option-label">{option.label}</span>
+                </button>
               )}
             </For>
-          </nav>
+          </section>
+          <Show when={hasToken()}>
+            <button type="button" class="btn-secondary rail-clear-token" onClick={handleClearToken}>
+              Clear token
+            </button>
+          </Show>
         </div>
-        <Show when={hasToken()}>
-          <button type="button" class="btn-secondary" onClick={handleClearToken}>
-            Clear token
-          </button>
-        </Show>
       </header>
-      <Show when={boundaryKey()} keyed>
-        <Errored
-          // WHY: Solid 2.0's Errored reset() only recomputes failing sources and
-          // does not remount children, so Retry, Unlock, and navigation bump
-          // boundaryKey to dispose stale in-flight requests and reset view state.
-          fallback={(err) => (
-            <Show
-              when={unauthorizedError(err())}
-              fallback={
-                <div role="alert" class="error-banner error-panel">
-                  <p>Could not load status: {String(err())}</p>
-                  <button type="button" class="btn-secondary" onClick={remountSession}>
-                    Retry
-                  </button>
-                </div>
-              }
-            >
-              {(authErr) => (
-                <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={remountSession} />
+
+      <main class="app-main">
+        <div class="app-content">
+          <Show when={boundaryKey()} keyed>
+            <Errored
+              // WHY: Solid 2.0's Errored reset() only recomputes failing sources and
+              // does not remount children, so Retry, Unlock, and navigation bump
+              // boundaryKey to dispose stale in-flight requests and reset view state.
+              fallback={(err) => (
+                <Show
+                  when={unauthorizedError(err())}
+                  fallback={
+                    <div role="alert" class="error-banner error-panel">
+                      <p>Could not load status: {String(err())}</p>
+                      <button type="button" class="btn-secondary" onClick={remountSession}>
+                        Retry
+                      </button>
+                    </div>
+                  }
+                >
+                  {(authErr) => (
+                    <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={remountSession} />
+                  )}
+                </Show>
               )}
-            </Show>
-          )}
-        >
-          <Loading fallback={<p class="loading-state">Loading…</p>}>
-            <Show when={matched()} keyed fallback={<NotFoundView path={pathname()} />}>
-              {(m) => createComponent(m.route.component, { params: m.params })}
-            </Show>
-          </Loading>
-        </Errored>
-      </Show>
-    </main>
+            >
+              <Loading fallback={<p class="loading-state">Loading…</p>}>
+                <Show when={matched()} keyed fallback={<NotFoundView path={pathname()} />}>
+                  {(m) => createComponent(m.route.component, { params: m.params })}
+                </Show>
+              </Loading>
+            </Errored>
+          </Show>
+        </div>
+      </main>
+    </div>
   );
 }

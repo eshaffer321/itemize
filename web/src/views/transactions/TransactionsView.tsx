@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency } from "../../format";
 import {
   type CategoryListResponse,
@@ -527,13 +528,13 @@ export function TransactionsView() {
                                 <td>
                                   <div class="txn-flags">
                                     <Show when={txn.pending}>
-                                      <span class="badge badge-warn">Pending</span>
+                                      <StatusBadge tone="warn">Pending</StatusBadge>
                                     </Show>
                                     <Show when={txn.has_splits}>
-                                      <span class="badge badge-ok">Split</span>
+                                      <StatusBadge tone="ok">Split</StatusBadge>
                                     </Show>
                                     <Show when={txn.needs_review}>
-                                      <span class="badge badge-warn">Review</span>
+                                      <StatusBadge tone="warn">Review</StatusBadge>
                                     </Show>
                                   </div>
                                 </td>
@@ -664,14 +665,14 @@ export function TransactionsView() {
                           <dt>Status</dt>
                           <dd>
                             <div class="txn-flags">
-                              <span class={["badge", d().pending ? "badge-warn" : "badge-ok"]}>
+                              <StatusBadge tone={d().pending ? "warn" : "ok"}>
                                 {d().pending ? "Pending" : "Posted"}
-                              </span>
+                              </StatusBadge>
                               <Show when={d().is_recurring}>
-                                <span class="badge badge-muted">Recurring</span>
+                                <StatusBadge tone="muted">Recurring</StatusBadge>
                               </Show>
                               <Show when={d().hide_from_reports}>
-                                <span class="badge badge-muted">Hidden</span>
+                                <StatusBadge tone="muted">Hidden</StatusBadge>
                               </Show>
                             </div>
                           </dd>
@@ -686,7 +687,11 @@ export function TransactionsView() {
                             <Show when={(d().tags?.length ?? 0) > 0} fallback="—">
                               <div class="txn-tags">
                                 <For each={d().tags ?? []}>
-                                  {(tag) => <span class="badge badge-muted">{tag.name}</span>}
+                                  {(tag) => (
+                                    <StatusBadge tone="muted" showIcon={false}>
+                                      {tag.name}
+                                    </StatusBadge>
+                                  )}
                                 </For>
                               </div>
                             </Show>
@@ -797,7 +802,7 @@ export function TransactionsView() {
                       <div class="excluded-list">
                         <span class="meta-label">Excluded:</span>
                         <For each={cats().excluded_categories}>
-                          {(name) => <span class="badge badge-warn">{name}</span>}
+                          {(name) => <StatusBadge tone="warn">{name}</StatusBadge>}
                         </For>
                       </div>
                     </Show>
@@ -832,11 +837,11 @@ export function TransactionsView() {
                               <td>{cat.is_system_category ? "System" : "Custom"}</td>
                               <td>
                                 <div class="txn-flags">
-                                  <span class={["badge", cat.eligible ? "badge-ok" : "badge-warn"]}>
+                                  <StatusBadge tone={cat.eligible ? "ok" : "warn"}>
                                     {cat.eligible ? "Eligible" : "Excluded"}
-                                  </span>
+                                  </StatusBadge>
                                   <Show when={cat.is_disabled}>
-                                    <span class="badge badge-muted">Disabled</span>
+                                    <StatusBadge tone="muted">Disabled</StatusBadge>
                                   </Show>
                                 </div>
                               </td>

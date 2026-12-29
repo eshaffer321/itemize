@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link, locationSearch, navigate } from "../../router";
 import type { ItemSearchResponse, OrderListResponse, StatsResponse } from "../../types.generated";
@@ -516,7 +517,7 @@ export function OrdersView() {
           aria-labelledby="orders-tab"
           class="orders-stack"
         >
-          <form class="filter-bar" onSubmit={handleFilterSubmit}>
+          <form class="filter-bar orders-filter-bar" onSubmit={handleFilterSubmit}>
             <div class="field">
               <label for="orders-provider">Provider</label>
               <select
@@ -738,32 +739,34 @@ export function OrdersView() {
                       <For each={data().orders}>
                         {(order) => (
                           <tr>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <Link href={orderHref(order.order_id)} class="order-link mono">
                                 {order.order_id}
                               </Link>
                             </td>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <span class="cell-badges">
                                 <span>{order.provider}</span>
                                 <Show when={order.dry_run}>
-                                  <span class="badge badge-muted">dry-run</span>
+                                  <StatusBadge tone="muted">dry-run</StatusBadge>
                                 </Show>
                               </span>
                             </td>
-                            <td class="tabular">{order.order_date}</td>
-                            <td class="tabular">
+                            <td class="tabular orders-cell-nowrap">{order.order_date}</td>
+                            <td class="tabular orders-cell-nowrap">
                               <time datetime={order.processed_at}>
                                 {formatTimestamp(order.processed_at)}
                               </time>
                             </td>
-                            <td>
+                            <td class="orders-cell-nowrap">
                               <span class="cell-badges">
-                                <span class={["badge", orderStatusClass(order.status)]}>
+                                <StatusBadge
+                                  tone={badgeClassToTone(orderStatusClass(order.status))}
+                                >
                                   {order.status}
-                                </span>
+                                </StatusBadge>
                                 <Show when={order.needs_review}>
-                                  <span class="badge badge-warn">Needs review</span>
+                                  <StatusBadge tone="warn">Needs review</StatusBadge>
                                 </Show>
                               </span>
                             </td>
@@ -923,12 +926,12 @@ export function OrdersView() {
                         {(item) => (
                           <tr>
                             <td>{item.item_name}</td>
-                            <td class="mono">{item.sku || "—"}</td>
+                            <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
                             <td class="num tabular">{formatCurrency(item.item_price)}</td>
                             <td>{item.category || "—"}</td>
-                            <td>{item.provider}</td>
-                            <td class="tabular">{item.order_date}</td>
-                            <td>
+                            <td class="orders-cell-nowrap">{item.provider}</td>
+                            <td class="tabular orders-cell-nowrap">{item.order_date}</td>
+                            <td class="orders-cell-nowrap">
                               <Link href={orderHref(item.order_id)} class="order-link mono">
                                 {item.order_id}
                               </Link>

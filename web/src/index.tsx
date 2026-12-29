@@ -1,6 +1,10 @@
+import "./styles.css";
 import { render } from "@solidjs/web";
 import { App } from "./App";
-import "./styles.css";
+import { initTheme } from "./theme";
+
+// Apply stored theme preference synchronously before first paint (CSP-safe, no inline script).
+initTheme();
 
 const root = document.getElementById("root");
 if (!root) {
