@@ -146,6 +146,15 @@
   white-space: nowrap;
 }
 
+.txn-splits .txn-table {
+  font-size: var(--text-xs);
+}
+
+.txn-splits .txn-table th,
+.txn-splits .txn-table td {
+  padding: 0.42rem 0.48rem;
+}
+
 .txn-table td:first-child {
   white-space: nowrap;
 }

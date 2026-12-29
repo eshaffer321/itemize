@@ -85,6 +85,13 @@
   margin-top: 0.18rem;
   font-size: var(--text-xs);
   color: var(--text-muted);
+  white-space: normal;
+  max-width: 34ch;
+}
+
+.cell-subtext.nowrap {
+  white-space: nowrap;
+  max-width: none;
 }
 
 .orders-table-footer {
@@ -549,9 +556,16 @@
 }
 
 @media (max-width: 1359.98px) {
+  .detail-section .runs-table,
+  .undo-workbench .runs-table {
+    font-size: var(--text-xs);
+  }
+
   .detail-section .runs-table th,
-  .detail-section .runs-table td {
-    padding: 0.5rem 0.6rem;
+  .detail-section .runs-table td,
+  .undo-workbench .runs-table th,
+  .undo-workbench .runs-table td {
+    padding: 0.44rem 0.42rem;
   }
 }
 

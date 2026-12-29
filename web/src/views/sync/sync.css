@@ -466,6 +466,17 @@
   white-space: nowrap;
 }
 
+@media (max-width: 1359.98px) {
+  .sync-runs-table {
+    font-size: var(--text-xs);
+  }
+
+  .sync-runs-table th,
+  .sync-runs-table td {
+    padding: 0.42rem 0.36rem;
+  }
+}
+
 @media (max-width: 1119.98px), (max-height: 680px) {
   .sync-stack {
     gap: 1.05rem;

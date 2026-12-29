@@ -140,7 +140,7 @@
 
 @media (min-width: 1120px) and (max-width: 1359.98px) {
   :root {
-    --rail-width: 13.25rem;
+    --rail-width: 13.75rem;
   }
 }
 
@@ -610,7 +610,7 @@ code {
 }
 
 .health-overview-card .count-item {
-  padding: 0.7rem 0.8rem;
+  padding: 0.65rem 0.65rem;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
   border-radius: 0.48rem;
@@ -1561,8 +1561,22 @@ code {
 
 /* Desktop medium viewport spacing (1280px) */
 @media (min-width: 1120px) and (max-width: 1359.98px) {
+  .app-rail {
+    padding: 1.05rem 0.7rem 0.85rem;
+  }
+
+  .theme-switcher {
+    padding: 0.14rem;
+    gap: 0.08rem;
+  }
+
+  .theme-btn {
+    padding: 0.24rem 0.18rem;
+    gap: 0.16rem;
+  }
+
   .app-main {
-    padding: 1.45rem 1.5rem 3rem;
+    padding: 1.45rem 1.35rem 3rem;
   }
 }
 
@@ -1719,7 +1733,7 @@ code {
   }
 }
 
-@media (max-width: 959.98px) {
+@media (max-width: 1023.98px) {
   .health-overview-grid {
     grid-template-columns: 1fr;
   }
