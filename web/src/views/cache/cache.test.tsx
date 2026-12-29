@@ -1922,6 +1922,68 @@ describe("CacheView", () => {
     });
     expect(getStoredToken()).toBeNull();
   });
+
+  it("cancels inline category editing and open bulk confirmation on Escape", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/cache?limit=200") {
+          return jsonResponse(sampleCacheList);
+        }
+        if (url === "/api/categories?eligible=true") {
+          return jsonResponse({
+            categories: [
+              {
+                id: "cat-g",
+                name: "Groceries",
+                eligible: true,
+                is_disabled: false,
+                is_system_category: false,
+              },
+            ],
+            eligible_count: 1,
+            total_count: 1,
+            excluded_categories: [],
+          });
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    // Open inline edit, then press Escape to cancel.
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit 2% milk 1/2 gal"]')
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      expect(
+        container.querySelector<HTMLSelectElement>(
+          'select[aria-label="Category for 2% milk 1/2 gal"]',
+        ),
+      ).not.toBeNull();
+    });
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    flush();
+    expect(container.querySelector('select[aria-label="Category for 2% milk 1/2 gal"]')).toBeNull();
+
+    // Open Clear all inline confirmation, then press Escape to close it.
+    findButton(container, "Clear all")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clearing cache"]')).not.toBeNull();
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clearing cache"]')).toBeNull();
+  });
 });
 
 describe("yaml escaping", () => {

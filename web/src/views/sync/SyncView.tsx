@@ -1,9 +1,13 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ConfidencePill } from "../../components/ConfidencePill";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "../../format";
+import { onEscapeKey } from "../../keyboard";
 import { Link } from "../../router";
 import {
   type CategoryItemResponse,
@@ -188,16 +192,6 @@ function parseTargetList(raw: string): string[] {
     .split(",")
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
-}
-
-function formatConfidence(item: FormattedItemReport): string {
-  if (item.confidence_unknown) {
-    return "unknown";
-  }
-  if (item.confidence === undefined || !Number.isFinite(item.confidence)) {
-    return "";
-  }
-  return `${Math.round(item.confidence * 100)}%`;
 }
 
 function formatLaunchError(err: unknown): { message: string; isConflict: boolean } {
@@ -400,6 +394,26 @@ function OrderReportCard(props: {
     props.overrideCtx !== undefined && isActionableOutcome(props.report.outcome);
   const overrideKind = () => reportOverrideKind(props.report.outcome);
   const overrideOrderId = () => props.report.staged_order_id || props.report.order_id;
+  const splitSegments = createMemo<SplitBarSegment[]>(() =>
+    props.report.splits.map((s) => ({
+      label: s.category_name,
+      amount: s.amount,
+      count: s.items.length,
+    })),
+  );
+
+  onSettled(() =>
+    onEscapeKey(() => {
+      const activeKey = editingKey();
+      if (activeKey === null) {
+        return false;
+      }
+      if (props.overrideCtx?.savingCacheKey() !== activeKey) {
+        setEditingKey(null);
+      }
+      return true;
+    }),
+  );
 
   function startEdit(key: string, currentCategoryId: string) {
     if (props.overrideCtx?.isApplying()) {
@@ -453,6 +467,13 @@ function OrderReportCard(props: {
       </Show>
 
       <Show when={props.report.splits.length > 0}>
+        <Show when={props.report.splits.length > 1}>
+          <SplitBar
+            compact
+            segments={splitSegments()}
+            label={`Split allocation for ${props.report.order_id}`}
+          />
+        </Show>
         <div class="sync-split-list">
           <For each={props.report.splits}>
             {(split) => (
@@ -493,12 +514,18 @@ function OrderReportCard(props: {
                                     </StatusBadge>
                                   )}
                                 </Show>
-                                <Show when={formatConfidence(item)}>
-                                  {(conf) => (
-                                    <StatusBadge tone={item.confidence_unknown ? "warn" : "muted"}>
-                                      {conf()}
-                                    </StatusBadge>
-                                  )}
+                                <Show
+                                  when={
+                                    Boolean(item.confidence_unknown) ||
+                                    (item.confidence !== undefined &&
+                                      Number.isFinite(item.confidence))
+                                  }
+                                >
+                                  <ConfidencePill
+                                    value={item.confidence}
+                                    unknown={item.confidence_unknown}
+                                    needsReview={Boolean(item.needs_review) && !stagedOverride()}
+                                  />
                                 </Show>
                                 <Show when={item.needs_review && !stagedOverride()}>
                                   <StatusBadge tone="warn">needs review</StatusBadge>
@@ -1535,12 +1562,22 @@ export function SyncView() {
   onSettled(() => {
     void refreshJobs();
     void loadRuns();
+    const offEscape = onEscapeKey(() => {
+      if (confirmApplyJobId() !== null) {
+        if (applyingJobId() === null) {
+          setConfirmApplyJobId(null);
+        }
+        return true;
+      }
+      return false;
+    });
 
     return () => {
       disposed = true;
       stopPolling();
       invalidateJobsRefresh();
       runsAbort?.abort();
+      offEscape();
       runsAbort = undefined;
       categoriesController?.abort();
       categoriesController = undefined;
@@ -2918,7 +2955,7 @@ export function SyncView() {
         </Show>
 
         <Show when={runsLoading() && !runsData()}>
-          <p class="loading-state">Loading runs…</p>
+          <LoadingSkeleton compact label="Loading runs…" rows={3} />
         </Show>
 
         <Show when={runsData()}>

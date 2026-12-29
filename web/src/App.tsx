@@ -18,6 +18,8 @@ import {
 } from "./api";
 import brandEmblem from "./assets/brand-emblem.webp";
 import { NavIcon, ThemeIcon } from "./components/Icons";
+import { LoadingSkeleton } from "./components/LoadingSkeleton";
+import { installSearchShortcut } from "./keyboard";
 import { Link, matchRoute, pathname } from "./router";
 import { type NavGroupId, type RouteEntry, routes } from "./routes";
 import { initTheme, setThemePreference, type ThemePreference, themePreference } from "./theme";
@@ -169,7 +171,12 @@ export function App() {
   onSettled(() => {
     initTheme();
     setHasToken(getStoredToken() !== null);
-    return subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
+    const unsubToken = subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
+    const unsubSearch = installSearchShortcut();
+    return () => {
+      unsubToken();
+      unsubSearch();
+    };
   });
 
   function remountSession() {
@@ -252,6 +259,9 @@ export function App() {
               Clear token
             </button>
           </Show>
+          <p class="rail-kbd-hint" aria-hidden="true">
+            <kbd class="kbd-hint">/</kbd> Search · <kbd class="kbd-hint">Esc</kbd> Close
+          </p>
         </div>
       </header>
 
@@ -280,7 +290,7 @@ export function App() {
                 </Show>
               )}
             >
-              <Loading fallback={<p class="loading-state">Loading…</p>}>
+              <Loading fallback={<LoadingSkeleton label="Loading…" rows={4} />}>
                 <Show when={matched()} keyed fallback={<NotFoundView path={pathname()} />}>
                   {(m) => createComponent(m.route.component, { params: m.params })}
                 </Show>

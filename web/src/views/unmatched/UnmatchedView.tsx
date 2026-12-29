@@ -4,6 +4,7 @@ import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
+import { onEscapeKey } from "../../keyboard";
 import { Link } from "../../router";
 import { routes } from "../../routes";
 import {
@@ -185,10 +186,26 @@ export function UnmatchedView() {
   const initialResult = createMemo(() => loadInitial());
 
   onSettled(() => {
+    const offEscape = onEscapeKey(() => {
+      if (clearMode() !== null) {
+        if (!mutationBlocked()) {
+          closeClearConfirm();
+        }
+        return true;
+      }
+      if (dismissingOrderId() !== null) {
+        if (!mutationBlocked()) {
+          closeDismissForm();
+        }
+        return true;
+      }
+      return false;
+    });
     return () => {
       disposed = true;
       activeController?.abort();
       activeController = undefined;
+      offEscape();
     };
   });
 
@@ -721,11 +738,17 @@ export function UnmatchedView() {
               </div>
 
               <div class="field field-provider">
-                <label for="unmatched-provider">Provider</label>
+                <div class="field-label-row">
+                  <label for="unmatched-provider">Provider</label>
+                  <kbd class="kbd-hint" title="Press / to focus provider filter">
+                    /
+                  </kbd>
+                </div>
                 <input
                   id="unmatched-provider"
                   type="text"
                   class="input"
+                  data-shortcut-search=""
                   list="unmatched-provider-options"
                   placeholder="walmart or amazon:wife"
                   value={providerDraft()}

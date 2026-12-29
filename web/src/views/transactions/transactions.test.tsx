@@ -1011,4 +1011,70 @@ describe("TransactionsView", () => {
       expect(container.textContent).toContain("No excluded categories configured.");
     });
   });
+
+  it("opens split workspace with SVG SplitBar, closes on Escape restoring trigger focus, and focuses search on '/'", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/transactions?days_back=30&limit=50&offset=0") {
+          return Promise.resolve(jsonResponse(page1Response));
+        }
+        if (url === "/api/transactions/txn%2F1%3Aa") {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleTxn1,
+              splits: [
+                {
+                  id: "sp-1",
+                  amount: -50.25,
+                  category: { id: "c-1", name: "Groceries", is_system_category: false },
+                },
+                {
+                  id: "sp-2",
+                  amount: -34.0,
+                  category: { id: "c-2", name: "Household", is_system_category: false },
+                },
+              ],
+            } satisfies TransactionDetailResponse),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountTransactions();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+    });
+
+    // '/' focuses #txn-search.
+    const searchInput = mustQuery<HTMLInputElement>(container, "#txn-search");
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "/", bubbles: true, cancelable: true }),
+    );
+    expect(document.activeElement).toBe(searchInput);
+
+    // Clicking the transaction row activates split workspace and renders SVG SplitBar with zero inline styles.
+    const rowBtn = mustFindButton(container, "Costco");
+    rowBtn.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".txn-workspace-split")).not.toBeNull();
+      const drawer = mustQuery(container, "#transaction-detail-panel");
+      expect(drawer.querySelectorAll('svg[role="img"] rect')).toHaveLength(2);
+      expect(drawer.querySelectorAll("[style]")).toHaveLength(0);
+    });
+
+    // Pressing Escape dismisses the inspector and restores focus to the originating row button.
+    const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    window.dispatchEvent(esc);
+    flush();
+    expect(esc.defaultPrevented).toBe(true);
+    expect(container.querySelector("#transaction-detail-panel")).toBeNull();
+    expect(container.querySelector(".txn-workspace-split")).toBeNull();
+    expect(document.activeElement).toBe(rowBtn);
+  });
 });
