@@ -50,6 +50,12 @@
   white-space: nowrap;
 }
 
+.owner-target-row {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
 .owner-target-cell {
   display: flex;
   flex-direction: column;

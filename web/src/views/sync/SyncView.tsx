@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "../../format";
 import { Link } from "../../router";
@@ -769,7 +771,7 @@ function SingleResultReport(props: {
 
       <Show
         when={props.result.order_reports.length > 0}
-        fallback={<p class="empty-state">No order reports recorded for this target.</p>}
+        fallback={<EmptyLedgerState compact message="No order reports recorded for this target." />}
       >
         <div class="sync-order-list">
           <For each={props.result.order_reports}>
@@ -798,6 +800,7 @@ function SkippedTargetsList(props: { skipped: SkippedTarget[] }) {
             {(target) => (
               <li class="sync-skipped-row">
                 <StatusBadge tone="muted">{target.reason}</StatusBadge>
+                <ProviderMark provider={target.provider} size="sm" />
                 <strong>{target.display_name}</strong>
                 <span class="meta-label">
                   ({formatTargetLabel(target.provider, target.account)})
@@ -899,6 +902,7 @@ function MultiResultReport(props: {
                     <StatusBadge tone={target.ok ? "ok" : "fail"}>
                       {target.ok ? "OK" : "Failed"}
                     </StatusBadge>
+                    <ProviderMark provider={target.provider} size="sm" />
                     <span>{target.display_name}</span>
                     <span class="meta-label">
                       ({formatTargetLabel(target.provider, target.account)})
@@ -2140,6 +2144,7 @@ export function SyncView() {
                               )
                             }
                           />
+                          <ProviderMark provider={target.provider} size="sm" />
                           <span>{target.display_name}</span>
                           <StatusBadge tone={badgeClassToTone(providerStatusClass(target.status))}>
                             {target.status}
@@ -2166,6 +2171,7 @@ export function SyncView() {
                               )
                             }
                           />
+                          <ProviderMark provider={target.provider} size="sm" />
                           <span>{target.display_name}</span>
                           <span class="meta-label">({target.target})</span>
                         </label>
@@ -2482,6 +2488,7 @@ export function SyncView() {
                       <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
                         {job.status}
                       </StatusBadge>
+                      <ProviderMark provider={job.provider} size="sm" />
                       <span>{formatTargetLabel(job.provider, job.account)}</span>
                       <Show when={job.dry_run}>
                         <StatusBadge tone="muted">dry-run</StatusBadge>
@@ -2557,7 +2564,7 @@ export function SyncView() {
 
         <Show
           when={recentJobs().length > 0}
-          fallback={<p class="empty-state">No completed sync jobs in this session.</p>}
+          fallback={<EmptyLedgerState compact message="No completed sync jobs in this session." />}
         >
           <Show when={recentJobs().length > 1}>
             <div class="sync-job-tabs" role="tablist" aria-label="Completed jobs">
@@ -2576,6 +2583,7 @@ export function SyncView() {
                     <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
                       {job.status}
                     </StatusBadge>
+                    <ProviderMark provider={job.provider} size="sm" />
                     <span>{formatTargetLabel(job.provider, job.account)}</span>
                     <Show when={job.dry_run}>
                       <span class="meta-label">dry-run</span>
@@ -2594,6 +2602,7 @@ export function SyncView() {
                     <StatusBadge tone={badgeClassToTone(jobStatusClass(job().status))}>
                       {job().status}
                     </StatusBadge>
+                    <ProviderMark provider={job().provider} size="sm" />
                     <span>{formatTargetLabel(job().provider, job().account)}</span>
                     <Show when={job().dry_run}>
                       <StatusBadge tone="muted">dry-run</StatusBadge>
@@ -2955,7 +2964,8 @@ export function SyncView() {
                             </td>
                             <td class="nowrap">
                               <span class="provider-cell">
-                                {run.provider}
+                                <ProviderMark provider={run.provider} size="sm" />
+                                <span>{run.provider}</span>
                                 <Show when={run.dry_run}>
                                   <StatusBadge tone="muted">dry-run</StatusBadge>
                                 </Show>

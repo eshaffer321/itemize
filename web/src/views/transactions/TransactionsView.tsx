@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ProviderMark } from "../../components/ProviderMark";
 import { StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency } from "../../format";
 import {
@@ -353,7 +354,10 @@ export function TransactionsView() {
 
       <div class="section-head">
         <div class="transactions-header-copy">
-          <h2 id="transactions-heading">Monarch explorer</h2>
+          <div class="transactions-title-row">
+            <ProviderMark provider="monarch" size="lg" />
+            <h2 id="transactions-heading">Monarch explorer</h2>
+          </div>
           <span class="meta-label">
             Inspect transactions, splits, and eligible categorization categories.
           </span>

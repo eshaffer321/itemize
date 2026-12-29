@@ -16,7 +16,8 @@ import {
   setStoredToken,
   subscribeTokenChange,
 } from "./api";
-import { BrandSealIcon, NavIcon, ThemeIcon } from "./components/Icons";
+import brandEmblem from "./assets/brand-emblem.webp";
+import { NavIcon, ThemeIcon } from "./components/Icons";
 import { Link, matchRoute, pathname } from "./router";
 import { type NavGroupId, type RouteEntry, routes } from "./routes";
 import { initTheme, setThemePreference, type ThemePreference, themePreference } from "./theme";
@@ -86,7 +87,14 @@ function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
   return (
     <section class="token-card" aria-labelledby="token-prompt-heading">
       <div class="token-card-head">
-        <BrandSealIcon class="token-brand-mark" />
+        <img
+          class="token-brand-mark"
+          src={brandEmblem}
+          alt=""
+          width={34}
+          height={34}
+          decoding="async"
+        />
         <h2 id="token-prompt-heading">API token required</h2>
       </div>
       <p class="token-hint">
@@ -130,7 +138,17 @@ function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
 function NotFoundView(props: { path: string }) {
   return (
     <section class="not-found" aria-labelledby="not-found-heading">
-      <h2 id="not-found-heading">Page not found</h2>
+      <div class="not-found-head">
+        <img
+          class="token-brand-mark"
+          src={brandEmblem}
+          alt=""
+          width={34}
+          height={34}
+          decoding="async"
+        />
+        <h2 id="not-found-heading">Page not found</h2>
+      </div>
       <p class="empty-state">
         No view is registered for <code>{props.path}</code>.
       </p>
@@ -169,7 +187,14 @@ export function App() {
         <div class="rail-brand">
           <h1 class="brand-title">
             <Link href="/" class="brand-link">
-              <BrandSealIcon class="brand-mark" />
+              <img
+                class="brand-mark"
+                src={brandEmblem}
+                alt=""
+                width={30}
+                height={30}
+                decoding="async"
+              />
               <span class="brand-wordmark">itemize</span>
             </Link>
           </h1>

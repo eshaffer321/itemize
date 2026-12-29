@@ -3,26 +3,19 @@ import type { ThemePreference } from "../theme";
 
 export type BadgeTone = "ok" | "warn" | "fail" | "muted";
 
-export function BrandSealIcon(props: { class?: string }) {
+export function ChevronRightIcon(props: { class?: string }) {
   return (
-    <svg class={props.class} viewBox="0 0 32 32" fill="none" aria-hidden="true">
-      <rect class="brand-seal-bg" x="2" y="2" width="28" height="28" rx="8" />
-      <rect
-        class="brand-seal-rim"
-        x="2.75"
-        y="2.75"
-        width="26.5"
-        height="26.5"
-        rx="7.25"
-        stroke-width="1.5"
-      />
-      <path
-        class="brand-seal-paper"
-        d="M9.5 7.5H22.5V24.2L20.33 22.8L18.16 24.2L16 22.8L13.84 24.2L11.67 22.8L9.5 24.2V7.5Z"
-      />
-      <rect class="brand-seal-bar-primary" x="12" y="11" width="8" height="2" rx="1" />
-      <rect class="brand-seal-bar-accent" x="12" y="14.75" width="5.5" height="2" rx="1" />
-      <rect class="brand-seal-bar-secondary" x="12" y="18.5" width="7" height="2" rx="1" />
+    <svg
+      class={props.class}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.65"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6 3.5L10.5 8L6 12.5" />
     </svg>
   );
 }

@@ -10,6 +10,12 @@
   gap: 0.22rem;
 }
 
+.transactions-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
 .transactions-header-copy h2 {
   margin: 0;
   font-size: var(--text-xl);

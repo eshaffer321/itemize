@@ -1,5 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { ChevronRightIcon } from "../../components/Icons";
+import { ProviderMark } from "../../components/ProviderMark";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
 import {
@@ -1661,9 +1663,12 @@ export function ConnectView() {
                 return (
                   <article class="card connect-card" aria-labelledby={`connect-${target.name}`}>
                     <div class="connect-card-head">
-                      <h3 id={`connect-${target.name}`} class="connect-card-title">
-                        {target.display_name}
-                      </h3>
+                      <div class="connect-card-title-row">
+                        <ProviderMark provider={target.name} size="lg" />
+                        <h3 id={`connect-${target.name}`} class="connect-card-title">
+                          {target.display_name}
+                        </h3>
+                      </div>
                       <StatusBadge tone={target.status?.connected ? "ok" : "muted"}>
                         {target.status?.connected ? "Connected" : "Not connected"}
                       </StatusBadge>
@@ -1797,7 +1802,8 @@ export function ConnectView() {
                     <Show when={target.supports_paste}>
                       <details class="connect-paste-disclosure">
                         <summary class="connect-paste-summary">
-                          Paste session token / cookies
+                          <ChevronRightIcon class="connect-paste-chevron" />
+                          <span>Paste session token / cookies</span>
                         </summary>
                         <div class="connect-paste">
                           <div class="field">
@@ -1949,7 +1955,10 @@ export function ConnectView() {
                 {(provider) => (
                   <article class="card connect-card">
                     <div class="connect-card-head">
-                      <h4 class="connect-card-title">{provider.display_name}</h4>
+                      <div class="connect-card-title-row">
+                        <ProviderMark provider={provider.provider} size="md" />
+                        <h4 class="connect-card-title">{provider.display_name}</h4>
+                      </div>
                       <div class="connect-badges">
                         <StatusBadge
                           tone={badgeClassToTone(providerStatusBadgeClass(provider.status))}
