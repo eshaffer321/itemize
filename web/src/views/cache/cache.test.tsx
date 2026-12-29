@@ -1984,6 +1984,48 @@ describe("CacheView", () => {
     flush();
     expect(container.querySelector('section[aria-label="Confirm clearing cache"]')).toBeNull();
   });
+
+  it("exposes keyboard-focusable scroll regions on cache tables and suggested YAML blocks", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/cache?limit=200") {
+          return jsonResponse(sampleCacheList);
+        }
+        if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+          return jsonResponse(sampleSuggestions);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    const explorerRegion = container.querySelector<HTMLElement>(
+      'section.table-wrap[aria-label="Cached item categories table"]',
+    );
+    expect(explorerRegion?.getAttribute("tabindex")).toBe("0");
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(container.querySelector("pre code")?.textContent).toContain("sparkling water");
+    });
+
+    const rulesRegion = container.querySelector<HTMLElement>(
+      'section.table-wrap[aria-label="Suggested rules table"]',
+    );
+    expect(rulesRegion?.getAttribute("tabindex")).toBe("0");
+
+    const yamlRegion = container.querySelector<HTMLElement>(
+      'section.cache-yaml-pre[aria-label="Suggested config.yaml rules"]',
+    );
+    expect(yamlRegion?.getAttribute("tabindex")).toBe("0");
+    expect(yamlRegion?.querySelector("pre code")?.textContent).toContain("categorizer:");
+  });
 });
 
 describe("yaml escaping", () => {

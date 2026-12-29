@@ -110,6 +110,7 @@
 .connect-paste-summary {
   display: inline-flex;
   align-items: center;
+  min-height: 1.9rem;
   gap: 0.38rem;
   font-size: var(--text-sm);
   font-weight: 560;
@@ -303,9 +304,16 @@
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
-  gap: 0.6rem;
+  gap: 0.55rem;
 }
 
 .connect-local-row .field {
-  flex: 1 1 12rem;
+  flex: 1 1 9.5rem;
+  min-width: 0;
+}
+
+@media (min-width: 1280px) {
+  .connect-local-row {
+    flex-wrap: nowrap;
+  }
 }

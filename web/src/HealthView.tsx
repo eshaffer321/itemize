@@ -3,6 +3,7 @@ import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
 import spotLedgerBalanced from "./assets/spot-ledger-balanced.webp";
 import { EmptyLedgerState } from "./components/EmptyLedgerState";
 import { ProviderMark } from "./components/ProviderMark";
+import { ScrollRegion } from "./components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "./components/StatusBadge";
 import { formatCurrency, formatDuration, formatTimestamp } from "./format";
 import { Link } from "./router";
@@ -315,7 +316,7 @@ export function HealthView() {
         }
       >
         <section class="health-section" aria-label="Orders needing attention">
-          <div class="table-wrap">
+          <ScrollRegion label="Orders needing attention table">
             <table class="runs-table">
               <thead>
                 <tr>
@@ -361,7 +362,7 @@ export function HealthView() {
                 </For>
               </tbody>
             </table>
-          </div>
+          </ScrollRegion>
         </section>
       </Show>
 
@@ -476,7 +477,7 @@ export function HealthView() {
           when={status().last_runs.length > 0}
           fallback={<EmptyLedgerState compact message="No sync runs recorded yet." />}
         >
-          <div class="table-wrap">
+          <ScrollRegion label="Recent sync runs table">
             <table class="runs-table">
               <thead>
                 <tr>
@@ -533,7 +534,7 @@ export function HealthView() {
                 </For>
               </tbody>
             </table>
-          </div>
+          </ScrollRegion>
         </Show>
       </section>
     </div>

@@ -105,7 +105,7 @@
   display: inline-flex;
   align-items: center;
   align-self: flex-start;
-  min-height: 1.75rem;
+  min-height: 1.9rem;
   font-size: var(--text-sm);
   font-weight: 580;
   color: var(--accent);
@@ -506,7 +506,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
-  min-height: 2.15rem;
+  min-height: 2rem;
   font-size: var(--text-sm);
   color: var(--text);
   cursor: pointer;
@@ -539,7 +539,8 @@
 }
 
 .orders-btn-compact {
-  padding: 0.28rem 0.6rem;
+  min-height: 1.9rem;
+  padding: 0.26rem 0.6rem;
   font-size: var(--text-xs);
 }
 
@@ -547,7 +548,55 @@
   white-space: nowrap;
 }
 
-@media (max-width: 1023.98px) {
+@media (max-width: 1359.98px) {
+  .detail-section .runs-table th,
+  .detail-section .runs-table td {
+    padding: 0.5rem 0.6rem;
+  }
+}
+
+@media (max-width: 1119.98px), (max-height: 680px) {
+  .orders-stack {
+    gap: 0.75rem;
+  }
+
+  .orders-header h2 {
+    font-size: var(--text-lg);
+  }
+
+  .stats-strip {
+    padding: 0.52rem 0.8rem;
+    gap: 0.35rem 0.55rem;
+  }
+
+  .stats-strip-item dd {
+    font-size: var(--text-base);
+  }
+
+  .orders-filter-bar {
+    padding: 0.55rem 0.75rem;
+    gap: 0.45rem 0.55rem;
+  }
+
+  .orders-filter-bar .input,
+  .orders-filter-bar .select {
+    padding: 0.32rem 0.5rem;
+    min-height: 2rem;
+  }
+
+  .orders-filter-bar .btn-primary,
+  .orders-filter-bar .btn-secondary {
+    padding: 0.34rem 0.75rem;
+    min-height: 2rem;
+  }
+
+  .field-grow {
+    flex: 1 1 9.5rem;
+    min-width: 8.5rem;
+  }
+}
+
+@media (max-width: 859.98px) {
   .stats-strip {
     grid-template-columns: repeat(auto-fit, minmax(7.25rem, 1fr));
   }

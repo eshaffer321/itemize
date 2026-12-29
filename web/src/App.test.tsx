@@ -1061,4 +1061,35 @@ describe("App Health view", () => {
       }
     });
   });
+
+  it("exposes keyboard-focusable scroll regions and renders Clear token inside the rail footer", async () => {
+    window.sessionStorage.setItem("itemize.apiToken", "stored-token-for-shell-test");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/status") return Promise.resolve(jsonResponse(sampleStatus));
+        if (url === "/api/doctor") return Promise.resolve(jsonResponse(sampleDoctor));
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Recent runs");
+    });
+
+    const footer = container.querySelector(".rail-footer");
+    expect(footer).not.toBeNull();
+    expect(footer?.querySelector('section[aria-label="Color theme"]')).not.toBeNull();
+    expect(footer?.querySelector("button.rail-clear-token")?.textContent).toBe("Clear token");
+
+    const scrollRegions = Array.from(container.querySelectorAll<HTMLElement>("section.table-wrap"));
+    expect(scrollRegions.length).toBeGreaterThanOrEqual(1);
+    for (const region of scrollRegions) {
+      expect(region.getAttribute("tabindex")).toBe("0");
+      expect(region.getAttribute("aria-label")?.trim().length).toBeGreaterThan(0);
+    }
+  });
 });

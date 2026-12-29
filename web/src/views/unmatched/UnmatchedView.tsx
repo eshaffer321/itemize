@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { onEscapeKey } from "../../keyboard";
@@ -691,24 +692,27 @@ export function UnmatchedView() {
                   Suggested Retries
                 </h3>
                 <ul class="unmatched-retries-list">
-                  <For each={data().suggested_retries}>
+                  <For
+                    each={data().suggested_retries}
+                    keyed={(retry) => `${retry.provider}:${retry.account ?? ""}:${retry.command}`}
+                  >
                     {(retry) => (
                       <li class="unmatched-retry-item">
                         <span class="provider-cell unmatched-retry-target">
-                          <ProviderMark provider={retry.provider} size="sm" />
-                          <span>{retryTargetLabel(retry)}</span>
+                          <ProviderMark provider={retry().provider} size="sm" />
+                          <span>{retryTargetLabel(retry())}</span>
                         </span>
                         <Show
                           when={hasSyncRoute()}
                           fallback={
-                            <span class="meta-label">Retry lookback: {retry.lookback_days}d</span>
+                            <span class="meta-label">Retry lookback: {retry().lookback_days}d</span>
                           }
                         >
-                          <Link href={syncRetryHref(retry)} class="btn-secondary">
-                            Retry sync ({retry.lookback_days}d)
+                          <Link href={syncRetryHref(retry())} class="btn-secondary">
+                            Retry sync ({retry().lookback_days}d)
                           </Link>
                         </Show>
-                        <code class="unmatched-retry-command">{retry.command}</code>
+                        <code class="unmatched-retry-command">{retry().command}</code>
                       </li>
                     )}
                   </For>
@@ -820,73 +824,75 @@ export function UnmatchedView() {
                 class={["unmatched-list", { "unmatched-list-refreshing": refreshing() }]}
                 aria-busy={refreshing() ? "true" : "false"}
               >
-                <For each={data().orders}>
+                <For each={data().orders} keyed={(order) => order.order_id}>
                   {(order, index) => {
-                    const isExpanded = () => expandedIds().has(order.order_id);
-                    const isDismissing = () => dismissingOrderId() === order.order_id;
+                    const isExpanded = () => expandedIds().has(order().order_id);
+                    const isDismissing = () => dismissingOrderId() === order().order_id;
                     const dismissInputId = () => `unmatched-dismiss-reason-${index()}`;
                     const showExpected = () =>
-                      order.expected_amount !== 0 &&
-                      Math.abs(order.expected_amount - order.order_total) >= 0.01;
+                      order().expected_amount !== 0 &&
+                      Math.abs(order().expected_amount - order().order_total) >= 0.01;
                     return (
                       <li
                         class={[
                           "card",
                           "unmatched-row",
                           {
-                            "unmatched-row-stale": order.status === "stale",
-                            "unmatched-row-pending": order.status === "pending",
+                            "unmatched-row-stale": order().status === "stale",
+                            "unmatched-row-pending": order().status === "pending",
                           },
                         ]}
                       >
                         <div class="unmatched-row-top">
-                          <StatusBadge tone={badgeClassToTone(orderStatusClass(order.status))}>
-                            {orderStatusLabel(order.status)}
+                          <StatusBadge tone={badgeClassToTone(orderStatusClass(order().status))}>
+                            {orderStatusLabel(order().status)}
                           </StatusBadge>
-                          <code class="unmatched-order-id">{order.order_id}</code>
+                          <code class="unmatched-order-id">{order().order_id}</code>
                           <span class="provider-cell unmatched-target">
-                            <ProviderMark provider={order.target || order.provider} size="sm" />
-                            <span>{order.target || order.provider}</span>
+                            <ProviderMark provider={order().target || order().provider} size="sm" />
+                            <span>{order().target || order().provider}</span>
                           </span>
                           <span class="unmatched-amount tabular">
-                            {formatCurrency(order.order_total)}
+                            {formatCurrency(order().order_total)}
                           </span>
                         </div>
 
                         <div class="unmatched-meta tabular">
-                          <Show when={order.order_date}>
+                          <Show when={order().order_date}>
                             {(orderDate) => <time datetime={orderDate()}>{orderDate()}</time>}
                           </Show>
-                          <span class={{ "unmatched-age-stale": order.status === "stale" }}>
-                            {order.age_days}d old
+                          <span class={{ "unmatched-age-stale": order().status === "stale" }}>
+                            {order().age_days}d old
                           </span>
                           <span>
-                            {order.item_count} item{order.item_count === 1 ? "" : "s"}
+                            {order().item_count} item{order().item_count === 1 ? "" : "s"}
                           </span>
                           <span>
-                            {order.attempt_count} attempt{order.attempt_count === 1 ? "" : "s"}
+                            {order().attempt_count} attempt{order().attempt_count === 1 ? "" : "s"}
                           </span>
                           <Show when={showExpected()}>
-                            <span>Expected {formatCurrency(order.expected_amount)}</span>
+                            <span>Expected {formatCurrency(order().expected_amount)}</span>
                           </Show>
                         </div>
 
-                        <Show when={order.detail || order.reason}>
-                          <p class="unmatched-detail">{order.detail || order.reason}</p>
+                        <Show when={order().detail || order().reason}>
+                          <p class="unmatched-detail">{order().detail || order().reason}</p>
                         </Show>
 
-                        <Show when={order.state === "dismissed" && order.dismissed_reason}>
+                        <Show when={order().state === "dismissed" && order().dismissed_reason}>
                           {(reason) => (
                             <p class="unmatched-resolution">Dismissed reason: {reason()}</p>
                           )}
                         </Show>
 
-                        <Show when={order.state === "resolved" && order.resolved_transaction_id}>
+                        <Show
+                          when={order().state === "resolved" && order().resolved_transaction_id}
+                        >
                           {(txnId) => (
                             <p class="unmatched-resolution">
                               Matched transaction: <code>{txnId()}</code>
-                              <Show when={order.resolved_at}>
-                                {(resolvedAt) => ` · ${formatTimestamp(resolvedAt())}`}
+                              <Show when={order().resolved_at}>
+                                {(resolvedAt) => <> · {formatTimestamp(resolvedAt())}</>}
                               </Show>
                             </p>
                           )}
@@ -897,16 +903,16 @@ export function UnmatchedView() {
                             type="button"
                             class="btn-secondary"
                             aria-expanded={isExpanded() ? "true" : "false"}
-                            onClick={() => toggleExpanded(order.order_id)}
+                            onClick={() => toggleExpanded(order().order_id)}
                           >
                             {isExpanded() ? "Hide details" : "Details"}
                           </button>
-                          <Show when={order.state === "open" && !isDismissing()}>
+                          <Show when={order().state === "open" && !isDismissing()}>
                             <button
                               type="button"
                               class="btn-secondary"
                               disabled={mutationBlocked()}
-                              onClick={() => openDismissForm(order.order_id)}
+                              onClick={() => openDismissForm(order().order_id)}
                             >
                               Dismiss
                             </button>
@@ -916,7 +922,7 @@ export function UnmatchedView() {
                         <Show when={isExpanded()}>
                           <div class="unmatched-details-panel">
                             <dl class="unmatched-details-grid">
-                              <Show when={order.first_seen_at}>
+                              <Show when={order().first_seen_at}>
                                 {(firstSeen) => (
                                   <div>
                                     <dt>First seen</dt>
@@ -924,7 +930,7 @@ export function UnmatchedView() {
                                   </div>
                                 )}
                               </Show>
-                              <Show when={order.last_seen_at}>
+                              <Show when={order().last_seen_at}>
                                 {(lastSeen) => (
                                   <div>
                                     <dt>Last seen</dt>
@@ -932,7 +938,7 @@ export function UnmatchedView() {
                                   </div>
                                 )}
                               </Show>
-                              <Show when={order.reason}>
+                              <Show when={order().reason}>
                                 {(reason) => (
                                   <div>
                                     <dt>Reason</dt>
@@ -940,7 +946,7 @@ export function UnmatchedView() {
                                   </div>
                                 )}
                               </Show>
-                              <Show when={order.items_summary}>
+                              <Show when={order().items_summary}>
                                 {(summary) => (
                                   <div>
                                     <dt>Items</dt>
@@ -948,7 +954,7 @@ export function UnmatchedView() {
                                   </div>
                                 )}
                               </Show>
-                              <Show when={order.retry_command}>
+                              <Show when={order().retry_command}>
                                 {(cmd) => (
                                   <div>
                                     <dt>CLI retry</dt>
@@ -959,10 +965,14 @@ export function UnmatchedView() {
                                 )}
                               </Show>
                             </dl>
-                            <Show when={order.diagnostics !== undefined}>
-                              <pre class="unmatched-diagnostics-pre">
-                                {formatDiagnostics(order.diagnostics)}
-                              </pre>
+                            <Show when={order().diagnostics !== undefined}>
+                              <ScrollRegion
+                                as="pre"
+                                class="unmatched-diagnostics-pre"
+                                label="Match diagnostics"
+                              >
+                                {formatDiagnostics(order().diagnostics)}
+                              </ScrollRegion>
                             </Show>
                           </div>
                         </Show>
@@ -970,7 +980,7 @@ export function UnmatchedView() {
                         <Show when={isDismissing()}>
                           <form
                             class="unmatched-dismiss-form"
-                            onSubmit={(e) => void handleDismissSubmit(e, order)}
+                            onSubmit={(e) => void handleDismissSubmit(e, order())}
                           >
                             <div class="field">
                               <label for={dismissInputId()}>Dismiss reason (optional)</label>

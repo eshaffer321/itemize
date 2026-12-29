@@ -3,6 +3,7 @@ import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
+import { ScrollRegion } from "../../components/ScrollRegion";
 import { SplitBar, type SplitBarSegment } from "../../components/SplitBar";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatCurrency, formatTimestamp } from "../../format";
@@ -789,7 +790,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 when={(o().items?.length ?? 0) > 0}
                 fallback={<p class="empty-state">No items recorded.</p>}
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Order items table">
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -916,7 +917,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
             </section>
 
@@ -926,7 +927,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 when={(o().splits?.length ?? 0) > 0}
                 fallback={<p class="empty-state">No splits recorded.</p>}
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Order splits table">
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -953,7 +954,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
             </section>
 
@@ -963,7 +964,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 when={o().transactions.length > 0}
                 fallback={<p class="empty-state">No Monarch transaction links recorded.</p>}
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Monarch transactions table">
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -999,9 +1000,12 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                 fallback={<StatusBadge tone="ok">Active</StatusBadge>}
                               >
                                 {(ts) => (
-                                  <StatusBadge tone="muted">
-                                    Superseded {formatTimestamp(ts())}
-                                  </StatusBadge>
+                                  <>
+                                    <StatusBadge tone="muted">Superseded</StatusBadge>
+                                    <span class="cell-subtext tabular nowrap">
+                                      {formatTimestamp(ts())}
+                                    </span>
+                                  </>
                                 )}
                               </Show>
                             </td>
@@ -1010,7 +1014,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
             </section>
 
@@ -1020,7 +1024,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                 when={o().attempts.length > 0}
                 fallback={<p class="empty-state">No processing attempts recorded.</p>}
               >
-                <div class="table-wrap">
+                <ScrollRegion label="Processing attempts table">
                   <table class="runs-table">
                     <thead>
                       <tr>
@@ -1064,7 +1068,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       </For>
                     </tbody>
                   </table>
-                </div>
+                </ScrollRegion>
               </Show>
             </section>
 
@@ -1131,7 +1135,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                 </Show>
                               </div>
                               <Show when={(ledger.charges?.length ?? 0) > 0}>
-                                <div class="table-wrap">
+                                <ScrollRegion
+                                  label={`Payment charges version ${ledger.ledger_version}`}
+                                >
                                   <table class="runs-table">
                                     <thead>
                                       <tr>
@@ -1172,7 +1178,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                       </For>
                                     </tbody>
                                   </table>
-                                </div>
+                                </ScrollRegion>
                               </Show>
                             </div>
                           )}
@@ -1282,7 +1288,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       </Show>
 
                       <Show when={s().snapshots.length > 0}>
-                        <div class="table-wrap">
+                        <ScrollRegion label="Undo snapshots table">
                           <table class="runs-table">
                             <thead>
                               <tr>
@@ -1340,7 +1346,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                               </For>
                             </tbody>
                           </table>
-                        </div>
+                        </ScrollRegion>
                       </Show>
 
                       <Show when={!s().revertible && !undoResult()}>
@@ -1442,7 +1448,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                               </Show>
                             </div>
                             <Show when={action.changes.length > 0}>
-                              <div class="table-wrap">
+                              <ScrollRegion
+                                label={`Undo field changes for ${action.transaction_id}`}
+                              >
                                 <table class="runs-table">
                                   <thead>
                                     <tr>
@@ -1479,7 +1487,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                     </For>
                                   </tbody>
                                 </table>
-                              </div>
+                              </ScrollRegion>
                             </Show>
                           </div>
                         )}

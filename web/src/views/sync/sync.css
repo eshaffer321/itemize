@@ -50,6 +50,7 @@
 .sync-checkbox-label {
   display: inline-flex;
   align-items: center;
+  min-height: 2rem;
   gap: 0.45rem;
   font-size: var(--text-sm);
   font-weight: 500;
@@ -80,15 +81,17 @@
 
 .sync-target-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr));
-  gap: 0.5rem 0.85rem;
+  grid-template-columns: repeat(auto-fit, minmax(15.5rem, 1fr));
+  gap: 0.35rem 0.75rem;
 }
 
 .sync-target-option {
   display: flex;
   align-items: center;
+  min-height: 2rem;
   gap: 0.45rem;
   font-size: var(--text-sm);
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -341,6 +344,9 @@
 }
 
 .sync-target-report summary {
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
   cursor: pointer;
   list-style: revert;
 }
@@ -410,6 +416,7 @@
 }
 
 .sync-btn-compact {
+  min-height: 1.9rem;
   padding: 0.26rem 0.6rem;
   font-size: var(--text-xs);
 }
@@ -455,6 +462,20 @@
 /* Dense 9-column Run History table: prevent #142 vertical wrap & timestamp clipping */
 .sync-runs-table th,
 .sync-runs-table td {
-  padding: 0.55rem 0.65rem;
+  padding: 0.48rem 0.55rem;
   white-space: nowrap;
+}
+
+@media (max-width: 1119.98px), (max-height: 680px) {
+  .sync-stack {
+    gap: 1.05rem;
+  }
+
+  .sync-form {
+    gap: 0.65rem;
+  }
+
+  .sync-fieldset {
+    padding: 0.5rem 0.75rem;
+  }
 }
