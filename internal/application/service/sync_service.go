@@ -616,10 +616,6 @@ func (s *SyncService) cloneSyncJob(job *SyncJob) *SyncJob {
 	return cloneSyncJobAt(job, s.nowTime())
 }
 
-func cloneSyncJob(job *SyncJob) *SyncJob {
-	return cloneSyncJobAt(job, time.Now())
-}
-
 func cloneSyncJobAt(job *SyncJob, now time.Time) *SyncJob {
 	if job == nil {
 		return nil

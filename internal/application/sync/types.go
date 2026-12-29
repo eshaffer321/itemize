@@ -138,7 +138,7 @@ func newOrchestratorWithCategorizer(
 	// Create splitter with explicit categorizer override (used by staged apply
 	// to replay dry-run categorizations without calling the LLM) or from clients.
 	var spl *splitter.Splitter
-	var cat splitter.Categorizer = categorizerOverride
+	cat := categorizerOverride
 	if cat == nil && serviceClients != nil && serviceClients.Categorizer != nil {
 		cat = serviceClients.Categorizer
 	}

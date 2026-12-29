@@ -285,6 +285,7 @@ var harmlessVars = map[string]string{
 	"MONARCH_REVIEW_LOW_CONFIDENCE": "review flag toggle",
 	"MONARCH_INCLUDE_ORDER_LINKS":   "notes formatting toggle",
 	"ITEMIZE_API_ALLOWED_ORIGINS":   "CORS allow-list for itemize serve",
+	"WAYLAND_DISPLAY":               "Linux Wayland display check for auto-opening a browser",
 	"ITEMIZE_NO_TELEMETRY":          "opt-out only; can only disable telemetry",
 	"DO_NOT_TRACK":                  "opt-out only; can only disable telemetry",
 	"COSTCO_WAREHOUSE":              "warehouse number setting",
