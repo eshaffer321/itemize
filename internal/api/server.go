@@ -419,6 +419,13 @@ func (s *Server) routeExists(r *http.Request) bool {
 	return false
 }
 
+// SameOrigin returns the canonical HTTP origin trusted by the server's
+// same-origin CORS guard for loopback binds, or empty for non-loopback binds
+// (or before an ephemeral port binds).
+func (s *Server) SameOrigin() string {
+	return s.sameOrigin()
+}
+
 // sameOrigin returns the canonical HTTP origin for the server's bound loopback
 // address, or empty when binding non-loopback or before an ephemeral port binds.
 // Unbound loopback aliases (such as [::1] or localhost when bound to 127.0.0.1)

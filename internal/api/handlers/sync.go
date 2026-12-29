@@ -151,6 +151,9 @@ func (h *SyncHandler) ApplySync(w http.ResponseWriter, r *http.Request) {
 	for _, ov := range req.Overrides {
 		overrides = append(overrides, appsync.ItemOverrideInput{
 			OrderID:      ov.OrderID,
+			Provider:     ov.Provider,
+			Account:      ov.Account,
+			Kind:         ov.Kind,
 			ItemName:     ov.ItemName,
 			ItemIndex:    ov.ItemIndex,
 			CategoryID:   ov.CategoryID,

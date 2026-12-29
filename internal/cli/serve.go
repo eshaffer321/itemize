@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
-	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
@@ -202,25 +200,6 @@ func defaultBrowserInteractiveEnv() bool {
 	return true
 }
 
-func loopbackBrowserURL(boundAddr string) (string, bool) {
-	host, portStr, err := net.SplitHostPort(boundAddr)
-	if err != nil {
-		return "", false
-	}
-	if !api.IsLoopbackHost(host) {
-		return "", false
-	}
-	port, ok := httpsec.ParsePort(portStr)
-	if !ok {
-		return "", false
-	}
-	origin := httpsec.CanonicalOrigin("http", host, port, true)
-	if origin == "" {
-		return "", false
-	}
-	return origin, true
-}
-
 // RunServe runs the API server.
 func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -378,9 +357,17 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		outMu.Unlock()
 	}
 
+	var server *api.Server
 	var browserWG sync.WaitGroup
 	serverOpts = append(serverOpts, api.WithOnListening(func(boundAddr string) {
-		uiURL, isLoopbackURL := loopbackBrowserURL(boundAddr)
+		// Use server.SameOrigin() as the single source of truth for loopback UI
+		// URLs so binds like "-host localhost" open http://localhost:<port>,
+		// matching the server's CORS same-origin policy instead of 127.0.0.1.
+		uiURL := ""
+		if server != nil {
+			uiURL = server.SameOrigin()
+		}
+		isLoopbackURL := uiURL != ""
 		displayURL := uiURL
 		if displayURL == "" {
 			displayURL = "http://" + boundAddr
@@ -430,7 +417,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}))
 
 	// Create and start server
-	server := api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
+	server = api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
 
 	startErrCh := make(chan error, 1)
 	go func() {

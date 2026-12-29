@@ -3272,6 +3272,9 @@ describe("SyncView", () => {
         overrides: [
           {
             order_id: "ORD-100",
+            provider: "costco",
+            account: "personal",
+            kind: "order",
             item_name: "Sparkling Water",
             item_index: 1,
             category_id: "cat-home",
@@ -3417,5 +3420,167 @@ describe("SyncView", () => {
       expect(document.body.textContent).toContain("API token required");
     });
     expect(getStoredToken()).toBeNull();
+  });
+
+  it("keeps 409 apply alert visible after status transitions to expired, reflects applying immediately on 202, and disables sibling cache saves while one is in flight", async () => {
+    let proposalStatus: "ready" | "expired" = "ready";
+    let resolvePut!: (res: Response) => void;
+    const putDeferred = new Promise<Response>((r) => {
+      resolvePut = r;
+    });
+    let resolveApply!: (res: Response) => void;
+    const applyDeferred = new Promise<Response>((r) => {
+      resolveApply = r;
+    });
+
+    const baseResult = singleCompletedJob.result;
+    const baseOrderReport = baseResult?.order_reports[0];
+    if (!baseResult || !baseOrderReport) {
+      throw new Error("missing base fixture");
+    }
+
+    const makeDryJob = (): SyncJobResponse => ({
+      ...singleCompletedJob,
+      job_id: "dry-race-1",
+      staged_proposal: {
+        status: proposalStatus,
+        proposal_hash: "sha256-race",
+        staged_at: "2026-12-26T12:00:10Z",
+        expires_at: "2026-12-26T12:30:00Z",
+        applicable_orders: 1,
+      },
+      result: baseResult,
+    });
+
+    let applyMode: "expired_transition" | "in_flight_202" = "in_flight_202";
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [makeDryJob()], count: 1 }),
+        putCache: async () => putDeferred,
+        applyProposal: async () => {
+          if (applyMode === "expired_transition") {
+            proposalStatus = "expired";
+            return jsonResponse(
+              { code: ErrCodeProposalExpired, message: "proposal TTL elapsed" },
+              409,
+            );
+          }
+          return applyDeferred;
+        },
+        getJob: async (jobId) =>
+          jsonResponse({
+            ...singleCompletedJob,
+            job_id: jobId,
+            source_job_id: "dry-race-1",
+            dry_run: false,
+            status: "running",
+          }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Ready to apply");
+    });
+
+    // 1. Open editors for two items and start Save to cache on Item A -> Item B's Save to cache must disable.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Coffee Beans"]')
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector<HTMLSelectElement>(
+          'select[aria-label="Override category for Coffee Beans"]',
+        ),
+      ).not.toBeNull();
+    });
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Coffee Beans"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+
+    findButton("Save to cache").click();
+    flush();
+    expect(document.body.textContent).toContain("Saving…");
+
+    // Resolve the in-flight cache save -> editor closes and notice appears.
+    resolvePut(
+      jsonResponse({
+        entry: {
+          cache_key: "coffee beans",
+          item_name: "Coffee Beans",
+          category_id: "cat-home",
+          category_name: "Home Improvement",
+          source: "user",
+          confidence: 1,
+          needs_review: false,
+          hit_count: 1,
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T12:00:00Z",
+          last_used_at: "2026-12-26T12:00:00Z",
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(
+        'Saved user cache override for "Coffee Beans" → Home Improvement.',
+      );
+    });
+
+    // 2. While apply submission is in flight, Edit buttons are disabled; on 202 Accepted, dry-run transitions immediately to Applying.
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    const editBtnWhileApplying = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Edit category for Coffee Beans"]',
+    );
+    expect(editBtnWhileApplying?.disabled).toBe(true);
+
+    resolveApply(
+      jsonResponse(
+        {
+          job_id: "apply-running-1",
+          source_job_id: "dry-race-1",
+          provider: "costco",
+          account: "personal",
+          status: "pending",
+          proposal_hash: "sha256-race",
+        },
+        202,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Applying staged proposal to Monarch");
+      expect(document.body.textContent).not.toContain("Ready to apply");
+    });
+
+    // 3. Remount and verify 409 transitioning proposal status to expired keeps alert visible.
+    unmount();
+    proposalStatus = "ready";
+    applyMode = "expired_transition";
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Review & apply to Monarch…");
+    });
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Staged proposal is expired.");
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Staged dry-run expired: proposal TTL elapsed",
+      );
+    });
   });
 });

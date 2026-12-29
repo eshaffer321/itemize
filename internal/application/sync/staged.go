@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 var (
@@ -37,6 +38,7 @@ type StagedOrderEntry struct {
 	AliasOrderIDs     []string
 	Kind              handlers.ReviewKind
 	TransactionID     string
+	TransactionIDs    []string
 	TransactionAmount float64
 	TransactionCount  int
 	Consolidating     bool
@@ -59,9 +61,13 @@ type StagedTargetData struct {
 }
 
 // ItemOverrideInput describes one user-supplied category override for a staged
-// dry-run item.
+// dry-run item. Optional Provider, Account, and Kind disambiguate items when a
+// multi-target proposal or mixed purchase+refund order shares an order_id.
 type ItemOverrideInput struct {
 	OrderID      string
+	Provider     string
+	Account      string
+	Kind         string
 	ItemName     string
 	ItemIndex    *int
 	CategoryID   string
@@ -133,9 +139,11 @@ func (r *StageRecorder) ReviewFunc(_ context.Context, req handlers.ReviewRequest
 		return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
 	}
 
+	txIDs := normalizedTransactionIDs(req.TransactionIDs, req.Transaction)
 	entry := StagedOrderEntry{
 		OrderID:          req.Order.GetID(),
 		Kind:             req.Kind,
+		TransactionIDs:   txIDs,
 		TransactionCount: req.TransactionCount,
 		Consolidating:    req.Consolidating,
 		Items:            slices.Clone(req.Result.Items),
@@ -156,6 +164,20 @@ func (r *StageRecorder) ReviewFunc(_ context.Context, req handlers.ReviewRequest
 	return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
 }
 
+func normalizedTransactionIDs(ids []string, tx *monarch.Transaction) []string {
+	out := make([]string, 0, len(ids)+1)
+	for _, id := range ids {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && tx != nil && tx.ID != "" {
+		out = append(out, tx.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // Finalize filters captured orders, returns, and entries to those that finished
 // with an actionable dry-run outcome. Returns nil when nothing is actionable.
 func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
@@ -170,37 +192,105 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 		return nil
 	}
 
-	actionableIDs := make(map[string]bool)
+	actionablePurchases := make(map[string]bool)
+	// Map parent order_id -> actionable refund transaction IDs (empty string means
+	// any transaction ID matches, e.g. when a test report omits TransactionID).
+	actionableRefunds := make(map[string]map[string]bool)
+	addActionableRefund := func(orderID, txnID string) {
+		if orderID == "" {
+			return
+		}
+		if actionableRefunds[orderID] == nil {
+			actionableRefunds[orderID] = make(map[string]bool)
+		}
+		actionableRefunds[orderID][txnID] = true
+	}
 	groupAliases := make(map[string]string) // refund-group-... -> report groupKey
 	for _, rep := range result.OrderReports {
 		switch rep.Outcome {
-		case OutcomeProcessed, OutcomeRefund:
-			actionableIDs[rep.OrderID] = true
+		case OutcomeProcessed:
+			actionablePurchases[rep.OrderID] = true
+		case OutcomeRefund:
+			addActionableRefund(rep.OrderID, rep.TransactionID)
 		case OutcomeRefundGroup:
-			actionableIDs[rep.OrderID] = true
 			if !rep.OrderDate.IsZero() {
 				viewID := fmt.Sprintf("refund-group-%s-$%.2f", rep.OrderDate.Format("2006-01-02"), rep.OrderTotal)
-				actionableIDs[viewID] = true
 				groupAliases[viewID] = rep.OrderID
 			}
 		}
 		for _, rf := range rep.Refunds {
 			if rf.Outcome == OutcomeRefund {
-				actionableIDs[rf.OrderID] = true
+				addActionableRefund(rf.OrderID, rf.TransactionID)
 			}
 		}
 	}
 
+	// Single Amazon return entries use "amazon-refund:<RMAID>" at the review gate,
+	// while OrderReport.OrderID is the parent purchase order ID (record.OrderID).
+	amazonRefundParent := make(map[string]string, len(r.amazonReturns))
+	for _, rec := range r.amazonReturns {
+		refundID := amazonprovider.NewRefundOrder(rec).GetID()
+		amazonRefundParent[refundID] = rec.OrderID
+	}
+
+	matchesActionableRefund := func(parentID, txnID string) bool {
+		txns, ok := actionableRefunds[parentID]
+		if !ok {
+			return false
+		}
+		return txns[txnID] || txns[""]
+	}
+
 	keptEntries := make([]StagedOrderEntry, 0, len(r.entries))
 	entryOrderIDs := make(map[string]bool, len(r.entries))
+	requiredOrderIDs := make(map[string]bool, len(r.entries))
 	hasRefundGroup := false
 	for _, entry := range r.entries {
-		if !actionableIDs[entry.OrderID] {
-			continue
+		keep := false
+		switch entry.Kind {
+		case handlers.ReviewKindOrder:
+			keep = actionablePurchases[entry.OrderID]
+			if keep {
+				requiredOrderIDs[entry.OrderID] = true
+			}
+		case handlers.ReviewKindRefund:
+			if alias, ok := groupAliases[entry.OrderID]; ok {
+				keep = true
+				hasRefundGroup = true
+				if alias != "" && alias != entry.OrderID {
+					entry.AliasOrderIDs = []string{alias}
+				}
+			} else if strings.HasSuffix(entry.OrderID, "#refund") {
+				parentID := strings.TrimSuffix(entry.OrderID, "#refund")
+				if matchesActionableRefund(parentID, entry.TransactionID) {
+					keep = true
+					requiredOrderIDs[parentID] = true
+					if parentID != "" && parentID != entry.OrderID {
+						entry.AliasOrderIDs = []string{parentID}
+					}
+				}
+			} else if parentID, ok := amazonRefundParent[entry.OrderID]; ok {
+				if matchesActionableRefund(parentID, entry.TransactionID) || matchesActionableRefund(entry.OrderID, entry.TransactionID) {
+					keep = true
+					if parentID != "" {
+						requiredOrderIDs[parentID] = true
+						if parentID != entry.OrderID {
+							entry.AliasOrderIDs = []string{parentID}
+						}
+					}
+				}
+			} else if matchesActionableRefund(entry.OrderID, entry.TransactionID) {
+				keep = true
+				requiredOrderIDs[entry.OrderID] = true
+			}
+		default:
+			keep = actionablePurchases[entry.OrderID]
+			if keep {
+				requiredOrderIDs[entry.OrderID] = true
+			}
 		}
-		if alias, ok := groupAliases[entry.OrderID]; ok && alias != "" && alias != entry.OrderID {
-			entry.AliasOrderIDs = []string{alias}
-			hasRefundGroup = true
+		if !keep {
+			continue
 		}
 		keptEntries = append(keptEntries, entry)
 		entryOrderIDs[entry.OrderID] = true
@@ -209,27 +299,40 @@ func (r *StageRecorder) Finalize(result *Result) *StagedTargetData {
 		return nil
 	}
 
-	keptOrders := make([]providers.Order, 0, len(r.orders))
-	for _, o := range r.orders {
-		if o != nil && entryOrderIDs[o.GetID()] {
-			keptOrders = append(keptOrders, o)
-		}
-	}
-
 	var keptReturns []amazonprovider.ReturnRecord
 	if len(r.amazonReturns) > 0 {
 		for _, rec := range r.amazonReturns {
 			refundID := amazonprovider.NewRefundOrder(rec).GetID()
 			if entryOrderIDs[refundID] {
 				keptReturns = append(keptReturns, rec)
+				if rec.OrderID != "" {
+					requiredOrderIDs[rec.OrderID] = true
+				}
 				continue
 			}
 			if hasRefundGroup && rec.RefundIssuedAt != nil {
 				viewID := fmt.Sprintf("refund-group-%s-$%.2f", rec.RefundIssuedAt.Format("2006-01-02"), rec.BankRefundAmount())
 				if entryOrderIDs[viewID] {
 					keptReturns = append(keptReturns, rec)
+					if rec.OrderID != "" {
+						requiredOrderIDs[rec.OrderID] = true
+					}
 				}
 			}
+		}
+	}
+
+	// When the dry-run targeted a specific order_id (e.g., an already-processed
+	// Amazon purchase with an actionable return), retain that purchase order so
+	// replay GetOrderDetails succeeds without contacting the retailer.
+	if r.orderID != "" {
+		requiredOrderIDs[r.orderID] = true
+	}
+
+	keptOrders := make([]providers.Order, 0, len(r.orders))
+	for _, o := range r.orders {
+		if o != nil && (entryOrderIDs[o.GetID()] || requiredOrderIDs[o.GetID()]) {
+			keptOrders = append(keptOrders, o)
 		}
 	}
 
@@ -281,6 +384,7 @@ func ComputeProposalHash(jobID, provider, account string, force, noCache bool, s
 		OrderID          string     `json:"order_id"`
 		Kind             string     `json:"kind"`
 		TransactionID    string     `json:"txn_id"`
+		TransactionIDs   []string   `json:"txn_ids,omitempty"`
 		AmountCents      int64      `json:"amount_cents"`
 		TransactionCount int        `json:"txn_count"`
 		Consolidating    bool       `json:"consolidating"`
@@ -319,6 +423,7 @@ func ComputeProposalHash(jobID, provider, account string, force, noCache bool, s
 				OrderID:          e.OrderID,
 				Kind:             string(e.Kind),
 				TransactionID:    e.TransactionID,
+				TransactionIDs:   slices.Clone(e.TransactionIDs),
 				AmountCents:      cents(e.TransactionAmount),
 				TransactionCount: e.TransactionCount,
 				Consolidating:    e.Consolidating,
@@ -368,10 +473,16 @@ func ValidateOverrides(stagedTargets []StagedTargetData, overrides []ItemOverrid
 
 	for i, raw := range overrides {
 		orderID := strings.TrimSpace(raw.OrderID)
+		providerFilter := strings.ToLower(strings.TrimSpace(raw.Provider))
+		accountFilter := strings.TrimSpace(raw.Account)
+		kindFilter := strings.ToLower(strings.TrimSpace(raw.Kind))
 		itemName := strings.TrimSpace(raw.ItemName)
 		catID := strings.TrimSpace(raw.CategoryID)
 		if orderID == "" {
 			return nil, fmt.Errorf("%w: override[%d] order_id is required", ErrInvalidOverride, i)
+		}
+		if kindFilter != "" && kindFilter != string(handlers.ReviewKindOrder) && kindFilter != string(handlers.ReviewKindRefund) {
+			return nil, fmt.Errorf("%w: override[%d] kind %q must be %q or %q", ErrInvalidOverride, i, raw.Kind, handlers.ReviewKindOrder, handlers.ReviewKindRefund)
 		}
 		if itemName == "" && raw.ItemIndex == nil {
 			return nil, fmt.Errorf("%w: override[%d] item_name or item_index is required", ErrInvalidOverride, i)
@@ -392,8 +503,17 @@ func ValidateOverrides(stagedTargets []StagedTargetData, overrides []ItemOverrid
 
 		for ti := range stagedTargets {
 			t := &stagedTargets[ti]
+			if providerFilter != "" && !strings.EqualFold(t.Target.Provider, providerFilter) {
+				continue
+			}
+			if accountFilter != "" && t.Target.Account != accountFilter {
+				continue
+			}
 			for ei := range t.Entries {
 				e := &t.Entries[ei]
+				if kindFilter != "" && string(e.Kind) != kindFilter {
+					continue
+				}
 				if !entryMatchesOrderID(e, orderID) {
 					continue
 				}
@@ -641,17 +761,40 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 		return handlers.ReviewDecision{}, fmt.Errorf("%w: missing order, split result, or Monarch transaction", ErrStagedProposalDrift)
 	}
 
+	liveIDs := normalizedTransactionIDs(req.TransactionIDs, req.Transaction)
+
 	r.mu.Lock()
 	entryIdx := -1
+	// Prefer an unused entry whose transaction set also matches (handles orders
+	// with multiple same-item refund charges deterministically).
 	for i := range r.entries {
 		if r.usedEntries[i] {
 			continue
 		}
 		e := &r.entries[i]
 		if e.OrderID == req.Order.GetID() && e.Kind == req.Kind && itemsMatchSignature(e.Items, req.Result.Items) {
-			entryIdx = i
-			r.usedEntries[i] = true
-			break
+			stagedIDs := normalizedTransactionIDs(e.TransactionIDs, nil)
+			if len(stagedIDs) == 0 && e.TransactionID != "" {
+				stagedIDs = []string{e.TransactionID}
+			}
+			if slices.Equal(stagedIDs, liveIDs) {
+				entryIdx = i
+				r.usedEntries[i] = true
+				break
+			}
+		}
+	}
+	if entryIdx < 0 {
+		for i := range r.entries {
+			if r.usedEntries[i] {
+				continue
+			}
+			e := &r.entries[i]
+			if e.OrderID == req.Order.GetID() && e.Kind == req.Kind && itemsMatchSignature(e.Items, req.Result.Items) {
+				entryIdx = i
+				r.usedEntries[i] = true
+				break
+			}
 		}
 	}
 	r.mu.Unlock()
@@ -667,10 +810,14 @@ func (r *stagedApplyReviewer) review(_ context.Context, req handlers.ReviewReque
 			ErrStagedProposalDrift, entry.OrderID, entry.TransactionCount, req.TransactionCount,
 		)
 	}
-	if !entry.Consolidating && entry.TransactionID != "" && req.Transaction.ID != entry.TransactionID {
+	stagedIDs := normalizedTransactionIDs(entry.TransactionIDs, nil)
+	if len(stagedIDs) == 0 && entry.TransactionID != "" {
+		stagedIDs = []string{entry.TransactionID}
+	}
+	if len(stagedIDs) > 0 && !slices.Equal(stagedIDs, liveIDs) {
 		return handlers.ReviewDecision{}, fmt.Errorf(
-			"%w: order %s matched different Monarch transaction (staged %s, live %s)",
-			ErrStagedProposalDrift, entry.OrderID, entry.TransactionID, req.Transaction.ID,
+			"%w: order %s matched different Monarch transaction set (staged %v, live %v)",
+			ErrStagedProposalDrift, entry.OrderID, stagedIDs, liveIDs,
 		)
 	}
 	if math.Abs(req.Transaction.Amount-entry.TransactionAmount) > 0.01 {

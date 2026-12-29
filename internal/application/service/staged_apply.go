@@ -11,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
@@ -250,28 +251,11 @@ func (s *SyncService) ApplyStagedProposal(ctx context.Context, sourceJobID strin
 	}
 
 	// Upfront Layer 1 dedup check: if another CLI/UI sync already committed one
-	// of the staged orders since dry-run (and this wasn't a -force preview),
-	// reject cleanly with 409 proposal_stale before starting a live job.
-	if s.storage != nil {
-		for _, st := range stagedTargets {
-			if st.Force {
-				continue
-			}
-			for _, entry := range st.Entries {
-				if strings.HasPrefix(entry.OrderID, "refund-group-") {
-					continue
-				}
-				processed, checkErr := s.storage.IsProcessed(entry.OrderID)
-				if checkErr != nil {
-					rollbackReservation()
-					return nil, fmt.Errorf("check staged order %s status: %w", entry.OrderID, checkErr)
-				}
-				if processed {
-					rollbackReservation()
-					return nil, fmt.Errorf("%w: order %s was already processed since dry-run", ErrProposalStale, entry.OrderID)
-				}
-			}
-		}
+	// of the staged orders (or refund-group returns) since dry-run, reject
+	// cleanly with 409 proposal_stale before starting a live job.
+	if err := s.checkStagedOrdersUnprocessed(stagedTargets); err != nil {
+		rollbackReservation()
+		return nil, err
 	}
 
 	jobClients, err := s.resolveJobClients(noCache)
@@ -292,6 +276,16 @@ func (s *SyncService) ApplyStagedProposal(ctx context.Context, sourceJobID strin
 	}
 	procLock, err := s.acquireLiveProcLock(false, op)
 	if err != nil {
+		s.unlockProviders(lockProviders)
+		rollbackReservation()
+		return nil, err
+	}
+
+	// Re-check Layer 1 dedup while holding both live locks so a concurrent sync
+	// that finished between the upfront check and lock acquisition still fails
+	// with 409 proposal_stale before a live worker is launched.
+	if err := s.checkStagedOrdersUnprocessed(stagedTargets); err != nil {
+		procLock.Release()
 		s.unlockProviders(lockProviders)
 		rollbackReservation()
 		return nil, err
@@ -678,6 +672,50 @@ func (s *SyncService) runStagedMultiApplyJob(
 	}
 
 	s.completeMultiJobWithStage(job.ID, completedFetchedOrders, nil)
+}
+
+func (s *SyncService) checkStagedOrdersUnprocessed(stagedTargets []appsync.StagedTargetData) error {
+	if s.storage == nil {
+		return nil
+	}
+	for _, st := range stagedTargets {
+		if st.Force {
+			continue
+		}
+		checked := make(map[string]bool)
+		checkID := func(orderID string) error {
+			if orderID == "" || checked[orderID] {
+				return nil
+			}
+			checked[orderID] = true
+			processed, err := s.storage.IsProcessed(orderID)
+			if err != nil {
+				return fmt.Errorf("check staged order %s status: %w", orderID, err)
+			}
+			if processed {
+				return fmt.Errorf("%w: order %s was already processed since dry-run", ErrProposalStale, orderID)
+			}
+			return nil
+		}
+		for _, entry := range st.Entries {
+			if strings.HasPrefix(entry.OrderID, "refund-group-") {
+				continue
+			}
+			// Walmart inline/refund-only entries carry "#refund" at the review
+			// gate, while SQLite processing_records keys them by parent order ID.
+			if err := checkID(strings.TrimSuffix(entry.OrderID, "#refund")); err != nil {
+				return err
+			}
+		}
+		// Amazon refund-group entries persist each constituent return under
+		// "amazon-refund:<RMAID>"; check every staged return individually.
+		for _, rec := range st.AmazonReturns {
+			if err := checkID(amazonprovider.NewRefundOrder(rec).GetID()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func uniqueStagedProviders(stagedTargets []appsync.StagedTargetData) []string {

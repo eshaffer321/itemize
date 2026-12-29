@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -84,25 +86,6 @@ func TestRouter_UICommandDispatch(t *testing.T) {
 	assert.Equal(t, ExitCodeUsage, code)
 }
 
-func TestLoopbackBrowserURL(t *testing.T) {
-	url4, ok := loopbackBrowserURL("127.0.0.1:8080")
-	assert.True(t, ok)
-	assert.Equal(t, "http://127.0.0.1:8080", url4)
-
-	url6, ok := loopbackBrowserURL("[::1]:8085")
-	assert.True(t, ok)
-	assert.Equal(t, "http://[::1]:8085", url6)
-
-	_, ok = loopbackBrowserURL("0.0.0.0:8080")
-	assert.False(t, ok)
-
-	_, ok = loopbackBrowserURL("192.168.1.50:8080")
-	assert.False(t, ok)
-
-	_, ok = loopbackBrowserURL("not-a-host-port")
-	assert.False(t, ok)
-}
-
 type syncedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -133,15 +116,22 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 	}
 
 	t.Run("opens actual bound loopback URL after listening on ephemeral port 0", func(t *testing.T) {
-		openedCh := make(chan string, 1)
+		type probeResult struct {
+			url    string
+			status int
+			err    error
+		}
+		openedCh := make(chan probeResult, 1)
 		out := &syncedBuffer{}
 		deps := newTestDeps(out, true, func(_ context.Context, targetURL string) error {
 			// Verify the HTTP listener is already accepting connections when OpenBrowser runs.
 			resp, err := http.Get(targetURL + "/health")
+			status := 0
 			if err == nil {
+				status = resp.StatusCode
 				_ = resp.Body.Close()
 			}
-			openedCh <- targetURL
+			openedCh <- probeResult{url: targetURL, status: status, err: err}
 			return nil
 		})
 
@@ -152,9 +142,11 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 		}()
 
 		select {
-		case gotURL := <-openedCh:
-			assert.True(t, strings.HasPrefix(gotURL, "http://127.0.0.1:"))
-			assert.NotEqual(t, "http://127.0.0.1:0", gotURL)
+		case got := <-openedCh:
+			require.NoError(t, got.err, "listener must already accept HTTP requests when OpenBrowser fires")
+			assert.Equal(t, http.StatusOK, got.status)
+			assert.True(t, strings.HasPrefix(got.url, "http://127.0.0.1:"))
+			assert.NotEqual(t, "http://127.0.0.1:0", got.url)
 		case <-time.After(5 * time.Second):
 			t.Fatal("timed out waiting for OpenBrowser to be called")
 		}
@@ -162,6 +154,60 @@ func TestRunServe_OpenBrowserBehavior(t *testing.T) {
 		cancel()
 		require.NoError(t, <-errCh)
 		assert.Contains(t, out.String(), "Web UI available at http://127.0.0.1:")
+	})
+
+	t.Run("host localhost with explicit port opens http://localhost matching CORS same-origin", func(t *testing.T) {
+		probeLn, err := net.Listen("tcp", "localhost:0")
+		require.NoError(t, err)
+		_, portStr, err := net.SplitHostPort(probeLn.Addr().String())
+		require.NoError(t, err)
+		var freePort int
+		_, err = fmt.Sscanf(portStr, "%d", &freePort)
+		require.NoError(t, err)
+		require.NoError(t, probeLn.Close())
+
+		type corsProbe struct {
+			url       string
+			putStatus int
+			err       error
+		}
+		openedCh := make(chan corsProbe, 1)
+		out := &syncedBuffer{}
+		deps := newTestDeps(out, true, func(_ context.Context, targetURL string) error {
+			req, reqErr := http.NewRequest(http.MethodPut, targetURL+"/api/cache", strings.NewReader(`{"item_name":"Coffee","category_id":"cat_1","category_name":"Groceries"}`))
+			if reqErr != nil {
+				openedCh <- corsProbe{url: targetURL, err: reqErr}
+				return nil
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", targetURL)
+			resp, doErr := http.DefaultClient.Do(req)
+			status := 0
+			if doErr == nil {
+				status = resp.StatusCode
+				_ = resp.Body.Close()
+			}
+			openedCh <- corsProbe{url: targetURL, putStatus: status, err: doErr}
+			return nil
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- runServe(ctx, &config.Config{}, &ServeFlags{Host: "localhost", Port: freePort, Open: true}, deps)
+		}()
+
+		select {
+		case got := <-openedCh:
+			require.NoError(t, got.err)
+			assert.Equal(t, fmt.Sprintf("http://localhost:%d", freePort), got.url)
+			assert.Equal(t, http.StatusOK, got.putStatus, "mutations from auto-opened localhost origin must pass CORS same-origin check")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for OpenBrowser on localhost")
+		}
+
+		cancel()
+		require.NoError(t, <-errCh)
 	})
 
 	t.Run("browser launch errors and ErrBrowserLaunchUnconfirmed are non-fatal", func(t *testing.T) {

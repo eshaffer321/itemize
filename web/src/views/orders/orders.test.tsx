@@ -2236,7 +2236,7 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     expect(afterClearUrl).toContain("needs_review=true");
     expect(afterClearUrl).not.toContain("run_id=");
 
-    // Uncheck Needs review only -> drops needs_review param.
+    // Uncheck Needs review only -> drops needs_review param from both request and URL.
     requestedUrls.length = 0;
     reviewBox.checked = false;
     reviewBox.dispatchEvent(new Event("change", { bubbles: true }));
@@ -2248,6 +2248,13 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
         requestedUrls.some((u) => u.startsWith("/api/orders?") && !u.includes("needs_review")),
       ).toBe(true);
     });
+    expect(window.location.search).toBe("");
+
+    // Re-checking Needs review only writes needs_review=true back to the URL.
+    reviewBox.checked = true;
+    reviewBox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?needs_review=true");
 
     // Navigating to another run query while mounted updates filters and refetches.
     navigate("/orders?run_id=99");

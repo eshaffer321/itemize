@@ -13,6 +13,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -205,12 +206,15 @@ func waitJobTerminal(t *testing.T, svc *SyncService, jobID string) *SyncJob {
 	t.Helper()
 	var job *SyncJob
 	require.Eventually(t, func() bool {
-		j, err := svc.GetSyncJob(jobID)
-		if err != nil {
-			return false
+		svc.jobsMutex.RLock()
+		raw, ok := svc.jobs[jobID]
+		done := ok && !raw.workerRunning &&
+			(raw.Status == StatusCompleted || raw.Status == StatusFailed || raw.Status == StatusCancelled)
+		if done {
+			job = svc.cloneSyncJob(raw)
 		}
-		job = j
-		return j.Status == StatusCompleted || j.Status == StatusFailed || j.Status == StatusCancelled
+		svc.jobsMutex.RUnlock()
+		return done
 	}, 5*time.Second, 10*time.Millisecond)
 	return job
 }
@@ -619,4 +623,114 @@ func TestSyncService_ApplyStagedProposal_ConflictRollbackAndCleanup(t *testing.T
 		Confirm:      true,
 	})
 	require.ErrorIs(t, err, ErrServiceShuttingDown)
+}
+
+func TestSyncService_ApplyStagedProposal_DriftMarksSourceFailedAndChecksRefundDedup(t *testing.T) {
+	testenv.Isolate(t)
+
+	orderDate := time.Now().AddDate(0, 0, -1).Truncate(24 * time.Hour)
+	order := syncTestOrder{
+		id:           "COSTCO-DRIFT-1",
+		date:         orderDate,
+		total:        22.00,
+		providerName: "Costco",
+		items:        []providers.OrderItem{syncTestItem{name: "Almonds", price: 22.00}},
+	}
+	txSvc := &applyTestTxService{
+		txns: map[string]*monarch.Transaction{
+			"tx-orig": {
+				ID:       "tx-orig",
+				Amount:   -22.00,
+				Date:     monarch.Date{Time: orderDate},
+				Merchant: &monarch.Merchant{ID: "m1", Name: "Costco"},
+			},
+		},
+		splits: make(map[string][]*monarch.TransactionSplit),
+		categories: []*monarch.TransactionCategory{
+			{ID: "cat_groc", Name: "Groceries", Group: &monarch.CategoryGroup{ID: "g1", Name: "Food", Type: "expense"}},
+		},
+	}
+	sc := &clients.Clients{
+		Monarch:     &monarch.Client{Transactions: txSvc},
+		Categorizer: categorizer.NewCategorizerWithBackend(&applyTestBackend{}, nil),
+	}
+	repo := storage.NewMockRepository()
+	svc := NewSyncService(&config.Config{}, sc, repo, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &applyTestProvider{name: "costco", display: "Costco", orders: []providers.Order{order}}, nil
+		},
+	})
+
+	dryID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true, LookbackDays: 14})
+	require.NoError(t, err)
+	dryJob := waitJobTerminal(t, svc, dryID)
+	require.NotNil(t, dryJob.StagedProposal)
+	hash := dryJob.StagedProposal.ProposalHash
+
+	// Replace Monarch transaction tx-orig with tx-different before applying -> drift error during replay.
+	txSvc.mu.Lock()
+	delete(txSvc.txns, "tx-orig")
+	txSvc.txns["tx-different"] = &monarch.Transaction{
+		ID:       "tx-different",
+		Amount:   -22.00,
+		Date:     monarch.Date{Time: orderDate},
+		Merchant: &monarch.Merchant{ID: "m1", Name: "Costco"},
+	}
+	txSvc.mu.Unlock()
+
+	applyStart, err := svc.ApplyStagedProposal(context.Background(), dryID, ApplyProposalRequest{
+		ProposalHash: hash,
+		Confirm:      true,
+	})
+	require.NoError(t, err)
+	applyJob := waitJobTerminal(t, svc, applyStart.JobID)
+	require.Equal(t, StatusCompleted, applyJob.Status)
+	require.NotNil(t, applyJob.Result)
+	assert.Equal(t, 1, applyJob.Result.ErrorCount)
+	assert.Equal(t, 0, applyJob.Result.ProcessedCount)
+
+	// Source proposal must be marked failed (NOT applied) with AppliedAt unset, and retry must return ErrProposalStale.
+	sourceAfter, err := svc.GetSyncJob(dryID)
+	require.NoError(t, err)
+	require.NotNil(t, sourceAfter.StagedProposal)
+	assert.Equal(t, ProposalStatusFailed, sourceAfter.StagedProposal.Status)
+	assert.Nil(t, sourceAfter.StagedProposal.AppliedAt)
+
+	_, err = svc.ApplyStagedProposal(context.Background(), dryID, ApplyProposalRequest{
+		ProposalHash: hash,
+		Confirm:      true,
+	})
+	require.ErrorIs(t, err, ErrProposalStale)
+
+	// Direct checkStagedOrdersUnprocessed checks Walmart #refund parent ID and Amazon refund-group returns.
+	issued := orderDate
+	ret1 := amazonprovider.ReturnRecord{OrderID: "AMZ-G1", RMAID: "RMA-G1", RefundAmount: 10.0, HasRefundTotal: true, RefundIssuedAt: &issued}
+	require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+		OrderID:     amazonprovider.NewRefundOrder(ret1).GetID(),
+		Provider:    "amazon",
+		Status:      "success",
+		ProcessedAt: time.Now(),
+	}))
+	err = svc.checkStagedOrdersUnprocessed([]appsync.StagedTargetData{
+		{
+			Target:        targets.Target{Provider: "amazon"},
+			Entries:       []appsync.StagedOrderEntry{{OrderID: "refund-group-2026-12-20-$10.00"}},
+			AmazonReturns: []amazonprovider.ReturnRecord{ret1},
+		},
+	})
+	require.ErrorIs(t, err, ErrProposalStale)
+
+	require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+		OrderID:     "WM-REF-PARENT",
+		Provider:    "walmart",
+		Status:      "success",
+		ProcessedAt: time.Now(),
+	}))
+	err = svc.checkStagedOrdersUnprocessed([]appsync.StagedTargetData{
+		{
+			Target:  targets.Target{Provider: "walmart"},
+			Entries: []appsync.StagedOrderEntry{{OrderID: "WM-REF-PARENT#refund"}},
+		},
+	})
+	require.ErrorIs(t, err, ErrProposalStale)
 }

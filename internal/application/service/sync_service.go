@@ -1129,9 +1129,10 @@ func markJobCompletedLocked(job *SyncJob, now time.Time, processed, skipped, err
 func (s *SyncService) completeMultiJobWithStage(jobID string, totalFetched int, stagedTargets []appsync.StagedTargetData) {
 	s.mutateJob(jobID, func(job *SyncJob) {
 		now := s.nowTime()
-		var processed, skipped, errored, failedTargets int
+		var processed, refundProcessed, skipped, errored, failedTargets int
 		if job.MultiResult != nil {
 			processed = job.MultiResult.TotalProcessed
+			refundProcessed = job.MultiResult.TotalRefundProcessed
 			skipped = job.MultiResult.TotalAllSkipped()
 			errored = job.MultiResult.TotalOrderErrors
 			failedTargets = job.MultiResult.FailedTargets
@@ -1141,7 +1142,11 @@ func (s *SyncService) completeMultiJobWithStage(jobID string, totalFetched int, 
 		job.Progress.CurrentTarget = ""
 		job.Progress.TotalOrders = totalFetched
 		s.attachStagedProposalLocked(job, now, stagedTargets)
-		s.finalizeSourceProposalLocked(job.SourceJobID, ProposalStatusApplied, now)
+		sourceStatus := ProposalStatusApplied
+		if failedTargets > 0 || errored > 0 || (processed == 0 && refundProcessed == 0) {
+			sourceStatus = ProposalStatusFailed
+		}
+		s.finalizeSourceProposalLocked(job.SourceJobID, sourceStatus, now)
 		s.log().Info("multi-sync job completed",
 			"job_id", jobID,
 			"targets_completed", job.Progress.TargetsCompleted,
@@ -1181,7 +1186,11 @@ func (s *SyncService) completeJobWithStage(jobID string, result *appsync.Result,
 		markJobCompletedLocked(job, now, result.ProcessedCount, result.SkippedCount, result.ErrorCount)
 		job.Result = result
 		s.attachStagedProposalLocked(job, now, stagedTargets)
-		s.finalizeSourceProposalLocked(job.SourceJobID, ProposalStatusApplied, now)
+		sourceStatus := ProposalStatusApplied
+		if result == nil || result.ErrorCount > 0 || len(result.NonOrderErrors) > 0 || (result.ProcessedCount == 0 && result.RefundProcessedCount == 0) {
+			sourceStatus = ProposalStatusFailed
+		}
+		s.finalizeSourceProposalLocked(job.SourceJobID, sourceStatus, now)
 		s.log().Info("sync job completed",
 			"job_id", jobID,
 			"provider", job.Provider,

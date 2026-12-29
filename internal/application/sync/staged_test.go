@@ -551,3 +551,241 @@ func TestStagedReplay_AmazonReturnsSingleOrderAndDriftErrors(t *testing.T) {
 	})
 	require.ErrorIs(t, err, ErrStagedProposalDrift)
 }
+
+func TestStagedReplay_ConsolidatingTransactionSetDriftRejected(t *testing.T) {
+	orderDate := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	order := stagedTestOrder{
+		id:           "WM-CONSOL-1",
+		date:         orderDate,
+		total:        100.00,
+		providerName: "Walmart",
+		items:        []providers.OrderItem{stagedTestItem{name: "Groceries Bundle", price: 100.00, qty: 1}},
+	}
+	target := targets.Target{Provider: "walmart", DisplayName: "Walmart", LookbackDays: 14, Configured: true}
+	rec := NewStageRecorder(target, false, false, "")
+	rec.OnOrdersFetched([]providers.Order{order}, nil)
+
+	items := []categorizer.Item{{Name: "Groceries Bundle", Price: 100.00, Quantity: 1}}
+	cats := []categorizer.ItemCategorization{{ItemName: "Groceries Bundle", CategoryID: "cat_groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.9}}
+	eligible := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
+
+	_, err := rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+		Order:            order,
+		Transaction:      &monarch.Transaction{ID: "tx-a", Amount: -100.00},
+		TransactionIDs:   []string{"tx-a", "tx-b"},
+		Result:           &splitter.SplitResult{Items: items, Categorizations: cats},
+		Categories:       eligible,
+		Kind:             handlers.ReviewKindOrder,
+		Consolidating:    true,
+		TransactionCount: 2,
+	})
+	require.NoError(t, err)
+
+	staged := rec.Finalize(&Result{
+		OrderReports: []OrderReport{{OrderID: "WM-CONSOL-1", Outcome: OutcomeProcessed}},
+	})
+	require.NotNil(t, staged)
+	require.Len(t, staged.Entries, 1)
+	assert.Equal(t, []string{"tx-a", "tx-b"}, staged.Entries[0].TransactionIDs)
+
+	replay := BuildStagedReplay(*staged, 0, nil, true)
+
+	// Same count (2) and same total (-100), but different Monarch transaction IDs -> must reject before consolidation.
+	_, err = replay.Reviewer(context.Background(), handlers.ReviewRequest{
+		Order:            order,
+		Transaction:      &monarch.Transaction{ID: "tx-c", Amount: -100.00},
+		TransactionIDs:   []string{"tx-c", "tx-d"},
+		Result:           &splitter.SplitResult{Items: items, Categorizations: cats},
+		Categories:       eligible,
+		Kind:             handlers.ReviewKindOrder,
+		Consolidating:    true,
+		TransactionCount: 2,
+	})
+	require.ErrorIs(t, err, ErrStagedProposalDrift)
+
+	// Exact same transaction IDs (even unsorted input) -> approved.
+	replayOK := BuildStagedReplay(*staged, 0, nil, true)
+	dec, err := replayOK.Reviewer(context.Background(), handlers.ReviewRequest{
+		Order:            order,
+		Transaction:      &monarch.Transaction{ID: "tx-a", Amount: -100.00},
+		TransactionIDs:   []string{"tx-b", "tx-a"},
+		Result:           &splitter.SplitResult{Items: items, Categorizations: cats},
+		Categories:       eligible,
+		Kind:             handlers.ReviewKindOrder,
+		Consolidating:    true,
+		TransactionCount: 2,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, handlers.ReviewApprove, dec.Action)
+}
+
+func TestStagedReplay_SingleAmazonRefund_WalmartMixed_AndMultiTargetOverrides(t *testing.T) {
+	issued := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	eligible := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Household"},
+	}
+
+	t.Run("single Amazon return with order_id retains parent order for replay GetOrderDetails", func(t *testing.T) {
+		ret := amazonprovider.ReturnRecord{
+			OrderID:        "AMZ-900",
+			RMAID:          "RMA-900",
+			RefundAmount:   19.99,
+			HasRefundTotal: true,
+			RefundIssuedAt: &issued,
+		}
+		parentOrder := stagedTestOrder{
+			id:           "AMZ-900",
+			date:         issued,
+			total:        19.99,
+			providerName: "Amazon",
+			items:        []providers.OrderItem{stagedTestItem{name: "Desk Lamp", price: 19.99, qty: 1}},
+		}
+		refundOrder := amazonprovider.NewRefundOrder(ret)
+
+		rec := NewStageRecorder(targets.Target{Provider: "amazon", Account: "personal"}, false, false, "AMZ-900")
+		rec.OnOrdersFetched([]providers.Order{parentOrder}, []amazonprovider.ReturnRecord{ret})
+		_, err := rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+			Order:          refundOrder,
+			Transaction:    &monarch.Transaction{ID: "tx-amz-ref", Amount: 19.99},
+			TransactionIDs: []string{"tx-amz-ref"},
+			Result: &splitter.SplitResult{
+				Items:           []categorizer.Item{{Name: "Desk Lamp", Price: 19.99, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{ItemName: "Desk Lamp", CategoryID: "cat_home", CategoryName: "Household", Source: categorizer.SourceLLM, Confidence: 0.7}},
+			},
+			Categories:       eligible,
+			Kind:             handlers.ReviewKindRefund,
+			TransactionCount: 1,
+		})
+		require.NoError(t, err)
+
+		// Purchase AMZ-900 was already processed/skipped; only the single refund report is actionable.
+		staged := rec.Finalize(&Result{
+			OrderReports: []OrderReport{
+				{OrderID: "AMZ-900", Outcome: OutcomeSkipped},
+				{OrderID: "AMZ-900", TransactionID: "tx-amz-ref", Outcome: OutcomeRefund},
+			},
+		})
+		require.NotNil(t, staged)
+		require.Len(t, staged.Entries, 1)
+		assert.Equal(t, refundOrder.GetID(), staged.Entries[0].OrderID)
+		assert.Contains(t, staged.Entries[0].AliasOrderIDs, "AMZ-900")
+		require.Len(t, staged.AmazonReturns, 1)
+		require.Len(t, staged.Orders, 1, "parent purchase order must be retained so replay GetOrderDetails succeeds")
+
+		replay := BuildStagedReplay(*staged, 0, nil, true)
+		got, err := replay.Provider.GetOrderDetails(context.Background(), "AMZ-900")
+		require.NoError(t, err)
+		assert.Equal(t, "AMZ-900", got.GetID())
+
+		// Override using report OrderID ("AMZ-900") + kind="refund" resolves cleanly.
+		resolved, err := ValidateOverrides([]StagedTargetData{*staged}, []ItemOverrideInput{
+			{OrderID: "AMZ-900", Kind: "refund", ItemName: "Desk Lamp", CategoryID: "cat_groc"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resolved, 1)
+	})
+
+	t.Run("mixed Walmart purchase and inline refund retain both entries and disambiguate overrides by kind", func(t *testing.T) {
+		wmOrder := stagedTestOrder{
+			id:           "WM-MIX-1",
+			date:         issued,
+			total:        25.00,
+			providerName: "Walmart",
+			items:        []providers.OrderItem{stagedTestItem{name: "Coffee", price: 25.00, qty: 1}},
+		}
+		wmRefund := stagedTestOrder{
+			id:           "WM-MIX-1#refund",
+			date:         issued,
+			total:        -25.00,
+			providerName: "Walmart",
+			items:        []providers.OrderItem{stagedTestItem{name: "Coffee", price: 25.00, qty: 1}},
+		}
+
+		rec := NewStageRecorder(targets.Target{Provider: "walmart"}, false, false, "")
+		rec.OnOrdersFetched([]providers.Order{wmOrder}, nil)
+
+		items := []categorizer.Item{{Name: "Coffee", Price: 25.00, Quantity: 1}}
+		cats := []categorizer.ItemCategorization{{ItemName: "Coffee", CategoryID: "cat_groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.7}}
+
+		_, err := rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+			Order:            wmOrder,
+			Transaction:      &monarch.Transaction{ID: "tx-wm-buy", Amount: -25.00},
+			TransactionIDs:   []string{"tx-wm-buy"},
+			Result:           &splitter.SplitResult{Items: items, Categorizations: cats},
+			Categories:       eligible,
+			Kind:             handlers.ReviewKindOrder,
+			TransactionCount: 1,
+		})
+		require.NoError(t, err)
+		_, err = rec.ReviewFunc(context.Background(), handlers.ReviewRequest{
+			Order:            wmRefund,
+			Transaction:      &monarch.Transaction{ID: "tx-wm-ref", Amount: 25.00},
+			TransactionIDs:   []string{"tx-wm-ref"},
+			Result:           &splitter.SplitResult{Items: items, Categorizations: cats},
+			Categories:       eligible,
+			Kind:             handlers.ReviewKindRefund,
+			TransactionCount: 1,
+		})
+		require.NoError(t, err)
+
+		staged := rec.Finalize(&Result{
+			OrderReports: []OrderReport{
+				{
+					OrderID:       "WM-MIX-1",
+					TransactionID: "tx-wm-buy",
+					Outcome:       OutcomeProcessed,
+					Refunds: []OrderReport{
+						{OrderID: "WM-MIX-1", TransactionID: "tx-wm-ref", Outcome: OutcomeRefund},
+					},
+				},
+			},
+		})
+		require.NotNil(t, staged)
+		require.Len(t, staged.Entries, 2)
+		assert.Equal(t, "WM-MIX-1", staged.Entries[0].OrderID)
+		assert.Equal(t, "WM-MIX-1#refund", staged.Entries[1].OrderID)
+
+		idx0 := 0
+		resolved, err := ValidateOverrides([]StagedTargetData{*staged}, []ItemOverrideInput{
+			{OrderID: "WM-MIX-1", Kind: "order", ItemName: "Coffee", ItemIndex: &idx0, CategoryID: "cat_home"},
+			{OrderID: "WM-MIX-1", Kind: "refund", ItemName: "Coffee", ItemIndex: &idx0, CategoryID: "cat_groc"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resolved, 2)
+		assert.Equal(t, 0, resolved[0].EntryIdx)
+		assert.Equal(t, 1, resolved[1].EntryIdx)
+	})
+
+	t.Run("multi-target overrides scoped by provider and account avoid collisions", func(t *testing.T) {
+		mkTarget := func(account string) StagedTargetData {
+			return StagedTargetData{
+				Target: targets.Target{Provider: "amazon", Account: account},
+				Entries: []StagedOrderEntry{
+					{
+						OrderID:       "refund-group-2026-12-20-$14.99",
+						AliasOrderIDs: []string{"2026-12-20|14.99"},
+						Kind:          handlers.ReviewKindRefund,
+						Items:         []categorizer.Item{{Name: "Paper Towels", Price: 14.99, Quantity: 1}},
+						Categorizations: []categorizer.ItemCategorization{
+							{ItemName: "Paper Towels", CategoryID: "cat_home", CategoryName: "Household"},
+						},
+					},
+				},
+				Categories: eligible,
+			}
+		}
+
+		idx0 := 0
+		resolved, err := ValidateOverrides([]StagedTargetData{mkTarget("husband"), mkTarget("wife")}, []ItemOverrideInput{
+			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: "husband", Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_groc"},
+			{OrderID: "2026-12-20|14.99", Provider: "amazon", Account: "wife", Kind: "refund", ItemName: "Paper Towels", ItemIndex: &idx0, CategoryID: "cat_home"},
+		})
+		require.NoError(t, err)
+		require.Len(t, resolved, 2)
+		assert.Equal(t, 0, resolved[0].TargetIdx)
+		assert.Equal(t, "cat_groc", resolved[0].CategoryID)
+		assert.Equal(t, 1, resolved[1].TargetIdx)
+		assert.Equal(t, "cat_home", resolved[1].CategoryID)
+	})
+}

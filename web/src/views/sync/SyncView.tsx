@@ -286,6 +286,9 @@ function SourceCountsBar(props: { sources: SourceCounts; reviewThreshold?: numbe
 
 interface StagedOverrideEntry {
   order_id: string;
+  provider?: string;
+  account?: string;
+  kind: "order" | "refund";
   item_name: string;
   item_index?: number;
   category_id: string;
@@ -294,6 +297,7 @@ interface StagedOverrideEntry {
 
 interface DryRunOverrideContext {
   canStage: boolean;
+  isApplying: () => boolean;
   categories: () => CategoryItemResponse[] | null;
   categoriesLoading: () => boolean;
   overrides: () => Record<string, StagedOverrideEntry>;
@@ -301,12 +305,30 @@ interface DryRunOverrideContext {
   onEnsureCategories: () => void;
   onStageOverride: (key: string, entry: StagedOverrideEntry) => void;
   onClearOverride: (key: string) => void;
-  onSaveToCache: (key: string, itemName: string, categoryId: string, categoryName: string) => void;
+  onSaveToCache: (
+    key: string,
+    itemName: string,
+    categoryId: string,
+    categoryName: string,
+  ) => Promise<boolean>;
 }
 
-function itemOverrideKey(orderId: string, item: FormattedItemReport, fallbackIdx: number): string {
+function reportOverrideKind(outcome: string): "order" | "refund" {
+  const norm = outcome.toLowerCase();
+  return norm === "refund" || norm === "refund_group" ? "refund" : "order";
+}
+
+function itemOverrideKey(
+  targetProvider: string | undefined,
+  targetAccount: string | undefined,
+  kind: "order" | "refund",
+  orderId: string,
+  item: FormattedItemReport,
+  fallbackIdx: number,
+): string {
   const idx = item.item_index ?? fallbackIdx;
-  return `${orderId}::${idx}::${item.name}`;
+  const target = `${targetProvider ?? ""}:${targetAccount ?? ""}`;
+  return `${target}::${kind}::${orderId}::${idx}::${item.name}`;
 }
 
 function isActionableOutcome(outcome: string): boolean {
@@ -362,14 +384,20 @@ function formatApplyError(err: unknown): { message: string; shouldRefresh: boole
 function OrderReportCard(props: {
   report: FormattedOrderReport;
   overrideCtx?: DryRunOverrideContext;
+  targetProvider?: string;
+  targetAccount?: string;
 }) {
   const [editingKey, setEditingKey] = createSignal<string | null>(null);
   const [draftCategoryId, setDraftCategoryId] = createSignal("");
 
   const allowItemEdit = () =>
     props.overrideCtx !== undefined && isActionableOutcome(props.report.outcome);
+  const overrideKind = () => reportOverrideKind(props.report.outcome);
 
   function startEdit(key: string, currentCategoryId: string) {
+    if (props.overrideCtx?.isApplying()) {
+      return;
+    }
     setEditingKey(key);
     setDraftCategoryId(currentCategoryId);
     props.overrideCtx?.onEnsureCategories();
@@ -430,7 +458,15 @@ function OrderReportCard(props: {
                   <ul class="sync-item-list">
                     <For each={split.items}>
                       {(item, itemIdx) => {
-                        const key = () => itemOverrideKey(props.report.order_id, item, itemIdx());
+                        const key = () =>
+                          itemOverrideKey(
+                            props.targetProvider,
+                            props.targetAccount,
+                            overrideKind(),
+                            props.report.order_id,
+                            item,
+                            itemIdx(),
+                          );
                         const stagedOverride = () => props.overrideCtx?.overrides()[key()];
                         return (
                           <li class="sync-item-row">
@@ -488,6 +524,7 @@ function OrderReportCard(props: {
                                         type="button"
                                         class="btn-secondary sync-btn-compact"
                                         aria-label={`Edit category for ${item.name}`}
+                                        disabled={props.overrideCtx?.isApplying()}
                                         onClick={() =>
                                           startEdit(
                                             key(),
@@ -504,6 +541,7 @@ function OrderReportCard(props: {
                                           type="button"
                                           class="btn-secondary sync-btn-compact"
                                           aria-label={`Reset override for ${item.name}`}
+                                          disabled={props.overrideCtx?.isApplying()}
                                           onClick={() => props.overrideCtx?.onClearOverride(key())}
                                         >
                                           Reset
@@ -521,6 +559,10 @@ function OrderReportCard(props: {
                                         class="select sync-override-select"
                                         aria-label={`Override category for ${item.name}`}
                                         value={draftCategoryId()}
+                                        disabled={
+                                          props.overrideCtx?.isApplying() ||
+                                          props.overrideCtx?.savingCacheKey() === key()
+                                        }
                                         onChange={(e) => setDraftCategoryId(e.currentTarget.value)}
                                       >
                                         <option value="">Select category…</option>
@@ -533,11 +575,15 @@ function OrderReportCard(props: {
                                           type="button"
                                           class="btn-primary sync-btn-compact"
                                           disabled={
+                                            props.overrideCtx?.isApplying() ||
                                             !(props.overrideCtx?.categories() ?? []).some(
                                               (c) => c.id === draftCategoryId(),
                                             )
                                           }
                                           onClick={() => {
+                                            if (props.overrideCtx?.isApplying()) {
+                                              return;
+                                            }
                                             const cat = (
                                               props.overrideCtx?.categories() ?? []
                                             ).find((c) => c.id === draftCategoryId());
@@ -546,6 +592,13 @@ function OrderReportCard(props: {
                                             }
                                             props.overrideCtx?.onStageOverride(key(), {
                                               order_id: props.report.order_id,
+                                              ...(props.targetProvider
+                                                ? { provider: props.targetProvider }
+                                                : {}),
+                                              ...(props.targetAccount
+                                                ? { account: props.targetAccount }
+                                                : {}),
+                                              kind: overrideKind(),
                                               item_name: item.name,
                                               ...(item.item_index !== undefined
                                                 ? { item_index: item.item_index }
@@ -563,7 +616,7 @@ function OrderReportCard(props: {
                                         type="button"
                                         class="btn-secondary sync-btn-compact"
                                         disabled={
-                                          props.overrideCtx?.savingCacheKey() === key() ||
+                                          props.overrideCtx?.savingCacheKey() !== null ||
                                           !(props.overrideCtx?.categories() ?? []).some(
                                             (c) => c.id === draftCategoryId(),
                                           )
@@ -572,16 +625,17 @@ function OrderReportCard(props: {
                                           const cat = (props.overrideCtx?.categories() ?? []).find(
                                             (c) => c.id === draftCategoryId(),
                                           );
-                                          if (!cat) {
+                                          if (!cat || !props.overrideCtx) {
                                             return;
                                           }
-                                          props.overrideCtx?.onSaveToCache(
-                                            key(),
-                                            item.name,
-                                            cat.id,
-                                            cat.name,
-                                          );
-                                          setEditingKey(null);
+                                          const editKey = key();
+                                          void props.overrideCtx
+                                            .onSaveToCache(editKey, item.name, cat.id, cat.name)
+                                            .then((saved) => {
+                                              if (saved && editingKey() === editKey) {
+                                                setEditingKey(null);
+                                              }
+                                            });
                                         }}
                                       >
                                         {props.overrideCtx?.savingCacheKey() === key()
@@ -592,6 +646,7 @@ function OrderReportCard(props: {
                                     <button
                                       type="button"
                                       class="btn-secondary sync-btn-compact"
+                                      disabled={props.overrideCtx?.savingCacheKey() === key()}
                                       onClick={() => setEditingKey(null)}
                                     >
                                       Cancel
@@ -615,7 +670,14 @@ function OrderReportCard(props: {
       <Show when={props.report.refunds && props.report.refunds.length > 0}>
         <div class="sync-order-list">
           <For each={props.report.refunds ?? []}>
-            {(refund) => <OrderReportCard report={refund} overrideCtx={props.overrideCtx} />}
+            {(refund) => (
+              <OrderReportCard
+                report={refund}
+                overrideCtx={props.overrideCtx}
+                targetProvider={props.targetProvider}
+                targetAccount={props.targetAccount}
+              />
+            )}
           </For>
         </div>
       </Show>
@@ -626,6 +688,8 @@ function OrderReportCard(props: {
 function SingleResultReport(props: {
   result: SyncResultResponse;
   overrideCtx?: DryRunOverrideContext;
+  targetProvider?: string;
+  targetAccount?: string;
 }) {
   return (
     <div class="sync-report">
@@ -712,7 +776,14 @@ function SingleResultReport(props: {
       >
         <div class="sync-order-list">
           <For each={props.result.order_reports}>
-            {(report) => <OrderReportCard report={report} overrideCtx={props.overrideCtx} />}
+            {(report) => (
+              <OrderReportCard
+                report={report}
+                overrideCtx={props.overrideCtx}
+                targetProvider={props.targetProvider}
+                targetAccount={props.targetAccount}
+              />
+            )}
           </For>
         </div>
       </Show>
@@ -865,7 +936,14 @@ function MultiResultReport(props: {
                     )}
                   </Show>
                   <Show when={target.result}>
-                    {(res) => <SingleResultReport result={res()} overrideCtx={props.overrideCtx} />}
+                    {(res) => (
+                      <SingleResultReport
+                        result={res()}
+                        overrideCtx={props.overrideCtx}
+                        targetProvider={target.provider}
+                        targetAccount={target.account}
+                      />
+                    )}
                   </Show>
                 </div>
               </details>
@@ -934,7 +1012,7 @@ export function SyncView() {
   const [saveOverridesToCache, setSaveOverridesToCache] = createSignal(true);
   const [confirmApplyJobId, setConfirmApplyJobId] = createSignal<string | null>(null);
   const [applyingJobId, setApplyingJobId] = createSignal<string | null>(null);
-  const [applyError, setApplyError] = createSignal<string | null>(null);
+  const [applyError, setApplyError] = createSignal<{ jobId: string; message: string } | null>(null);
   const [cacheOverrideNotice, setCacheOverrideNotice] = createSignal<string | null>(null);
   const [cacheOverrideError, setCacheOverrideError] = createSignal<string | null>(null);
   const [savingCacheKey, setSavingCacheKey] = createSignal<string | null>(null);
@@ -1495,6 +1573,7 @@ export function SyncView() {
     const jobId = job.job_id;
     return {
       canStage: job.staged_proposal?.status === "ready",
+      isApplying: () => applyingJobId() === jobId,
       categories: eligibleCategories,
       categoriesLoading,
       overrides: () => stagedOverridesByJob()[jobId] ?? {},
@@ -1503,6 +1582,9 @@ export function SyncView() {
         void ensureEligibleCategories();
       },
       onStageOverride: (key, entry) => {
+        if (applyingJobId() === jobId) {
+          return;
+        }
         setApplyError(null);
         setConfirmApplyJobId(null);
         setStagedOverridesByJob((prev) => ({
@@ -1514,6 +1596,9 @@ export function SyncView() {
         }));
       },
       onClearOverride: (key) => {
+        if (applyingJobId() === jobId) {
+          return;
+        }
         setConfirmApplyJobId(null);
         setStagedOverridesByJob((prev) => {
           const current = prev[jobId];
@@ -1525,9 +1610,8 @@ export function SyncView() {
           return { ...prev, [jobId]: nextJob };
         });
       },
-      onSaveToCache: (key, itemName, categoryId, categoryName) => {
-        void handleSaveDryRunCacheOverride(key, itemName, categoryId, categoryName);
-      },
+      onSaveToCache: (key, itemName, categoryId, categoryName) =>
+        handleSaveDryRunCacheOverride(key, itemName, categoryId, categoryName),
     };
   }
 
@@ -1536,9 +1620,9 @@ export function SyncView() {
     itemName: string,
     categoryId: string,
     categoryName: string,
-  ) {
+  ): Promise<boolean> {
     if (savingCacheKey() !== null) {
-      return;
+      return false;
     }
     setSavingCacheKey(key);
     setCacheOverrideError(null);
@@ -1550,21 +1634,23 @@ export function SyncView() {
         category_name: categoryName,
       });
       if (disposed) {
-        return;
+        return false;
       }
       setCacheOverrideNotice(
         `Saved user cache override for "${res.entry.item_name}" → ${res.entry.category_name}.`,
       );
+      return true;
     } catch (err) {
       if (disposed) {
-        return;
+        return false;
       }
       if (isUnauthorizedError(err)) {
         stopPolling();
         setAuthError(err);
-        return;
+        return false;
       }
       setCacheOverrideError(err instanceof Error ? err.message : String(err));
+      return false;
     } finally {
       if (!disposed) {
         setSavingCacheKey(null);
@@ -1582,6 +1668,9 @@ export function SyncView() {
       const overrideMap = stagedOverridesByJob()[job.job_id] ?? {};
       const overrides: SyncItemOverrideRequest[] = Object.values(overrideMap).map((ov) => ({
         order_id: ov.order_id,
+        ...(ov.provider ? { provider: ov.provider } : {}),
+        ...(ov.account ? { account: ov.account } : {}),
+        kind: ov.kind,
         item_name: ov.item_name,
         ...(ov.item_index !== undefined ? { item_index: ov.item_index } : {}),
         category_id: ov.category_id,
@@ -1625,6 +1714,18 @@ export function SyncView() {
         },
       };
       invalidateJobsRefresh();
+      // Immediately reflect server-side applying state on the source dry-run
+      // job so the UI does not keep showing an enabled "Ready to apply" panel
+      // while the live apply job is running.
+      const updatedSource: SyncJobResponse = {
+        ...job,
+        staged_proposal: {
+          ...proposal,
+          status: "applying",
+          applied_job_id: res.job_id,
+        },
+      };
+      commitRecentJobs(upsertJob(recentJobsSnapshot, updatedSource));
       commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
       commitSelectedJobId(res.job_id);
       setJobsUnavailable(null);
@@ -1641,7 +1742,7 @@ export function SyncView() {
         return;
       }
       const mapped = formatApplyError(err);
-      setApplyError(mapped.message);
+      setApplyError({ jobId: job.job_id, message: mapped.message });
       setConfirmApplyJobId(null);
       if (mapped.shouldRefresh) {
         void refreshJobs();
@@ -2534,6 +2635,18 @@ export function SyncView() {
                       Object.keys(stagedOverridesByJob()[job().job_id] ?? {}).length;
                     return (
                       <section class="sync-staged-panel" aria-label="Staged dry-run proposal">
+                        <Show
+                          when={
+                            applyError()?.jobId === job().job_id ? applyError()?.message : undefined
+                          }
+                        >
+                          {(msg) => (
+                            <p role="alert" class="error-banner">
+                              {msg()}
+                            </p>
+                          )}
+                        </Show>
+
                         <Show when={proposal().status === "ready"}>
                           <div class="sync-staged-head">
                             <div class="sync-staged-meta">
@@ -2561,14 +2674,6 @@ export function SyncView() {
                               <span>Save overridden categories to cache (user)</span>
                             </label>
                           </div>
-
-                          <Show when={applyError()}>
-                            {(msg) => (
-                              <p role="alert" class="error-banner">
-                                {msg()}
-                              </p>
-                            )}
-                          </Show>
 
                           <Show
                             when={confirmApplyJobId() === job().job_id}
@@ -2675,7 +2780,12 @@ export function SyncView() {
 
                 <Show when={job().result}>
                   {(res) => (
-                    <SingleResultReport result={res()} overrideCtx={makeDryRunOverrideCtx(job())} />
+                    <SingleResultReport
+                      result={res()}
+                      overrideCtx={makeDryRunOverrideCtx(job())}
+                      targetProvider={job().provider}
+                      targetAccount={job().account}
+                    />
                   )}
                 </Show>
 

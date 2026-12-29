@@ -43,6 +43,9 @@ type StartSyncResponse struct {
 // dry-run sync proposal via POST /api/sync/{jobId}/apply.
 type SyncItemOverrideRequest struct {
 	OrderID      string `json:"order_id"`
+	Provider     string `json:"provider,omitempty"`
+	Account      string `json:"account,omitempty"`
+	Kind         string `json:"kind,omitempty"`
 	ItemName     string `json:"item_name"`
 	ItemIndex    *int   `json:"item_index,omitempty"`
 	CategoryID   string `json:"category_id"`

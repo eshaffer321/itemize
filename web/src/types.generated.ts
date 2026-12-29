@@ -897,6 +897,9 @@ export interface StartSyncResponse {
  */
 export interface SyncItemOverrideRequest {
   order_id: string;
+  provider?: string;
+  account?: string;
+  kind?: string;
   item_name: string;
   item_index?: number /* int */;
   category_id: string;

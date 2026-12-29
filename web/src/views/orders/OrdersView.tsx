@@ -346,6 +346,22 @@ export function OrdersView() {
     }
   }
 
+  function handleNeedsReviewToggle(checked: boolean) {
+    applyFilterChange({ needs_review: checked, offset: 0 });
+    const next = new URLSearchParams(window.location.search);
+    if (checked) {
+      next.set("needs_review", "true");
+    } else {
+      next.delete("needs_review");
+    }
+    const qs = next.toString();
+    const nextSearch = qs ? `?${qs}` : "";
+    if (nextSearch !== window.location.search) {
+      lastObservedSearch = nextSearch;
+      navigate(qs ? `/orders?${qs}` : "/orders", { replace: true });
+    }
+  }
+
   function handleItemSubmit(e: SubmitEvent) {
     e.preventDefault();
     void runItemSearch();
@@ -604,9 +620,7 @@ export function OrdersView() {
                 id="orders-needs-review"
                 type="checkbox"
                 checked={filters().needs_review}
-                onChange={(e) =>
-                  applyFilterChange({ needs_review: e.currentTarget.checked, offset: 0 })
-                }
+                onChange={(e) => handleNeedsReviewToggle(e.currentTarget.checked)}
               />
               Needs review only
             </label>
