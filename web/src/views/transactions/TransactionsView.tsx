@@ -552,7 +552,7 @@ export function TransactionsView() {
                           <tbody>
                             <For each={list().transactions}>
                               {(txn) => {
-                                const isSelected = () => selectedId() === txn.id;
+                                const isSelected = createMemo(() => selectedId() === txn.id);
                                 return (
                                   <tr class={{ "txn-row-selected": isSelected() }}>
                                     <td class="tabular">{txn.date}</td>

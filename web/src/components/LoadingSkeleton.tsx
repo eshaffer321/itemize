@@ -1,7 +1,25 @@
 import { For } from "solid-js";
 
+const CACHED_INDICES: readonly (readonly number[])[] = [
+  [],
+  [0],
+  [0, 1],
+  [0, 1, 2],
+  [0, 1, 2, 3],
+  [0, 1, 2, 3, 4],
+  [0, 1, 2, 3, 4, 5],
+];
+
+function rowIndices(count: number): readonly number[] {
+  const cached = CACHED_INDICES[count];
+  if (cached) {
+    return cached;
+  }
+  return Array.from({ length: Math.max(0, count) }, (_, i) => i);
+}
+
 export function LoadingSkeleton(props: { label?: string; rows?: number; compact?: boolean }) {
-  const indices = () => Array.from({ length: props.rows ?? (props.compact ? 2 : 4) }, (_, i) => i);
+  const indices = () => rowIndices(props.rows ?? (props.compact ? 2 : 4));
 
   return (
     <div

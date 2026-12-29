@@ -30,6 +30,7 @@
   border: 1px solid var(--border);
   border-radius: 0.625rem;
   box-shadow: var(--shadow-sheet);
+  contain: layout style;
 }
 
 .stats-strip-item {

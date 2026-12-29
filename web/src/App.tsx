@@ -41,8 +41,25 @@ const THEME_OPTIONS: readonly { id: ThemePreference; label: string }[] = [
   { id: "dark", label: "Dark" },
 ];
 
+const STATIC_ROUTES = new Map<string, RouteEntry>();
+const DYNAMIC_ROUTES: RouteEntry[] = [];
+
+for (const route of routes) {
+  if (route.path.includes(":")) {
+    DYNAMIC_ROUTES.push(route);
+  } else {
+    STATIC_ROUTES.set(route.path, route);
+  }
+}
+
+const EMPTY_PARAMS: Record<string, string> = {};
+
 function findRoute(path: string): RouteMatch | null {
-  for (const route of routes) {
+  const exact = STATIC_ROUTES.get(path);
+  if (exact) {
+    return { route: exact, params: EMPTY_PARAMS };
+  }
+  for (const route of DYNAMIC_ROUTES) {
     const params = matchRoute(route.path, path);
     if (params !== null) {
       return { route, params };
@@ -161,12 +178,13 @@ function NotFoundView(props: { path: string }) {
   );
 }
 
+const NAV_GROUPS = groupedNavRoutes();
+
 export function App() {
   const [hasToken, setHasToken] = createSignal(getStoredToken() !== null);
   const [sessionEpoch, setSessionEpoch] = createSignal(1);
-  const navGroups = groupedNavRoutes();
   const matched = createMemo(() => findRoute(pathname()));
-  const boundaryKey = () => `${sessionEpoch()}:${pathname()}`;
+  const boundaryKey = createMemo(() => `${sessionEpoch()}:${pathname()}`);
 
   onSettled(() => {
     initTheme();
@@ -209,7 +227,7 @@ export function App() {
         </div>
 
         <nav class="app-nav" aria-label="Primary">
-          <For each={navGroups}>
+          <For each={NAV_GROUPS}>
             {(group) => (
               <div class="nav-group">
                 <span class="nav-group-label" aria-hidden="true">
@@ -217,18 +235,21 @@ export function App() {
                 </span>
                 <ul class="nav-group-list">
                   <For each={group.routes}>
-                    {(route) => (
-                      <li>
-                        <Link
-                          href={route.path}
-                          class="nav-link"
-                          aria-current={isNavActive(route.path, pathname()) ? "page" : undefined}
-                        >
-                          <NavIcon path={route.path} class="nav-icon" />
-                          <span>{route.label}</span>
-                        </Link>
-                      </li>
-                    )}
+                    {(route) => {
+                      const active = createMemo(() => isNavActive(route.path, pathname()));
+                      return (
+                        <li>
+                          <Link
+                            href={route.path}
+                            class="nav-link"
+                            aria-current={active() ? "page" : undefined}
+                          >
+                            <NavIcon path={route.path} class="nav-icon" />
+                            <span>{route.label}</span>
+                          </Link>
+                        </li>
+                      );
+                    }}
                   </For>
                 </ul>
               </div>
@@ -239,19 +260,22 @@ export function App() {
         <div class="rail-footer">
           <section class="theme-switcher" aria-label="Color theme">
             <For each={THEME_OPTIONS}>
-              {(option) => (
-                <button
-                  type="button"
-                  class="theme-btn"
-                  title={`${option.label} theme`}
-                  aria-label={`${option.label} theme`}
-                  aria-pressed={themePreference() === option.id ? "true" : "false"}
-                  onClick={() => setThemePreference(option.id)}
-                >
-                  <ThemeIcon mode={option.id} class="theme-icon" />
-                  <span class="theme-option-label">{option.label}</span>
-                </button>
-              )}
+              {(option) => {
+                const pressed = createMemo(() => themePreference() === option.id);
+                return (
+                  <button
+                    type="button"
+                    class="theme-btn"
+                    title={`${option.label} theme`}
+                    aria-label={`${option.label} theme`}
+                    aria-pressed={pressed() ? "true" : "false"}
+                    onClick={() => setThemePreference(option.id)}
+                  >
+                    <ThemeIcon mode={option.id} class="theme-icon" />
+                    <span class="theme-option-label">{option.label}</span>
+                  </button>
+                );
+              }}
             </For>
           </section>
           <Show when={hasToken()}>

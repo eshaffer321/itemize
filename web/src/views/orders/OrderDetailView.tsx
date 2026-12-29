@@ -271,6 +271,14 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
     }
   }
 
+  const eligibleCategoryMap = createMemo(() => {
+    const map = new Map<string, CategoryItemResponse>();
+    for (const cat of eligibleCategories() ?? []) {
+      map.set(cat.id, cat);
+    }
+    return map;
+  });
+
   function handleStartItemOverride(idx: number, item: ItemResponse) {
     setEditingItemIdx(idx);
     setOverrideCategoryId(item.category_id ?? "");
@@ -284,7 +292,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
       return;
     }
     const catId = overrideCategoryId().trim();
-    const selected = (eligibleCategories() ?? []).find((c) => c.id === catId);
+    const selected = eligibleCategoryMap().get(catId);
     if (!catId || !selected) {
       setOverrideError("Select a Monarch category before saving.");
       return;
@@ -337,6 +345,17 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
   const orderData = createMemo(() => {
     const res = orderResult();
     return res.kind === "ok" ? res.data : undefined;
+  });
+  const orderSplitSegments = createMemo<SplitBarSegment[]>(() =>
+    (orderData()?.splits ?? []).map((s) => ({
+      label: s.category_name || s.category_id,
+      amount: s.amount,
+      count: s.items?.length,
+    })),
+  );
+  const receiptBalance = createMemo(() => {
+    const o = orderData();
+    return o ? computeReceiptBalance(o.order_total, o.transaction_amount) : undefined;
   });
   const orderNotFound = createMemo(() => {
     const res = orderResult();
@@ -614,7 +633,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       {formatCurrency(o().transaction_amount)}
                     </span>
                   </div>
-                  <Show when={computeReceiptBalance(o().order_total, o().transaction_amount)}>
+                  <Show when={receiptBalance()}>
                     {(bal) => (
                       <StatusBadge tone={bal().balanced ? "ok" : "warn"}>
                         {bal().balanced ? "Balanced" : `Delta ${formatCurrency(bal().delta)}`}
@@ -673,13 +692,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                     </span>
                   </div>
                   <SplitBar
-                    segments={(o().splits ?? []).map(
-                      (s): SplitBarSegment => ({
-                        label: s.category_name || s.category_id,
-                        amount: s.amount,
-                        count: s.items?.length,
-                      }),
-                    )}
+                    segments={orderSplitSegments()}
                     label={`Category split allocation for ${o().order_id}`}
                   />
                 </section>
@@ -818,102 +831,103 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                     </thead>
                     <tbody>
                       <For each={o().items ?? []}>
-                        {(item, idx) => (
-                          <tr>
-                            <td>{item.name}</td>
-                            <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
-                            <td class="num tabular">{item.quantity}</td>
-                            <td class="num tabular">{formatCurrency(item.unit_price)}</td>
-                            <td class="num tabular">{formatCurrency(item.total_price)}</td>
-                            <td>{item.category || item.category_id || "—"}</td>
-                            <td>
-                              {item.source || "—"}
-                              <Show when={item.cache_source}>
-                                {(cs) => <span class="cell-subtext">cache: {cs()}</span>}
-                              </Show>
-                            </td>
-                            <td class="num tabular">
-                              <ConfidencePill
-                                value={item.confidence}
-                                needsReview={item.needs_review}
-                              />
-                            </td>
-                            <td class="orders-cell-nowrap">
-                              <span class="cell-badges">
-                                <Show when={item.needs_review}>
-                                  <StatusBadge tone="warn">Needs review</StatusBadge>
-                                </Show>
-                                <Show when={item.unmapped}>
-                                  <StatusBadge tone="fail">Unmapped</StatusBadge>
-                                </Show>
-                                <Show when={!item.needs_review && !item.unmapped}>
-                                  <span class="meta-label">—</span>
-                                </Show>
-                              </span>
-                            </td>
-                            <Show when={o().dry_run}>
+                        {(item, idx) => {
+                          const isEditing = createMemo(() => editingItemIdx() === idx());
+                          return (
+                            <tr>
+                              <td>{item.name}</td>
+                              <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
+                              <td class="num tabular">{item.quantity}</td>
+                              <td class="num tabular">{formatCurrency(item.unit_price)}</td>
+                              <td class="num tabular">{formatCurrency(item.total_price)}</td>
+                              <td>{item.category || item.category_id || "—"}</td>
                               <td>
-                                <Show
-                                  when={editingItemIdx() === idx()}
-                                  fallback={
-                                    <button
-                                      type="button"
-                                      class="btn-secondary orders-btn-compact"
-                                      aria-label={`Override category for ${item.name}`}
-                                      disabled={savingOverride()}
-                                      onClick={() => handleStartItemOverride(idx(), item)}
-                                    >
-                                      Override
-                                    </button>
-                                  }
-                                >
-                                  <div class="orders-inline-override">
-                                    <Show
-                                      when={!categoriesLoading()}
-                                      fallback={<span class="meta-label">Loading…</span>}
-                                    >
-                                      <select
-                                        class="select"
-                                        aria-label={`New category for ${item.name}`}
-                                        value={overrideCategoryId()}
-                                        disabled={savingOverride()}
-                                        onChange={(e) =>
-                                          setOverrideCategoryId(e.currentTarget.value)
-                                        }
-                                      >
-                                        <option value="">Select category…</option>
-                                        <For each={eligibleCategories() ?? []}>
-                                          {(cat) => <option value={cat.id}>{cat.name}</option>}
-                                        </For>
-                                      </select>
-                                      <button
-                                        type="button"
-                                        class="btn-primary orders-btn-compact"
-                                        disabled={
-                                          savingOverride() ||
-                                          !(eligibleCategories() ?? []).some(
-                                            (c) => c.id === overrideCategoryId().trim(),
-                                          )
-                                        }
-                                        onClick={() => void handleSaveItemOverride(item)}
-                                      >
-                                        {savingOverride() ? "Saving…" : "Save"}
-                                      </button>
-                                    </Show>
-                                    <button
-                                      type="button"
-                                      class="btn-secondary orders-btn-compact"
-                                      disabled={savingOverride()}
-                                      onClick={() => setEditingItemIdx(null)}
-                                    >
-                                      Cancel
-                                    </button>
-                                  </div>
+                                {item.source || "—"}
+                                <Show when={item.cache_source}>
+                                  {(cs) => <span class="cell-subtext">cache: {cs()}</span>}
                                 </Show>
                               </td>
-                            </Show>
-                          </tr>
-                        )}
+                              <td class="num tabular">
+                                <ConfidencePill
+                                  value={item.confidence}
+                                  needsReview={item.needs_review}
+                                />
+                              </td>
+                              <td class="orders-cell-nowrap">
+                                <span class="cell-badges">
+                                  <Show when={item.needs_review}>
+                                    <StatusBadge tone="warn">Needs review</StatusBadge>
+                                  </Show>
+                                  <Show when={item.unmapped}>
+                                    <StatusBadge tone="fail">Unmapped</StatusBadge>
+                                  </Show>
+                                  <Show when={!item.needs_review && !item.unmapped}>
+                                    <span class="meta-label">—</span>
+                                  </Show>
+                                </span>
+                              </td>
+                              <Show when={o().dry_run}>
+                                <td>
+                                  <Show
+                                    when={isEditing()}
+                                    fallback={
+                                      <button
+                                        type="button"
+                                        class="btn-secondary orders-btn-compact"
+                                        aria-label={`Override category for ${item.name}`}
+                                        disabled={savingOverride()}
+                                        onClick={() => handleStartItemOverride(idx(), item)}
+                                      >
+                                        Override
+                                      </button>
+                                    }
+                                  >
+                                    <div class="orders-inline-override">
+                                      <Show
+                                        when={!categoriesLoading()}
+                                        fallback={<span class="meta-label">Loading…</span>}
+                                      >
+                                        <select
+                                          class="select"
+                                          aria-label={`New category for ${item.name}`}
+                                          value={overrideCategoryId()}
+                                          disabled={savingOverride()}
+                                          onChange={(e) =>
+                                            setOverrideCategoryId(e.currentTarget.value)
+                                          }
+                                        >
+                                          <option value="">Select category…</option>
+                                          <For each={eligibleCategories() ?? []}>
+                                            {(cat) => <option value={cat.id}>{cat.name}</option>}
+                                          </For>
+                                        </select>
+                                        <button
+                                          type="button"
+                                          class="btn-primary orders-btn-compact"
+                                          disabled={
+                                            savingOverride() ||
+                                            !eligibleCategoryMap().has(overrideCategoryId().trim())
+                                          }
+                                          onClick={() => void handleSaveItemOverride(item)}
+                                        >
+                                          {savingOverride() ? "Saving…" : "Save"}
+                                        </button>
+                                      </Show>
+                                      <button
+                                        type="button"
+                                        class="btn-secondary orders-btn-compact"
+                                        disabled={savingOverride()}
+                                        onClick={() => setEditingItemIdx(null)}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </Show>
+                                </td>
+                              </Show>
+                            </tr>
+                          );
+                        }}
                       </For>
                     </tbody>
                   </table>

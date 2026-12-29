@@ -78,6 +78,29 @@ export function matchRoute(pattern: string, path: string): Record<string, string
   return params;
 }
 
+type RoutePrefetcher = (normalizedPathname: string) => void;
+
+let routePrefetcher: RoutePrefetcher | null = null;
+
+export function registerRoutePrefetcher(prefetcher: RoutePrefetcher | null): void {
+  routePrefetcher = prefetcher;
+}
+
+export function prefetchPath(path: string): void {
+  if (!routePrefetcher) {
+    return;
+  }
+  try {
+    const url = new URL(path, window.location.origin);
+    if (url.origin !== window.location.origin) {
+      return;
+    }
+    routePrefetcher(normalizePathname(url.pathname));
+  } catch {
+    // Ignore malformed hrefs during speculative prefetch.
+  }
+}
+
 export interface LinkProps {
   href: string;
   class?: JSX.AnchorHTMLAttributes<HTMLAnchorElement>["class"];
@@ -99,12 +122,18 @@ export function Link(props: LinkProps) {
     navigate(url.pathname + url.search + url.hash, { replace: props.replace });
   }
 
+  function handlePrefetch() {
+    prefetchPath(props.href);
+  }
+
   return (
     <a
       href={props.href}
       class={props.class}
       aria-current={props["aria-current"]}
       onClick={handleClick}
+      onPointerEnter={handlePrefetch}
+      onFocus={handlePrefetch}
     >
       {props.children}
     </a>
