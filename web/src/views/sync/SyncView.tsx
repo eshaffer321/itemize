@@ -1,21 +1,33 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { formatCurrency, formatDuration, formatTimestamp } from "../../format";
-import type {
-  FormattedItemReport,
-  FormattedOrderReport,
-  MultiSyncResultResponse,
-  ProviderTargetResponse,
-  SkippedTarget,
-  SourceCounts,
-  StartMultiSyncRequest,
-  StartSyncRequest,
-  StartSyncResponse,
-  SyncJobResponse,
-  SyncResultResponse,
-  SyncRunListResponse,
-} from "../../types.generated";
+import { Link } from "../../router";
 import {
+  type CategoryItemResponse,
+  ErrCodeMonarchAuthFailed,
+  ErrCodeProposalAlreadyApplied,
+  ErrCodeProposalExpired,
+  ErrCodeProposalNotStaged,
+  ErrCodeProposalStale,
+  type FormattedItemReport,
+  type FormattedOrderReport,
+  type MultiSyncResultResponse,
+  type ProviderTargetResponse,
+  type SkippedTarget,
+  type SourceCounts,
+  type StagedProposalResponse,
+  type StartMultiSyncRequest,
+  type StartSyncRequest,
+  type StartSyncResponse,
+  type SyncItemOverrideRequest,
+  type SyncJobResponse,
+  type SyncResultResponse,
+  type SyncRunListResponse,
+} from "../../types.generated";
+import { listEligibleCategories, upsertCacheOverride } from "../cache/api";
+import { ordersNeedsReviewHref, ordersRunHref } from "../orders/api";
+import {
+  applySyncProposal,
   cancelSyncJob,
   getSyncJob,
   listActiveSyncJobs,
@@ -264,6 +276,9 @@ function SourceCountsBar(props: { sources: SourceCounts; reviewThreshold?: numbe
       </Show>
       <Show when={props.sources.low_confidence > 0}>
         <span class="badge badge-warn">low confidence {props.sources.low_confidence}</span>
+        <Link href={ordersNeedsReviewHref()} class="order-link">
+          Review queue
+        </Link>
       </Show>
       <Show when={props.reviewThreshold !== undefined}>
         <span>review threshold {Math.round((props.reviewThreshold ?? 0) * 100)}%</span>
@@ -272,7 +287,126 @@ function SourceCountsBar(props: { sources: SourceCounts; reviewThreshold?: numbe
   );
 }
 
-function OrderReportCard(props: { report: FormattedOrderReport }) {
+interface StagedOverrideEntry {
+  order_id: string;
+  provider?: string;
+  account?: string;
+  kind: "order" | "refund";
+  item_name: string;
+  item_index?: number;
+  category_id: string;
+  category_name: string;
+}
+
+interface DryRunOverrideContext {
+  canStage: boolean;
+  isApplying: () => boolean;
+  categories: () => CategoryItemResponse[] | null;
+  categoriesLoading: () => boolean;
+  overrides: () => Record<string, StagedOverrideEntry>;
+  savingCacheKey: () => string | null;
+  onEnsureCategories: () => void;
+  onStageOverride: (key: string, entry: StagedOverrideEntry) => void;
+  onClearOverride: (key: string) => void;
+  onSaveToCache: (
+    key: string,
+    itemName: string,
+    categoryId: string,
+    categoryName: string,
+  ) => Promise<boolean>;
+}
+
+function reportOverrideKind(outcome: string): "order" | "refund" {
+  const norm = outcome.toLowerCase();
+  return norm === "refund" || norm === "refund_group" ? "refund" : "order";
+}
+
+function itemOverrideKey(
+  targetProvider: string | undefined,
+  targetAccount: string | undefined,
+  kind: "order" | "refund",
+  orderId: string,
+  item: FormattedItemReport,
+  fallbackIdx: number,
+): string {
+  const idx = item.item_index ?? fallbackIdx;
+  const target = `${targetProvider ?? ""}:${targetAccount ?? ""}`;
+  return `${target}::${kind}::${orderId}::${idx}::${item.name}`;
+}
+
+function isActionableOutcome(outcome: string): boolean {
+  const norm = outcome.toLowerCase();
+  return norm === "processed" || norm === "refund" || norm === "refund_group";
+}
+
+function formatApplyError(err: unknown): { message: string; shouldRefresh: boolean } {
+  if (err instanceof ApiError) {
+    if (err.status === 409) {
+      switch (err.code) {
+        case ErrCodeProposalExpired:
+          return {
+            message: `Staged dry-run expired: ${err.message}`,
+            shouldRefresh: true,
+          };
+        case ErrCodeProposalAlreadyApplied:
+          return {
+            message: `Proposal already applied: ${err.message}`,
+            shouldRefresh: true,
+          };
+        case ErrCodeProposalStale:
+          return {
+            message: `Staged dry-run is stale: ${err.message}`,
+            shouldRefresh: true,
+          };
+        case ErrCodeProposalNotStaged:
+          return {
+            message: `Not applicable: ${err.message}`,
+            shouldRefresh: true,
+          };
+        case "sync_conflict":
+          return {
+            message: `Another sync is currently running: ${err.message}`,
+            shouldRefresh: true,
+          };
+      }
+    }
+    if (err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+      return {
+        message: `Monarch authentication failed: ${err.message}. Local API token preserved.`,
+        shouldRefresh: false,
+      };
+    }
+    return { message: err.message, shouldRefresh: false };
+  }
+  return {
+    message: err instanceof Error ? err.message : String(err),
+    shouldRefresh: false,
+  };
+}
+
+function OrderReportCard(props: {
+  report: FormattedOrderReport;
+  overrideCtx?: DryRunOverrideContext;
+  targetProvider?: string;
+  targetAccount?: string;
+}) {
+  const [editingKey, setEditingKey] = createSignal<string | null>(null);
+  const [draftCategoryId, setDraftCategoryId] = createSignal("");
+
+  const allowItemEdit = () =>
+    props.overrideCtx !== undefined && isActionableOutcome(props.report.outcome);
+  const overrideKind = () => reportOverrideKind(props.report.outcome);
+  const overrideOrderId = () => props.report.staged_order_id || props.report.order_id;
+
+  function startEdit(key: string, currentCategoryId: string) {
+    if (props.overrideCtx?.isApplying()) {
+      return;
+    }
+    setEditingKey(key);
+    setDraftCategoryId(currentCategoryId);
+    props.overrideCtx?.onEnsureCategories();
+  }
+
   return (
     <article class="sync-order-card">
       <div class="sync-order-head">
@@ -327,47 +461,207 @@ function OrderReportCard(props: { report: FormattedOrderReport }) {
                 <Show when={split.items.length > 0}>
                   <ul class="sync-item-list">
                     <For each={split.items}>
-                      {(item) => (
-                        <li class="sync-item-row">
-                          <div class="sync-item-main">
-                            <span>
-                              {item.quantity > 1 ? `${item.quantity}x ` : ""}
-                              {item.name}
-                            </span>
-                            <div class="sync-item-badges">
-                              <Show when={item.source}>
-                                {(source) => (
-                                  <span class="badge badge-muted">
-                                    {source()}
-                                    <Show when={item.cache_source}>
-                                      <span> ({item.cache_source})</span>
+                      {(item, itemIdx) => {
+                        const key = () =>
+                          itemOverrideKey(
+                            props.targetProvider,
+                            props.targetAccount,
+                            overrideKind(),
+                            overrideOrderId(),
+                            item,
+                            itemIdx(),
+                          );
+                        const stagedOverride = () => props.overrideCtx?.overrides()[key()];
+                        return (
+                          <li class="sync-item-row">
+                            <div class="sync-item-main">
+                              <span>
+                                {item.quantity > 1 ? `${item.quantity}x ` : ""}
+                                {item.name}
+                              </span>
+                              <div class="sync-item-badges">
+                                <Show when={item.source}>
+                                  {(source) => (
+                                    <span class="badge badge-muted">
+                                      {source()}
+                                      <Show when={item.cache_source}>
+                                        <span> ({item.cache_source})</span>
+                                      </Show>
+                                    </span>
+                                  )}
+                                </Show>
+                                <Show when={formatConfidence(item)}>
+                                  {(conf) => (
+                                    <span
+                                      class={[
+                                        "badge",
+                                        {
+                                          "badge-warn": Boolean(item.confidence_unknown),
+                                          "badge-muted": !item.confidence_unknown,
+                                        },
+                                      ]}
+                                    >
+                                      {conf()}
+                                    </span>
+                                  )}
+                                </Show>
+                                <Show when={item.needs_review && !stagedOverride()}>
+                                  <span class="badge badge-warn">needs review</span>
+                                </Show>
+                                <Show when={stagedOverride()}>
+                                  {(ov) => (
+                                    <span class="badge badge-ok">
+                                      override → {ov().category_name}
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
+                            </div>
+                            <div class="sync-item-right">
+                              <span class="tabular">{formatCurrency(item.price)}</span>
+                              <Show when={allowItemEdit()}>
+                                <Show
+                                  when={editingKey() === key()}
+                                  fallback={
+                                    <div class="sync-item-actions">
+                                      <button
+                                        type="button"
+                                        class="btn-secondary sync-btn-compact"
+                                        aria-label={`Edit category for ${item.name}`}
+                                        disabled={props.overrideCtx?.isApplying()}
+                                        onClick={() =>
+                                          startEdit(
+                                            key(),
+                                            stagedOverride()?.category_id ??
+                                              split.category_id ??
+                                              "",
+                                          )
+                                        }
+                                      >
+                                        Edit
+                                      </button>
+                                      <Show when={stagedOverride()}>
+                                        <button
+                                          type="button"
+                                          class="btn-secondary sync-btn-compact"
+                                          aria-label={`Reset override for ${item.name}`}
+                                          disabled={props.overrideCtx?.isApplying()}
+                                          onClick={() => props.overrideCtx?.onClearOverride(key())}
+                                        >
+                                          Reset
+                                        </button>
+                                      </Show>
+                                    </div>
+                                  }
+                                >
+                                  <div class="sync-item-editor">
+                                    <Show
+                                      when={!props.overrideCtx?.categoriesLoading()}
+                                      fallback={<span class="meta-label">Loading…</span>}
+                                    >
+                                      <select
+                                        class="select sync-override-select"
+                                        aria-label={`Override category for ${item.name}`}
+                                        value={draftCategoryId()}
+                                        disabled={
+                                          props.overrideCtx?.isApplying() ||
+                                          props.overrideCtx?.savingCacheKey() === key()
+                                        }
+                                        onChange={(e) => setDraftCategoryId(e.currentTarget.value)}
+                                      >
+                                        <option value="">Select category…</option>
+                                        <For each={props.overrideCtx?.categories() ?? []}>
+                                          {(cat) => <option value={cat.id}>{cat.name}</option>}
+                                        </For>
+                                      </select>
+                                      <Show when={props.overrideCtx?.canStage}>
+                                        <button
+                                          type="button"
+                                          class="btn-primary sync-btn-compact"
+                                          disabled={
+                                            props.overrideCtx?.isApplying() ||
+                                            !(props.overrideCtx?.categories() ?? []).some(
+                                              (c) => c.id === draftCategoryId(),
+                                            )
+                                          }
+                                          onClick={() => {
+                                            if (props.overrideCtx?.isApplying()) {
+                                              return;
+                                            }
+                                            const cat = (
+                                              props.overrideCtx?.categories() ?? []
+                                            ).find((c) => c.id === draftCategoryId());
+                                            if (!cat) {
+                                              return;
+                                            }
+                                            props.overrideCtx?.onStageOverride(key(), {
+                                              order_id: overrideOrderId(),
+                                              ...(props.targetProvider
+                                                ? {
+                                                    provider: props.targetProvider,
+                                                    account: props.targetAccount ?? "",
+                                                  }
+                                                : {}),
+                                              kind: overrideKind(),
+                                              item_name: item.name,
+                                              ...(item.item_index !== undefined
+                                                ? { item_index: item.item_index }
+                                                : {}),
+                                              category_id: cat.id,
+                                              category_name: cat.name,
+                                            });
+                                            setEditingKey(null);
+                                          }}
+                                        >
+                                          Set override
+                                        </button>
+                                      </Show>
+                                      <button
+                                        type="button"
+                                        class="btn-secondary sync-btn-compact"
+                                        disabled={
+                                          props.overrideCtx?.savingCacheKey() !== null ||
+                                          !(props.overrideCtx?.categories() ?? []).some(
+                                            (c) => c.id === draftCategoryId(),
+                                          )
+                                        }
+                                        onClick={() => {
+                                          const cat = (props.overrideCtx?.categories() ?? []).find(
+                                            (c) => c.id === draftCategoryId(),
+                                          );
+                                          if (!cat || !props.overrideCtx) {
+                                            return;
+                                          }
+                                          const editKey = key();
+                                          void props.overrideCtx
+                                            .onSaveToCache(editKey, item.name, cat.id, cat.name)
+                                            .then((saved) => {
+                                              if (saved && editingKey() === editKey) {
+                                                setEditingKey(null);
+                                              }
+                                            });
+                                        }}
+                                      >
+                                        {props.overrideCtx?.savingCacheKey() === key()
+                                          ? "Saving…"
+                                          : "Save to cache"}
+                                      </button>
                                     </Show>
-                                  </span>
-                                )}
-                              </Show>
-                              <Show when={formatConfidence(item)}>
-                                {(conf) => (
-                                  <span
-                                    class={[
-                                      "badge",
-                                      {
-                                        "badge-warn": Boolean(item.confidence_unknown),
-                                        "badge-muted": !item.confidence_unknown,
-                                      },
-                                    ]}
-                                  >
-                                    {conf()}
-                                  </span>
-                                )}
-                              </Show>
-                              <Show when={item.needs_review}>
-                                <span class="badge badge-warn">needs review</span>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary sync-btn-compact"
+                                      disabled={props.overrideCtx?.savingCacheKey() === key()}
+                                      onClick={() => setEditingKey(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </Show>
                               </Show>
                             </div>
-                          </div>
-                          <span class="tabular">{formatCurrency(item.price)}</span>
-                        </li>
-                      )}
+                          </li>
+                        );
+                      }}
                     </For>
                   </ul>
                 </Show>
@@ -380,7 +674,14 @@ function OrderReportCard(props: { report: FormattedOrderReport }) {
       <Show when={props.report.refunds && props.report.refunds.length > 0}>
         <div class="sync-order-list">
           <For each={props.report.refunds ?? []}>
-            {(refund) => <OrderReportCard report={refund} />}
+            {(refund) => (
+              <OrderReportCard
+                report={refund}
+                overrideCtx={props.overrideCtx}
+                targetProvider={props.targetProvider}
+                targetAccount={props.targetAccount}
+              />
+            )}
           </For>
         </div>
       </Show>
@@ -388,7 +689,12 @@ function OrderReportCard(props: { report: FormattedOrderReport }) {
   );
 }
 
-function SingleResultReport(props: { result: SyncResultResponse }) {
+function SingleResultReport(props: {
+  result: SyncResultResponse;
+  overrideCtx?: DryRunOverrideContext;
+  targetProvider?: string;
+  targetAccount?: string;
+}) {
   return (
     <div class="sync-report">
       <dl class="counts-grid">
@@ -441,8 +747,14 @@ function SingleResultReport(props: { result: SyncResultResponse }) {
             <Show when={summary().owner}>
               <span> · owner: {summary().owner}</span>
             </Show>
-            <Show when={props.result.run_id !== undefined}>
-              <span> · run #{props.result.run_id}</span>
+            <Show when={props.result.run_id !== undefined && props.result.run_id > 0}>
+              <span>
+                {" "}
+                ·{" "}
+                <Link href={ordersRunHref(props.result.run_id ?? 0)} class="order-link">
+                  run #{props.result.run_id}
+                </Link>
+              </span>
             </Show>
           </p>
         )}
@@ -468,7 +780,14 @@ function SingleResultReport(props: { result: SyncResultResponse }) {
       >
         <div class="sync-order-list">
           <For each={props.result.order_reports}>
-            {(report) => <OrderReportCard report={report} />}
+            {(report) => (
+              <OrderReportCard
+                report={report}
+                overrideCtx={props.overrideCtx}
+                targetProvider={props.targetProvider}
+                targetAccount={props.targetAccount}
+              />
+            )}
           </For>
         </div>
       </Show>
@@ -502,7 +821,10 @@ function SkippedTargetsList(props: { skipped: SkippedTarget[] }) {
   );
 }
 
-function MultiResultReport(props: { result: MultiSyncResultResponse }) {
+function MultiResultReport(props: {
+  result: MultiSyncResultResponse;
+  overrideCtx?: DryRunOverrideContext;
+}) {
   return (
     <div class="sync-report">
       <Show when={props.result.preflight}>
@@ -617,7 +939,16 @@ function MultiResultReport(props: { result: MultiSyncResultResponse }) {
                       </p>
                     )}
                   </Show>
-                  <Show when={target.result}>{(res) => <SingleResultReport result={res()} />}</Show>
+                  <Show when={target.result}>
+                    {(res) => (
+                      <SingleResultReport
+                        result={res()}
+                        overrideCtx={props.overrideCtx}
+                        targetProvider={target.provider}
+                        targetAccount={target.account}
+                      />
+                    )}
+                  </Show>
                 </div>
               </details>
             )}
@@ -673,6 +1004,25 @@ export function SyncView() {
 
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
 
+  // Staged dry-run category overrides & confirm-apply state (keyed by dry-run job_id)
+  const [eligibleCategories, setEligibleCategories] = createSignal<CategoryItemResponse[] | null>(
+    null,
+  );
+  const [categoriesLoading, setCategoriesLoading] = createSignal(false);
+  const [categoriesError, setCategoriesError] = createSignal<string | null>(null);
+  const [stagedOverridesByJob, setStagedOverridesByJob] = createSignal<
+    Record<string, Record<string, StagedOverrideEntry>>
+  >({});
+  const [saveOverridesToCache, setSaveOverridesToCache] = createSignal(true);
+  const [confirmApplyJobId, setConfirmApplyJobId] = createSignal<string | null>(null);
+  const [applyingJobId, setApplyingJobId] = createSignal<string | null>(null);
+  const [applyError, setApplyError] = createSignal<{ jobId: string; message: string } | null>(null);
+  const [sourceRefreshErrors, setSourceRefreshErrors] = createSignal<Record<string, string>>({});
+  const [refreshingSourceId, setRefreshingSourceId] = createSignal<string | null>(null);
+  const [cacheOverrideNotice, setCacheOverrideNotice] = createSignal<string | null>(null);
+  const [cacheOverrideError, setCacheOverrideError] = createSignal<string | null>(null);
+  const [savingCacheKey, setSavingCacheKey] = createSignal<string | null>(null);
+
   let disposed = false;
   let pollGeneration = 0;
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -681,6 +1031,8 @@ export function SyncView() {
   let jobsSeq = 0;
   let runsAbort: AbortController | undefined;
   let runsSeq = 0;
+  let categoriesSeq = 0;
+  let categoriesController: AbortController | undefined;
   let runsUserInFlight = false;
   let runsRefreshPending = false;
   let activeJobsSnapshot: SyncJobResponse[] = [];
@@ -857,6 +1209,42 @@ export function SyncView() {
     }
   }
 
+  async function refreshSourceProposal(sourceId: string) {
+    setRefreshingSourceId(sourceId);
+    setSourceRefreshErrors((prev) => {
+      if (!(sourceId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[sourceId];
+      return next;
+    });
+    try {
+      const refreshed = await getSyncJob(sourceId);
+      if (disposed) {
+        return;
+      }
+      commitRecentJobs(upsertJob(recentJobsSnapshot, refreshed));
+    } catch (err) {
+      if (disposed || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return;
+      }
+      setSourceRefreshErrors((prev) => ({
+        ...prev,
+        [sourceId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      if (!disposed) {
+        setRefreshingSourceId((cur) => (cur === sourceId ? null : cur));
+      }
+    }
+  }
+
   async function pollOnce(gen: number) {
     if (disposed || gen !== pollGeneration) {
       return;
@@ -870,6 +1258,7 @@ export function SyncView() {
     pollAbort = controller;
 
     let anyFinished = false;
+    const finishedSourceJobIds: string[] = [];
     let shouldContinue = true;
 
     const outcomes = await Promise.allSettled(
@@ -891,6 +1280,9 @@ export function SyncView() {
         const updated = outcome.value;
         if (isTerminalStatus(updated.status)) {
           anyFinished = true;
+          if (updated.source_job_id) {
+            finishedSourceJobIds.push(updated.source_job_id);
+          }
           handleTerminalJob(updated);
         } else if (!recentJobsSnapshot.some((entry) => entry.job_id === updated.job_id)) {
           commitActiveJobs(upsertJob(activeJobsSnapshot, updated));
@@ -920,6 +1312,9 @@ export function SyncView() {
 
     if (anyFinished) {
       void loadRuns(undefined, false);
+      for (const sourceId of finishedSourceJobIds) {
+        void refreshSourceProposal(sourceId);
+      }
     }
 
     if (shouldContinue && !disposed && gen === pollGeneration && activeJobsSnapshot.length > 0) {
@@ -1158,8 +1553,237 @@ export function SyncView() {
       invalidateJobsRefresh();
       runsAbort?.abort();
       runsAbort = undefined;
+      categoriesController?.abort();
+      categoriesController = undefined;
     };
   });
+
+  async function ensureEligibleCategories() {
+    if (eligibleCategories() !== null || categoriesLoading()) {
+      return;
+    }
+    categoriesController?.abort();
+    const controller = new AbortController();
+    categoriesController = controller;
+    const seq = ++categoriesSeq;
+    setCategoriesLoading(true);
+    setCategoriesError(null);
+    try {
+      const res = await listEligibleCategories(controller.signal);
+      if (disposed || seq !== categoriesSeq) {
+        return;
+      }
+      setEligibleCategories(res.categories);
+    } catch (err) {
+      if (disposed || seq !== categoriesSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+        setCategoriesError(
+          `Monarch authentication failed: ${err.message}. Local API token preserved.`,
+        );
+        return;
+      }
+      setCategoriesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!disposed && seq === categoriesSeq) {
+        setCategoriesLoading(false);
+      }
+    }
+  }
+
+  function makeDryRunOverrideCtx(job: SyncJobResponse): DryRunOverrideContext | undefined {
+    if (!job.dry_run || job.status !== "completed") {
+      return undefined;
+    }
+    const jobId = job.job_id;
+    return {
+      canStage: job.staged_proposal?.status === "ready",
+      isApplying: () => applyingJobId() === jobId,
+      categories: eligibleCategories,
+      categoriesLoading,
+      overrides: () => stagedOverridesByJob()[jobId] ?? {},
+      savingCacheKey,
+      onEnsureCategories: () => {
+        void ensureEligibleCategories();
+      },
+      onStageOverride: (key, entry) => {
+        if (applyingJobId() === jobId) {
+          return;
+        }
+        setApplyError(null);
+        setConfirmApplyJobId(null);
+        setStagedOverridesByJob((prev) => ({
+          ...prev,
+          [jobId]: {
+            ...(prev[jobId] ?? {}),
+            [key]: entry,
+          },
+        }));
+      },
+      onClearOverride: (key) => {
+        if (applyingJobId() === jobId) {
+          return;
+        }
+        setConfirmApplyJobId(null);
+        setStagedOverridesByJob((prev) => {
+          const current = prev[jobId];
+          if (!current || !(key in current)) {
+            return prev;
+          }
+          const nextJob = { ...current };
+          delete nextJob[key];
+          return { ...prev, [jobId]: nextJob };
+        });
+      },
+      onSaveToCache: (key, itemName, categoryId, categoryName) =>
+        handleSaveDryRunCacheOverride(key, itemName, categoryId, categoryName),
+    };
+  }
+
+  async function handleSaveDryRunCacheOverride(
+    key: string,
+    itemName: string,
+    categoryId: string,
+    categoryName: string,
+  ): Promise<boolean> {
+    if (savingCacheKey() !== null) {
+      return false;
+    }
+    setSavingCacheKey(key);
+    setCacheOverrideError(null);
+    setCacheOverrideNotice(null);
+    try {
+      const res = await upsertCacheOverride({
+        item_name: itemName,
+        category_id: categoryId,
+        category_name: categoryName,
+      });
+      if (disposed) {
+        return false;
+      }
+      setCacheOverrideNotice(
+        `Saved user cache override for "${res.entry.item_name}" → ${res.entry.category_name}.`,
+      );
+      return true;
+    } catch (err) {
+      if (disposed) {
+        return false;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return false;
+      }
+      setCacheOverrideError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      if (!disposed) {
+        setSavingCacheKey(null);
+      }
+    }
+  }
+
+  async function handleConfirmApplyStaged(job: SyncJobResponse, proposal: StagedProposalResponse) {
+    if (applyingJobId() !== null) {
+      return;
+    }
+    setApplyingJobId(job.job_id);
+    setApplyError(null);
+    try {
+      const overrideMap = stagedOverridesByJob()[job.job_id] ?? {};
+      const overrides: SyncItemOverrideRequest[] = Object.values(overrideMap).map((ov) => ({
+        order_id: ov.order_id,
+        ...(ov.provider ? { provider: ov.provider } : {}),
+        ...(ov.account !== undefined ? { account: ov.account } : {}),
+        kind: ov.kind,
+        item_name: ov.item_name,
+        ...(ov.item_index !== undefined ? { item_index: ov.item_index } : {}),
+        category_id: ov.category_id,
+        category_name: ov.category_name,
+      }));
+      const res = await applySyncProposal(job.job_id, {
+        proposal_hash: proposal.proposal_hash,
+        confirm: true,
+        save_overrides: saveOverridesToCache(),
+        ...(overrides.length > 0 ? { overrides } : {}),
+      });
+      if (disposed) {
+        return;
+      }
+      setConfirmApplyJobId(null);
+      setStagedOverridesByJob((prev) => {
+        if (!(job.job_id in prev)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[job.job_id];
+        return next;
+      });
+
+      const now = new Date().toISOString();
+      const placeholder: SyncJobResponse = {
+        job_id: res.job_id,
+        source_job_id: res.source_job_id,
+        provider: res.provider,
+        ...(res.account !== undefined ? { account: res.account } : {}),
+        status: res.status,
+        dry_run: false,
+        started_at: now,
+        progress: {
+          current_phase: "pending",
+          total_orders: 0,
+          processed_orders: 0,
+          skipped_orders: 0,
+          errored_orders: 0,
+          last_update: now,
+        },
+      };
+      invalidateJobsRefresh();
+      // Immediately reflect server-side applying state on the source dry-run
+      // job so the UI does not keep showing an enabled "Ready to apply" panel
+      // while the live apply job is running.
+      const updatedSource: SyncJobResponse = {
+        ...job,
+        staged_proposal: {
+          ...proposal,
+          status: "applying",
+          applied_job_id: res.job_id,
+        },
+      };
+      commitRecentJobs(upsertJob(recentJobsSnapshot, updatedSource));
+      commitActiveJobs(upsertJob(activeJobsSnapshot, placeholder));
+      commitSelectedJobId(res.job_id);
+      setJobsUnavailable(null);
+      setJobsError(null);
+      setPollError(null);
+      startPollingNow();
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopPolling();
+        setAuthError(err);
+        return;
+      }
+      const mapped = formatApplyError(err);
+      setApplyError({ jobId: job.job_id, message: mapped.message });
+      setConfirmApplyJobId(null);
+      if (mapped.shouldRefresh) {
+        void refreshJobs();
+      }
+    } finally {
+      if (!disposed) {
+        setApplyingJobId(null);
+      }
+    }
+  }
 
   function handleDryRunToggle(checked: boolean) {
     setDryRun(checked);
@@ -2004,10 +2628,219 @@ export function SyncView() {
                   )}
                 </Show>
 
-                <Show when={job().result}>{(res) => <SingleResultReport result={res()} />}</Show>
+                <Show when={categoriesError()}>
+                  {(msg) => (
+                    <div role="alert" class="error-banner error-panel">
+                      <p>Could not load Monarch categories: {msg()}</p>
+                      <button
+                        type="button"
+                        class="btn-secondary sync-btn-compact"
+                        disabled={categoriesLoading()}
+                        onClick={() => void ensureEligibleCategories()}
+                      >
+                        Retry categories
+                      </button>
+                    </div>
+                  )}
+                </Show>
+
+                <Show when={cacheOverrideNotice()}>
+                  {(msg) => (
+                    <p role="status" class="sync-status-ok">
+                      {msg()}
+                    </p>
+                  )}
+                </Show>
+
+                <Show when={cacheOverrideError()}>
+                  {(msg) => (
+                    <p role="alert" class="error-banner">
+                      {msg()}
+                    </p>
+                  )}
+                </Show>
+
+                <Show when={job().staged_proposal}>
+                  {(proposal) => {
+                    const pendingCount = () =>
+                      Object.keys(stagedOverridesByJob()[job().job_id] ?? {}).length;
+                    return (
+                      <section class="sync-staged-panel" aria-label="Staged dry-run proposal">
+                        <Show
+                          when={
+                            applyError()?.jobId === job().job_id ? applyError()?.message : undefined
+                          }
+                        >
+                          {(msg) => (
+                            <p role="alert" class="error-banner">
+                              {msg()}
+                            </p>
+                          )}
+                        </Show>
+
+                        <Show when={proposal().status === "ready"}>
+                          <div class="sync-staged-head">
+                            <div class="sync-staged-meta">
+                              <span class="badge badge-ok">Ready to apply</span>
+                              <span class="tabular">
+                                {proposal().applicable_orders} applicable{" "}
+                                {proposal().applicable_orders === 1 ? "order" : "orders"}
+                              </span>
+                              <Show when={pendingCount() > 0}>
+                                <span class="badge badge-warn tabular">
+                                  {pendingCount()} {pendingCount() === 1 ? "override" : "overrides"}{" "}
+                                  staged
+                                </span>
+                              </Show>
+                              <span class="meta-label tabular">
+                                Expires {formatTimestamp(proposal().expires_at)}
+                              </span>
+                            </div>
+                            <label class="sync-checkbox-label">
+                              <input
+                                type="checkbox"
+                                checked={saveOverridesToCache()}
+                                onChange={(e) => setSaveOverridesToCache(e.currentTarget.checked)}
+                              />
+                              <span>Save overridden categories to cache (user)</span>
+                            </label>
+                          </div>
+
+                          <Show
+                            when={confirmApplyJobId() === job().job_id}
+                            fallback={
+                              <div class="sync-actions">
+                                <button
+                                  type="button"
+                                  class="btn-primary"
+                                  disabled={applyingJobId() !== null}
+                                  onClick={() => {
+                                    setApplyError(null);
+                                    setConfirmApplyJobId(job().job_id);
+                                  }}
+                                >
+                                  Review &amp; apply to Monarch…
+                                </button>
+                              </div>
+                            }
+                          >
+                            <section class="inline-confirm" aria-label="Confirm apply">
+                              <span>
+                                Apply {proposal().applicable_orders} staged{" "}
+                                {proposal().applicable_orders === 1 ? "order" : "orders"}
+                                {pendingCount() > 0
+                                  ? ` with ${pendingCount()} category ${pendingCount() === 1 ? "override" : "overrides"}`
+                                  : ""}{" "}
+                                directly to Monarch Money? Snapshots and dedup safety checks remain
+                                active.
+                              </span>
+                              <div class="sync-confirm-actions">
+                                <button
+                                  type="button"
+                                  class="btn-danger"
+                                  disabled={applyingJobId() !== null}
+                                  onClick={() => void handleConfirmApplyStaged(job(), proposal())}
+                                >
+                                  {applyingJobId() === job().job_id
+                                    ? "Applying…"
+                                    : "Confirm apply to Monarch"}
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  disabled={applyingJobId() !== null}
+                                  onClick={() => setConfirmApplyJobId(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </section>
+                          </Show>
+                        </Show>
+
+                        <Show when={proposal().status === "applying"}>
+                          <p role="status" class="notice-banner">
+                            Applying staged proposal to Monarch
+                            <Show when={proposal().applied_job_id}>
+                              {(id) => (
+                                <>
+                                  {" "}
+                                  (<code>{id()}</code>)
+                                </>
+                              )}
+                            </Show>
+                            …
+                          </p>
+                          <Show when={sourceRefreshErrors()[job().job_id]}>
+                            {(msg) => (
+                              <div role="alert" class="error-banner error-panel">
+                                <p>Could not refresh proposal status: {msg()}</p>
+                                <button
+                                  type="button"
+                                  class="btn-secondary sync-btn-compact"
+                                  disabled={refreshingSourceId() === job().job_id}
+                                  onClick={() => void refreshSourceProposal(job().job_id)}
+                                >
+                                  {refreshingSourceId() === job().job_id
+                                    ? "Refreshing…"
+                                    : "Retry status refresh"}
+                                </button>
+                              </div>
+                            )}
+                          </Show>
+                        </Show>
+
+                        <Show when={proposal().status === "applied"}>
+                          <div class="sync-staged-head">
+                            <span class="sync-status-ok">
+                              Applied to Monarch
+                              <Show when={proposal().applied_at}>
+                                {(ts) => <> at {formatTimestamp(ts())}</>}
+                              </Show>
+                              .
+                            </span>
+                            <Show when={proposal().applied_job_id}>
+                              {(appliedId) => (
+                                <button
+                                  type="button"
+                                  class="btn-secondary sync-btn-compact"
+                                  onClick={() => commitSelectedJobId(appliedId())}
+                                >
+                                  View live apply report
+                                </button>
+                              )}
+                            </Show>
+                          </div>
+                        </Show>
+
+                        <Show
+                          when={proposal().status === "expired" || proposal().status === "failed"}
+                        >
+                          <p role="status" class="notice-banner">
+                            Staged proposal is {proposal().status}. Run a fresh dry-run sync to
+                            stage a new proposal.
+                          </p>
+                        </Show>
+                      </section>
+                    );
+                  }}
+                </Show>
+
+                <Show when={job().result}>
+                  {(res) => (
+                    <SingleResultReport
+                      result={res()}
+                      overrideCtx={makeDryRunOverrideCtx(job())}
+                      targetProvider={job().provider}
+                      targetAccount={job().account}
+                    />
+                  )}
+                </Show>
 
                 <Show when={job().multi_result}>
-                  {(res) => <MultiResultReport result={res()} />}
+                  {(res) => (
+                    <MultiResultReport result={res()} overrideCtx={makeDryRunOverrideCtx(job())} />
+                  )}
                 </Show>
               </article>
             )}
@@ -2124,7 +2957,11 @@ export function SyncView() {
                       <For each={data().runs}>
                         {(run) => (
                           <tr>
-                            <td class="tabular">#{run.id}</td>
+                            <td class="tabular">
+                              <Link href={ordersRunHref(run.id)} class="order-link">
+                                #{run.id}
+                              </Link>
+                            </td>
                             <td>
                               <span class="provider-cell">
                                 {run.provider}

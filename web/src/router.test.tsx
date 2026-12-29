@@ -1,7 +1,7 @@
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, describe, expect, it } from "vitest";
-import { Link, matchRoute, navigate, pathname } from "./router";
+import { Link, locationSearch, matchRoute, navigate, pathname } from "./router";
 
 let dispose: (() => void) | undefined;
 
@@ -64,6 +64,7 @@ describe("navigate and popstate", () => {
     navigate("/orders/42?tab=items");
     flush();
     expect(pathname()).toBe("/orders/42");
+    expect(locationSearch()).toBe("?tab=items");
     expect(window.location.pathname).toBe("/orders/42");
     expect(window.location.search).toBe("?tab=items");
     expect(window.history.length).toBe(startLength + 1);
@@ -72,13 +73,15 @@ describe("navigate and popstate", () => {
     navigate("/orders/99", { replace: true });
     flush();
     expect(pathname()).toBe("/orders/99");
+    expect(locationSearch()).toBe("");
     expect(window.location.pathname).toBe("/orders/99");
     expect(window.history.length).toBe(lenAfterPush);
 
-    window.history.pushState(null, "", "/sync");
+    window.history.pushState(null, "", "/sync?run_id=7");
     window.dispatchEvent(new PopStateEvent("popstate"));
     flush();
     expect(pathname()).toBe("/sync");
+    expect(locationSearch()).toBe("?run_id=7");
   });
 
   it("ignores cross-origin and protocol-relative navigation targets", () => {

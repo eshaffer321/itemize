@@ -393,13 +393,34 @@ func (m *MockRepository) LogProviderFetch(fetch *ProviderFetchLog) error {
 
 // ListOrders returns orders matching the given filters with pagination
 func (m *MockRepository) ListOrders(filters OrderFilters) (*OrderListResult, error) {
-	// Collect matching records
+	// Collect candidate records (from latest matching processing_attempts per
+	// order_id when RunID > 0, or processing_records otherwise).
+	var candidates []*ProcessingRecord
+	if filters.RunID > 0 {
+		for _, attempts := range m.attempts {
+			var latest *ProcessingRecord
+			for i := range attempts {
+				if attempts[i].RunID == filters.RunID {
+					cp := attempts[i].ProcessingRecord
+					latest = &cp
+				}
+			}
+			if latest != nil {
+				candidates = append(candidates, latest)
+			}
+		}
+	} else {
+		for _, r := range m.records {
+			candidates = append(candidates, r)
+		}
+	}
+
 	var matching []*ProcessingRecord
 	var cutoff time.Time
 	if filters.DaysBack > 0 {
 		cutoff = time.Now().AddDate(0, 0, -filters.DaysBack)
 	}
-	for _, r := range m.records {
+	for _, r := range candidates {
 		// Apply provider filter (case-insensitive)
 		if filters.Provider != "" && !strings.EqualFold(r.Provider, filters.Provider) {
 			continue
@@ -414,6 +435,10 @@ func (m *MockRepository) ListOrders(filters OrderFilters) (*OrderListResult, err
 		}
 		// Apply search filter (case-insensitive substring on OrderID)
 		if filters.Search != "" && !containsIgnoreCase(r.OrderID, filters.Search) {
+			continue
+		}
+		// Apply needs-review filter
+		if filters.NeedsReview != nil && RecordNeedsReview(r, filters.ReviewThreshold) != *filters.NeedsReview {
 			continue
 		}
 		matching = append(matching, r)
@@ -896,16 +921,37 @@ func (m *MockRepository) UpsertCachedCategory(entry *CategoryCacheEntry) error {
 
 // ListCachedCategories returns cached entries matching an optional filter.
 func (m *MockRepository) ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error) {
+	return m.ListCachedCategoriesFiltered(CategoryCacheFilter{
+		Query: filter,
+		Limit: limit,
+	})
+}
+
+// ListCachedCategoriesFiltered returns cached entries matching query, source,
+// and needs_review filters.
+func (m *MockRepository) ListCachedCategoriesFiltered(filter CategoryCacheFilter) ([]CategoryCacheEntry, error) {
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 200
 	}
-	trimmed := strings.ToLower(strings.TrimSpace(filter))
+	trimmed := strings.ToLower(strings.TrimSpace(filter.Query))
+	trimmedSource := strings.ToLower(strings.TrimSpace(filter.Source))
 	entries := make([]CategoryCacheEntry, 0, len(m.categoryCache))
 	for _, entry := range m.categoryCache {
 		if trimmed != "" &&
 			!strings.Contains(strings.ToLower(entry.ItemName), trimmed) &&
 			!strings.Contains(strings.ToLower(entry.CacheKey), trimmed) &&
 			!strings.Contains(strings.ToLower(entry.CategoryName), trimmed) {
+			continue
+		}
+		normSource := strings.ToLower(strings.TrimSpace(entry.Source))
+		if normSource == "" {
+			normSource = CacheSourceLLM
+		}
+		if trimmedSource != "" && normSource != trimmedSource {
+			continue
+		}
+		if filter.NeedsReview != nil && CacheEntryNeedsReview(entry, filter.ReviewThreshold) != *filter.NeedsReview {
 			continue
 		}
 		entries = append(entries, cloneCategoryCacheEntry(entry))

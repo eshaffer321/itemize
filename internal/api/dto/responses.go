@@ -14,6 +14,7 @@ type HealthResponse struct {
 // OrderResponse represents an order in API responses.
 type OrderResponse struct {
 	OrderID           string                 `json:"order_id"`
+	RunID             int64                  `json:"run_id,omitempty"`
 	Provider          string                 `json:"provider"`
 	TransactionID     string                 `json:"transaction_id,omitempty"`
 	OrderDate         string                 `json:"order_date"`
@@ -28,6 +29,7 @@ type OrderResponse struct {
 	ItemCount         int                    `json:"item_count"`
 	SplitCount        int                    `json:"split_count"`
 	DryRun            bool                   `json:"dry_run"`
+	NeedsReview       bool                   `json:"needs_review,omitempty"`
 	CategoryID        string                 `json:"category_id,omitempty"`
 	CategoryName      string                 `json:"category_name,omitempty"`
 	MonarchNotes      string                 `json:"monarch_notes,omitempty"`

@@ -81,7 +81,13 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 	for _, sp := range r.Splits {
 		items := make([]FormattedItemReport, 0, len(sp.Items))
 		for _, it := range sp.Items {
+			var itemIdx *int
+			if it.ItemIndex != nil {
+				idx := *it.ItemIndex
+				itemIdx = &idx
+			}
 			items = append(items, FormattedItemReport{
+				ItemIndex:         itemIdx,
 				Name:              it.Name,
 				Price:             it.Price,
 				Quantity:          it.Quantity,
@@ -126,6 +132,7 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 
 	return FormattedOrderReport{
 		OrderID:                 r.OrderID,
+		StagedOrderID:           r.StagedOrderID,
 		OrderDate:               orderDate,
 		OrderTotal:              r.OrderTotal,
 		Outcome:                 string(r.Outcome),
@@ -152,6 +159,7 @@ func FormatOrderReports(reports []OrderReport, defaultThreshold float64, formatR
 
 // ItemReport captures one categorized item for CLI rendering.
 type ItemReport struct {
+	ItemIndex         *int
 	Name              string
 	Price             float64
 	Quantity          int
@@ -175,6 +183,7 @@ type SplitReport struct {
 // pending, refunded, or errored order.
 type OrderReport struct {
 	OrderID                 string
+	StagedOrderID           string
 	OrderDate               time.Time
 	OrderTotal              float64
 	Outcome                 OrderOutcome
@@ -334,6 +343,7 @@ func buildOrderReportAt(
 	if len(res.Refunds) > 0 && res.Transaction != nil && res.Refunds[0].Transaction != nil &&
 		res.Transaction.ID == res.Refunds[0].Transaction.ID {
 		report.Outcome = OutcomeRefund
+		report.StagedOrderID = order.GetID() + "#refund"
 		refundOffset = 1
 	}
 	populateProcessedReport(&report, order, res, catNames, refundOffset)
@@ -377,10 +387,11 @@ func formatFreshPendingReason(skipReason string, age int) string {
 
 func buildInlineRefundReport(order providers.Order, refund handlers.RefundProcessResult, catNames map[string]string) OrderReport {
 	r := OrderReport{
-		OrderID:    order.GetID(),
-		OrderDate:  order.GetDate(),
-		OrderTotal: refund.Amount,
-		Outcome:    OutcomeRefund,
+		OrderID:       order.GetID(),
+		StagedOrderID: order.GetID() + "#refund",
+		OrderDate:     order.GetDate(),
+		OrderTotal:    refund.Amount,
+		Outcome:       OutcomeRefund,
 	}
 	if refund.Transaction != nil {
 		r.TransactionID = refund.Transaction.ID
@@ -467,11 +478,13 @@ func buildSplitReports(
 	allItems := make([]ItemReport, 0, len(items))
 
 	for i, item := range items {
+		idx := i
 		ir := ItemReport{
-			Name:     item.Name,
-			Price:    item.Price,
-			Quantity: item.Quantity,
-			SKU:      item.SKU,
+			ItemIndex: &idx,
+			Name:      item.Name,
+			Price:     item.Price,
+			Quantity:  item.Quantity,
+			SKU:       item.SKU,
 		}
 		if ir.Quantity <= 0 {
 			ir.Quantity = 1

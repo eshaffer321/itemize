@@ -3,8 +3,11 @@ package storage
 import (
 	"database/sql"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
 // GetCachedCategory returns the cached entry for cacheKey (nil, nil when absent)
@@ -108,32 +111,67 @@ func (s *Storage) UpsertCachedCategory(entry *CategoryCacheEntry) error {
 // When filter is non-empty, matches case-insensitively on item_name, cache_key,
 // or category_name.
 func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error) {
+	return s.ListCachedCategoriesFiltered(CategoryCacheFilter{
+		Query: filter,
+		Limit: limit,
+	})
+}
+
+// ListCachedCategoriesFiltered lists cached mappings matching optional query,
+// source, and needs_review filters, ordered by most recently used.
+func (s *Storage) ListCachedCategoriesFiltered(filter CategoryCacheFilter) ([]CategoryCacheEntry, error) {
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 200
 	}
 
-	var rows *sql.Rows
-	var err error
-	trimmedFilter := strings.ToLower(strings.TrimSpace(filter))
-	if trimmedFilter != "" {
-		like := "%" + escapeLikePattern(trimmedFilter) + "%"
-		rows, err = s.db.Query(`
-			SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
-			       hit_count, created_at, updated_at, last_used_at
-			FROM item_category_cache
-			WHERE LOWER(item_name) LIKE ? ESCAPE '\' OR LOWER(cache_key) LIKE ? ESCAPE '\' OR LOWER(category_name) LIKE ? ESCAPE '\'
-			ORDER BY last_used_at DESC, cache_key ASC
-			LIMIT ?
-		`, like, like, like, limit)
-	} else {
-		rows, err = s.db.Query(`
-			SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
-			       hit_count, created_at, updated_at, last_used_at
-			FROM item_category_cache
-			ORDER BY last_used_at DESC, cache_key ASC
-			LIMIT ?
-		`, limit)
+	var (
+		conds []string
+		args  []any
+	)
+
+	const normalizedSourceExpr = `LOWER(COALESCE(NULLIF(TRIM(source), ''), 'llm'))`
+
+	if trimmedQuery := strings.ToLower(strings.TrimSpace(filter.Query)); trimmedQuery != "" {
+		like := "%" + escapeLikePattern(trimmedQuery) + "%"
+		conds = append(conds, `(LOWER(item_name) LIKE ? ESCAPE '\' OR LOWER(cache_key) LIKE ? ESCAPE '\' OR LOWER(category_name) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
 	}
+	if trimmedSource := strings.ToLower(strings.TrimSpace(filter.Source)); trimmedSource != "" {
+		conds = append(conds, normalizedSourceExpr+` = ?`)
+		args = append(args, trimmedSource)
+	}
+	if filter.NeedsReview != nil {
+		threshold := categorizer.ResolveReviewThreshold(&filter.ReviewThreshold, nil)
+		// SQLite stores ±Inf outside [-math.MaxFloat64, math.MaxFloat64]; treat
+		// non-finite confidence as unknown (needs review) without misclassifying
+		// finite values like math.MaxFloat64.
+		needsReviewExpr := `(` + normalizedSourceExpr + ` NOT IN ('user', 'learned') AND (confidence IS NULL OR confidence > ? OR confidence < ? OR confidence < ?))`
+		if *filter.NeedsReview {
+			conds = append(conds, needsReviewExpr)
+		} else {
+			conds = append(conds, `NOT `+needsReviewExpr)
+		}
+		args = append(args, math.MaxFloat64, -math.MaxFloat64, threshold)
+	}
+
+	var b strings.Builder
+	b.WriteString(`
+		SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
+		       hit_count, created_at, updated_at, last_used_at
+		FROM item_category_cache
+	`)
+	if len(conds) > 0 {
+		b.WriteString(` WHERE `)
+		b.WriteString(strings.Join(conds, ` AND `))
+	}
+	b.WriteString(`
+		ORDER BY last_used_at DESC, cache_key ASC
+		LIMIT ?
+	`)
+	args = append(args, limit)
+
+	rows, err := s.db.Query(b.String(), args...)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
@@ -36,11 +37,12 @@ type Options struct {
 	MaxOrders        int
 	Force            bool
 	Verbose          bool
-	OrderID          string             // If set, only process this specific order (for testing)
-	Claims           *TransactionClaims // Optional: share with the runs of a retailer's other accounts
-	ProgressCallback ProgressCallback   // Optional callback for progress updates
-	FetchCallback    func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
-	OrderCallback    func(OrderReport)  // Optional callback fired as each order/refund finishes
+	OrderID          string                                                                // If set, only process this specific order (for testing)
+	Claims           *TransactionClaims                                                    // Optional: share with the runs of a retailer's other accounts
+	ProgressCallback ProgressCallback                                                      // Optional callback for progress updates
+	FetchCallback    func(FetchSummary)                                                    // Optional callback fired once orders & Monarch data are loaded
+	OrderCallback    func(OrderReport)                                                     // Optional callback fired as each order/refund finishes
+	OnOrdersFetched  func(orders []providers.Order, returns []amazonprovider.ReturnRecord) // Optional callback fired with fetched orders/returns for dry-run staging
 
 	// Reviewer, when set, is consulted before each categorization is written
 	// to Monarch (interactive review). It is supplied by the CLI so this
@@ -123,11 +125,26 @@ func NewOrchestrator(
 	store storage.Repository,
 	logger *slog.Logger,
 ) *Orchestrator {
-	// Create splitter with categorizer from clients (if available)
+	return newOrchestratorWithCategorizer(provider, serviceClients, store, logger, nil)
+}
+
+func newOrchestratorWithCategorizer(
+	provider providers.OrderProvider,
+	serviceClients *clients.Clients,
+	store storage.Repository,
+	logger *slog.Logger,
+	categorizerOverride splitter.Categorizer,
+) *Orchestrator {
+	// Create splitter with explicit categorizer override (used by staged apply
+	// to replay dry-run categorizations without calling the LLM) or from clients.
 	var spl *splitter.Splitter
-	if serviceClients != nil && serviceClients.Categorizer != nil {
-		spl = splitter.NewSplitter(serviceClients.Categorizer)
-		if serviceClients.IncludeOrderLinks != nil {
+	cat := categorizerOverride
+	if cat == nil && serviceClients != nil && serviceClients.Categorizer != nil {
+		cat = serviceClients.Categorizer
+	}
+	if cat != nil {
+		spl = splitter.NewSplitter(cat)
+		if serviceClients != nil && serviceClients.IncludeOrderLinks != nil {
 			spl.SetIncludeOrderLinks(*serviceClients.IncludeOrderLinks)
 		}
 	}

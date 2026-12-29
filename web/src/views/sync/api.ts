@@ -2,6 +2,8 @@ import { deleteJSON, getJSON, postJSON } from "../../api";
 import type {
   ActiveSyncsResponse,
   AllSyncsResponse,
+  ApplySyncProposalRequest,
+  ApplySyncProposalResponse,
   MessageResponse,
   ProvidersResponse,
   StartMultiSyncRequest,
@@ -47,6 +49,13 @@ export function getSyncJob(jobId: string, signal?: AbortSignal): Promise<SyncJob
 
 export function cancelSyncJob(jobId: string): Promise<MessageResponse> {
   return deleteJSON<MessageResponse>(`/api/sync/${encodeURIComponent(jobId)}`);
+}
+
+export function applySyncProposal(
+  jobId: string,
+  req: ApplySyncProposalRequest,
+): Promise<ApplySyncProposalResponse> {
+  return postJSON<ApplySyncProposalResponse>(`/api/sync/${encodeURIComponent(jobId)}/apply`, req);
 }
 
 export function listRuns(

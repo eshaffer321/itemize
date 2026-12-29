@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -47,9 +48,15 @@ const (
 type ReviewRequest struct {
 	Order       providers.Order
 	Transaction *monarch.Transaction // preview transaction when charges are not yet consolidated
-	Result      *splitter.SplitResult
-	Categories  []categorizer.Category
-	Kind        ReviewKind
+	// TransactionIDs lists the sorted unique Monarch transaction IDs backing
+	// this order or refund (including every charge to be consolidated).
+	TransactionIDs []string
+	// MemberOrderIDs lists the constituent order/refund IDs for grouped reviews
+	// (e.g., each "amazon-refund:<RMAID>" inside an Amazon refund group).
+	MemberOrderIDs []string
+	Result         *splitter.SplitResult
+	Categories     []categorizer.Category
+	Kind           ReviewKind
 	// Consolidating is true when approving will merge several Monarch
 	// transactions into one (amounts are finalized after consolidation).
 	Consolidating bool
@@ -172,6 +179,34 @@ func llmItemNames(cats []categorizer.ItemCategorization) []string {
 	return names
 }
 
+// SortedTransactionIDs returns sorted unique non-empty transaction IDs.
+func SortedTransactionIDs(txns ...*monarch.Transaction) []string {
+	ids := make([]string, 0, len(txns))
+	for _, t := range txns {
+		if t == nil || t.ID == "" {
+			continue
+		}
+		ids = append(ids, t.ID)
+	}
+	return NormalizeTransactionIDs(ids, nil)
+}
+
+// NormalizeTransactionIDs returns a canonical sorted unique slice of non-empty
+// transaction IDs, falling back to tx.ID when ids has no non-empty entries.
+func NormalizeTransactionIDs(ids []string, tx *monarch.Transaction) []string {
+	out := make([]string, 0, len(ids)+1)
+	for _, id := range ids {
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && tx != nil && tx.ID != "" {
+		out = append(out, tx.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // gate shows the proposal to the reviewer. On approval it returns the result
 // to apply (re-split from edited categorizations, no LLM call) and the review
 // outcome. On skip/quit it returns skip != nil and the caller must return it
@@ -181,6 +216,8 @@ func (r *reviewer) gate(
 	splitterImpl CategorySplitter,
 	order providers.Order,
 	tx *monarch.Transaction,
+	txIDs []string,
+	memberOrderIDs []string,
 	res *splitter.SplitResult,
 	cats []categorizer.Category,
 	kind ReviewKind,
@@ -195,9 +232,12 @@ func (r *reviewer) gate(
 	if threshold <= 0 {
 		threshold = LowConfidenceThreshold
 	}
+	txIDs = NormalizeTransactionIDs(txIDs, tx)
 	dec, err := r.review(ctx, ReviewRequest{
 		Order:            order,
 		Transaction:      tx,
+		TransactionIDs:   slices.Clone(txIDs),
+		MemberOrderIDs:   slices.Clone(memberOrderIDs),
 		Result:           res,
 		Categories:       cats,
 		Kind:             kind,
@@ -337,7 +377,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if err != nil {
 		return nil, nil, err
 	}
-	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
+	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, SortedTransactionIDs(matched...), nil, res, catCategories, ReviewKindOrder, true, len(matched), dryRun)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -383,7 +423,7 @@ func (r *reviewer) gateInPlace(
 	kind ReviewKind,
 	dryRun bool,
 ) (*splitter.SplitResult, *ReviewOutcome, *ProcessResult, error) {
-	return r.gate(ctx, splitterImpl, order, tx, res, cats, kind, false, 1, dryRun)
+	return r.gate(ctx, splitterImpl, order, tx, SortedTransactionIDs(tx), nil, res, cats, kind, false, 1, dryRun)
 }
 
 // IsUserSkip reports whether a result came from a user skip or quit.

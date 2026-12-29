@@ -1,9 +1,11 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -47,42 +49,103 @@ func (h *CacheHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	source, err := appcache.ValidateSourceFilter(q.Get("source"))
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		return
+	}
+
+	var needsReview *bool
+	if rawNeedsReview := strings.TrimSpace(q.Get("needs_review")); rawNeedsReview != "" {
+		parsed, parseErr := strconv.ParseBool(rawNeedsReview)
+		if parseErr != nil {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid needs_review parameter: must be a boolean"))
+			return
+		}
+		needsReview = &parsed
+	}
+
 	query := strings.TrimSpace(q.Get("q"))
-	rows, err := h.repo.ListCachedCategories(query, limit)
+	threshold := appcache.ResolveReviewThreshold(h.cfg)
+	rows, err := h.repo.ListCachedCategoriesFiltered(storage.CategoryCacheFilter{
+		Query:           query,
+		Source:          source,
+		NeedsReview:     needsReview,
+		ReviewThreshold: threshold,
+		Limit:           limit,
+	})
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
-	threshold := appcache.ResolveReviewThreshold(h.cfg)
 	entries := make([]dto.CacheEntryResponse, 0, len(rows))
 	for _, e := range rows {
-		source := strings.TrimSpace(e.Source)
-		if source == "" {
-			source = storage.CacheSourceLLM
-		}
-		eval := appcache.EvaluateConfidence(source, e.Confidence, threshold)
-		entries = append(entries, dto.CacheEntryResponse{
-			CacheKey:     e.CacheKey,
-			ItemName:     e.ItemName,
-			CategoryID:   e.CategoryID,
-			CategoryName: e.CategoryName,
-			Source:       source,
-			Confidence:   eval.Confidence,
-			NeedsReview:  eval.NeedsReview,
-			Model:        e.Model,
-			HitCount:     e.HitCount,
-			CreatedAt:    appstatus.FormatRFC3339UTC(e.CreatedAt),
-			UpdatedAt:    appstatus.FormatRFC3339UTC(e.UpdatedAt),
-			LastUsedAt:   appstatus.FormatRFC3339UTC(e.LastUsedAt),
-		})
+		entries = append(entries, toCacheEntryResponse(e, threshold))
 	}
 
 	h.WriteJSON(w, http.StatusOK, dto.CacheListResponse{
-		Entries: entries,
-		Count:   len(entries),
-		Query:   query,
+		Entries:     entries,
+		Count:       len(entries),
+		Query:       query,
+		Source:      source,
+		NeedsReview: needsReview,
 	})
+}
+
+// Upsert handles PUT /api/cache - persists a manual user-provenance category override.
+func (h *CacheHandler) Upsert(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	var req dto.CacheUpsertRequest
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, false, &req) {
+		return
+	}
+
+	entry, err := appcache.UpsertUserOverride(h.repo, appcache.UpsertUserOverrideInput{
+		CacheKey:     req.CacheKey,
+		ItemName:     req.ItemName,
+		CategoryID:   req.CategoryID,
+		CategoryName: req.CategoryName,
+	})
+	if err != nil {
+		if errors.Is(err, appcache.ErrInvalidParam) {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+			return
+		}
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+
+	threshold := appcache.ResolveReviewThreshold(h.cfg)
+	h.WriteJSON(w, http.StatusOK, dto.CacheUpsertResponse{
+		Entry: toCacheEntryResponse(*entry, threshold),
+	})
+}
+
+func toCacheEntryResponse(e storage.CategoryCacheEntry, threshold float64) dto.CacheEntryResponse {
+	source := strings.TrimSpace(e.Source)
+	if source == "" {
+		source = storage.CacheSourceLLM
+	}
+	eval := appcache.EvaluateConfidence(source, e.Confidence, threshold)
+	return dto.CacheEntryResponse{
+		CacheKey:     e.CacheKey,
+		ItemName:     e.ItemName,
+		CategoryID:   e.CategoryID,
+		CategoryName: e.CategoryName,
+		Source:       source,
+		Confidence:   eval.Confidence,
+		NeedsReview:  eval.NeedsReview,
+		Model:        e.Model,
+		HitCount:     e.HitCount,
+		CreatedAt:    appstatus.FormatRFC3339UTC(e.CreatedAt),
+		UpdatedAt:    appstatus.FormatRFC3339UTC(e.UpdatedAt),
+		LastUsedAt:   appstatus.FormatRFC3339UTC(e.LastUsedAt),
+	}
 }
 
 // Delete handles DELETE /api/cache?key=... or DELETE /api/cache?pattern=...

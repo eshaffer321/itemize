@@ -35,6 +35,10 @@ const (
 	ErrCodeUndoConflict           = "undo_conflict"
 	ErrCodeOrderNotRevertible     = "order_not_revertible"
 	ErrCodeOrderAlreadyReverted   = "order_already_reverted"
+	ErrCodeProposalNotStaged      = "proposal_not_staged"
+	ErrCodeProposalExpired        = "proposal_expired"
+	ErrCodeProposalAlreadyApplied = "proposal_already_applied"
+	ErrCodeProposalStale          = "proposal_stale"
 )
 
 // NewAPIError creates a new APIError with the given code and message.

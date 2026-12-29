@@ -176,6 +176,23 @@ export interface CacheListResponse {
   entries: CacheEntryResponse[];
   count: number /* int */;
   query?: string;
+  source?: string;
+  needs_review?: boolean;
+}
+/**
+ * CacheUpsertRequest is the request body for PUT /api/cache.
+ */
+export interface CacheUpsertRequest {
+  cache_key?: string;
+  item_name?: string;
+  category_id: string;
+  category_name: string;
+}
+/**
+ * CacheUpsertResponse is returned by PUT /api/cache.
+ */
+export interface CacheUpsertResponse {
+  entry: CacheEntryResponse;
 }
 /**
  * CacheDeleteResponse is returned by DELETE /api/cache.
@@ -399,10 +416,14 @@ export const ErrCodeUnmatchedNotOpen = "unmatched_not_open";
 export const ErrCodeUndoConflict = "undo_conflict";
 export const ErrCodeOrderNotRevertible = "order_not_revertible";
 export const ErrCodeOrderAlreadyReverted = "order_already_reverted";
+export const ErrCodeProposalNotStaged = "proposal_not_staged";
+export const ErrCodeProposalExpired = "proposal_expired";
+export const ErrCodeProposalAlreadyApplied = "proposal_already_applied";
+export const ErrCodeProposalStale = "proposal_stale";
 /**
  * Common error codes
  */
-export type ErrCode = typeof ErrCodeNotFound | typeof ErrCodeMethodNotAllowed | typeof ErrCodeBadRequest | typeof ErrCodeForbidden | typeof ErrCodeUnauthorized | typeof ErrCodeConflict | typeof ErrCodeUnsupportedMediaType | typeof ErrCodePayloadTooLarge | typeof ErrCodeTooManyRequests | typeof ErrCodeInternalError | typeof ErrCodeBadGateway | typeof ErrCodeMonarchAuthFailed | typeof ErrCodeServiceUnavailable | typeof ErrCodeNotConfigured | typeof ErrCodeValidation | typeof ErrCodeLocalServerUnreachable | typeof ErrCodeModelNotFound | typeof ErrCodeUnmatchedNotOpen | typeof ErrCodeUndoConflict | typeof ErrCodeOrderNotRevertible | typeof ErrCodeOrderAlreadyReverted;
+export type ErrCode = typeof ErrCodeNotFound | typeof ErrCodeMethodNotAllowed | typeof ErrCodeBadRequest | typeof ErrCodeForbidden | typeof ErrCodeUnauthorized | typeof ErrCodeConflict | typeof ErrCodeUnsupportedMediaType | typeof ErrCodePayloadTooLarge | typeof ErrCodeTooManyRequests | typeof ErrCodeInternalError | typeof ErrCodeBadGateway | typeof ErrCodeMonarchAuthFailed | typeof ErrCodeServiceUnavailable | typeof ErrCodeNotConfigured | typeof ErrCodeValidation | typeof ErrCodeLocalServerUnreachable | typeof ErrCodeModelNotFound | typeof ErrCodeUnmatchedNotOpen | typeof ErrCodeUndoConflict | typeof ErrCodeOrderNotRevertible | typeof ErrCodeOrderAlreadyReverted | typeof ErrCodeProposalNotStaged | typeof ErrCodeProposalExpired | typeof ErrCodeProposalAlreadyApplied | typeof ErrCodeProposalStale;
 
 //////////
 // source: learn.go
@@ -562,6 +583,7 @@ export interface HealthResponse {
  */
 export interface OrderResponse {
   order_id: string;
+  run_id?: number /* int64 */;
   provider: string;
   transaction_id?: string;
   order_date: string;
@@ -576,6 +598,7 @@ export interface OrderResponse {
   item_count: number /* int */;
   split_count: number /* int */;
   dry_run: boolean;
+  needs_review?: boolean;
   category_id?: string;
   category_name?: string;
   monarch_notes?: string;
@@ -869,12 +892,61 @@ export interface StartSyncResponse {
   status: string;
 }
 /**
+ * SyncItemOverrideRequest overrides one item's category when applying a staged
+ * dry-run sync proposal via POST /api/sync/{jobId}/apply.
+ */
+export interface SyncItemOverrideRequest {
+  order_id: string;
+  provider?: string;
+  account?: string;
+  kind?: string;
+  item_name: string;
+  item_index?: number /* int */;
+  category_id: string;
+  category_name?: string;
+}
+/**
+ * ApplySyncProposalRequest is the request body for POST /api/sync/{jobId}/apply.
+ */
+export interface ApplySyncProposalRequest {
+  proposal_hash: string;
+  confirm: boolean;
+  save_overrides?: boolean;
+  overrides?: SyncItemOverrideRequest[];
+}
+/**
+ * ApplySyncProposalResponse is returned (202 Accepted) when a staged dry-run
+ * proposal apply job starts.
+ */
+export interface ApplySyncProposalResponse {
+  job_id: string;
+  source_job_id: string;
+  provider: string;
+  account?: string;
+  status: string;
+  proposal_hash: string;
+}
+/**
+ * StagedProposalResponse describes a completed dry-run job's staged proposal
+ * eligibility, hash, TTL, and apply status.
+ */
+export interface StagedProposalResponse {
+  proposal_hash: string;
+  status: string;
+  applicable_orders: number /* int */;
+  staged_at: string;
+  expires_at: string;
+  applied_job_id?: string;
+  applied_at?: string;
+}
+/**
  * SyncJobResponse represents a sync job's status.
  */
 export interface SyncJobResponse {
   job_id: string;
   provider: string;
   account?: string;
+  source_job_id?: string;
   status: string;
   dry_run: boolean;
   started_at: string;
@@ -882,6 +954,7 @@ export interface SyncJobResponse {
   progress: SyncProgressResponse;
   result?: SyncResultResponse;
   multi_result?: MultiSyncResultResponse;
+  staged_proposal?: StagedProposalResponse;
   error?: string;
 }
 /**

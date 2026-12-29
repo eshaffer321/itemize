@@ -2432,9 +2432,9 @@ func TestCloneSyncJob_DeepCopiesNestedReportsAndMultiRequest(t *testing.T) {
 		},
 	}
 
-	cp := cloneSyncJob(orig)
+	cp := cloneSyncJobAt(orig, time.Now())
 	require.NotNil(t, cp)
-	assert.Nil(t, cloneSyncJob(nil))
+	assert.Nil(t, cloneSyncJobAt(nil, time.Now()))
 
 	// Mutate every cloned slice/pointer and verify original stays intact.
 	cp.MultiRequest.Providers[0] = "mutated"

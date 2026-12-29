@@ -39,19 +39,65 @@ type StartSyncResponse struct {
 	Status   string `json:"status"`
 }
 
+// SyncItemOverrideRequest overrides one item's category when applying a staged
+// dry-run sync proposal via POST /api/sync/{jobId}/apply.
+type SyncItemOverrideRequest struct {
+	OrderID      string  `json:"order_id"`
+	Provider     string  `json:"provider,omitempty"`
+	Account      *string `json:"account,omitempty"`
+	Kind         string  `json:"kind,omitempty"`
+	ItemName     string  `json:"item_name"`
+	ItemIndex    *int    `json:"item_index,omitempty"`
+	CategoryID   string  `json:"category_id"`
+	CategoryName string  `json:"category_name,omitempty"`
+}
+
+// ApplySyncProposalRequest is the request body for POST /api/sync/{jobId}/apply.
+type ApplySyncProposalRequest struct {
+	ProposalHash  string                    `json:"proposal_hash"`
+	Confirm       bool                      `json:"confirm"`
+	SaveOverrides *bool                     `json:"save_overrides,omitempty"`
+	Overrides     []SyncItemOverrideRequest `json:"overrides,omitempty"`
+}
+
+// ApplySyncProposalResponse is returned (202 Accepted) when a staged dry-run
+// proposal apply job starts.
+type ApplySyncProposalResponse struct {
+	JobID        string `json:"job_id"`
+	SourceJobID  string `json:"source_job_id"`
+	Provider     string `json:"provider"`
+	Account      string `json:"account,omitempty"`
+	Status       string `json:"status"`
+	ProposalHash string `json:"proposal_hash"`
+}
+
+// StagedProposalResponse describes a completed dry-run job's staged proposal
+// eligibility, hash, TTL, and apply status.
+type StagedProposalResponse struct {
+	ProposalHash     string  `json:"proposal_hash"`
+	Status           string  `json:"status"`
+	ApplicableOrders int     `json:"applicable_orders"`
+	StagedAt         string  `json:"staged_at"`
+	ExpiresAt        string  `json:"expires_at"`
+	AppliedJobID     string  `json:"applied_job_id,omitempty"`
+	AppliedAt        *string `json:"applied_at,omitempty"`
+}
+
 // SyncJobResponse represents a sync job's status.
 type SyncJobResponse struct {
-	JobID       string                   `json:"job_id"`
-	Provider    string                   `json:"provider"`
-	Account     string                   `json:"account,omitempty"`
-	Status      string                   `json:"status"`
-	DryRun      bool                     `json:"dry_run"`
-	StartedAt   string                   `json:"started_at"`
-	CompletedAt *string                  `json:"completed_at,omitempty"`
-	Progress    SyncProgressResponse     `json:"progress"`
-	Result      *SyncResultResponse      `json:"result,omitempty"`
-	MultiResult *MultiSyncResultResponse `json:"multi_result,omitempty"`
-	Error       *string                  `json:"error,omitempty"`
+	JobID          string                   `json:"job_id"`
+	Provider       string                   `json:"provider"`
+	Account        string                   `json:"account,omitempty"`
+	SourceJobID    string                   `json:"source_job_id,omitempty"`
+	Status         string                   `json:"status"`
+	DryRun         bool                     `json:"dry_run"`
+	StartedAt      string                   `json:"started_at"`
+	CompletedAt    *string                  `json:"completed_at,omitempty"`
+	Progress       SyncProgressResponse     `json:"progress"`
+	Result         *SyncResultResponse      `json:"result,omitempty"`
+	MultiResult    *MultiSyncResultResponse `json:"multi_result,omitempty"`
+	StagedProposal *StagedProposalResponse  `json:"staged_proposal,omitempty"`
+	Error          *string                  `json:"error,omitempty"`
 }
 
 // SyncProgressResponse represents real-time progress.

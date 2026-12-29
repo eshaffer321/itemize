@@ -3,16 +3,19 @@ import { ApiError, isUnauthorizedError } from "../../api";
 import { formatCurrency, formatTimestamp } from "../../format";
 import { Link } from "../../router";
 import {
+  type CategoryItemResponse,
   ErrCodeMonarchAuthFailed,
   ErrCodeOrderAlreadyReverted,
   ErrCodeOrderNotRevertible,
   ErrCodeUndoConflict,
+  type ItemResponse,
   type LedgerListResponse,
   type OrderDetailResponse,
   type UndoPlanResponse,
   type UndoResponse,
   type UndoSnapshotsResponse,
 } from "../../types.generated";
+import { listEligibleCategories, upsertCacheOverride } from "../cache/api";
 import {
   applyUndo,
   getOrder,
@@ -175,16 +178,121 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
     message: string;
   } | null>(null);
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
+  const [eligibleCategories, setEligibleCategories] = createSignal<CategoryItemResponse[] | null>(
+    null,
+  );
+  const [categoriesLoading, setCategoriesLoading] = createSignal(false);
+  const [categoriesError, setCategoriesError] = createSignal<string | null>(null);
+  const [editingItemIdx, setEditingItemIdx] = createSignal<number | null>(null);
+  const [overrideCategoryId, setOverrideCategoryId] = createSignal("");
+  const [savingOverride, setSavingOverride] = createSignal(false);
+  const [overrideNotice, setOverrideNotice] = createSignal<string | null>(null);
+  const [overrideError, setOverrideError] = createSignal<string | null>(null);
 
   let disposed = false;
   let undoSeq = 0;
   let refreshSeq = 0;
+  let categoriesSeq = 0;
+  let categoriesController: AbortController | undefined;
 
   onSettled(() => {
     return () => {
       disposed = true;
+      categoriesController?.abort();
     };
   });
+
+  async function ensureEligibleCategories() {
+    if (eligibleCategories() !== null || categoriesLoading()) {
+      return;
+    }
+    categoriesController?.abort();
+    const controller = new AbortController();
+    categoriesController = controller;
+    const seq = ++categoriesSeq;
+    setCategoriesLoading(true);
+    setCategoriesError(null);
+    try {
+      const res = await listEligibleCategories(controller.signal);
+      if (disposed || seq !== categoriesSeq) {
+        return;
+      }
+      setEligibleCategories(res.categories);
+    } catch (err) {
+      if (
+        disposed ||
+        seq !== categoriesSeq ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+        setCategoriesError(
+          `Monarch authentication failed: ${err.message}. Local API token preserved.`,
+        );
+        return;
+      }
+      setCategoriesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!disposed && seq === categoriesSeq) {
+        setCategoriesLoading(false);
+      }
+    }
+  }
+
+  function handleStartItemOverride(idx: number, item: ItemResponse) {
+    setEditingItemIdx(idx);
+    setOverrideCategoryId(item.category_id ?? "");
+    setOverrideError(null);
+    setOverrideNotice(null);
+    void ensureEligibleCategories();
+  }
+
+  async function handleSaveItemOverride(item: ItemResponse) {
+    if (savingOverride()) {
+      return;
+    }
+    const catId = overrideCategoryId().trim();
+    const selected = (eligibleCategories() ?? []).find((c) => c.id === catId);
+    if (!catId || !selected) {
+      setOverrideError("Select a Monarch category before saving.");
+      return;
+    }
+    setSavingOverride(true);
+    setOverrideError(null);
+    setOverrideNotice(null);
+    try {
+      const res = await upsertCacheOverride({
+        item_name: item.name,
+        category_id: selected.id,
+        category_name: selected.name,
+      });
+      if (disposed) {
+        return;
+      }
+      setEditingItemIdx(null);
+      setOverrideNotice(
+        `Saved user cache override for "${res.entry.item_name}" → ${res.entry.category_name}.`,
+      );
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      setOverrideError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!disposed) {
+        setSavingOverride(false);
+      }
+    }
+  }
 
   // Propagate 401 unauthorized from imperative undo/refresh actions to App's <Errored>.
   const authGuard = createMemo(() => {
@@ -524,6 +632,35 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
 
             <section class="detail-section" aria-labelledby="order-items-heading">
               <h3 id="order-items-heading">Items ({o().items?.length ?? 0})</h3>
+              <Show when={overrideNotice()}>
+                {(msg) => (
+                  <p role="status" class="ok-banner">
+                    {msg()}
+                  </p>
+                )}
+              </Show>
+              <Show when={overrideError()}>
+                {(msg) => (
+                  <p role="alert" class="error-banner">
+                    {msg()}
+                  </p>
+                )}
+              </Show>
+              <Show when={categoriesError()}>
+                {(msg) => (
+                  <div role="alert" class="error-banner error-panel">
+                    <p>Could not load Monarch categories: {msg()}</p>
+                    <button
+                      type="button"
+                      class="btn-secondary orders-btn-compact"
+                      disabled={categoriesLoading()}
+                      onClick={() => void ensureEligibleCategories()}
+                    >
+                      Retry categories
+                    </button>
+                  </div>
+                )}
+              </Show>
               <Show
                 when={(o().items?.length ?? 0) > 0}
                 fallback={<p class="empty-state">No items recorded.</p>}
@@ -549,11 +686,14 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                           Confidence
                         </th>
                         <th scope="col">Flags</th>
+                        <Show when={o().dry_run}>
+                          <th scope="col">Cache override</th>
+                        </Show>
                       </tr>
                     </thead>
                     <tbody>
                       <For each={o().items ?? []}>
-                        {(item) => (
+                        {(item, idx) => (
                           <tr>
                             <td>{item.name}</td>
                             <td class="mono">{item.sku || "—"}</td>
@@ -581,6 +721,67 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                 </Show>
                               </span>
                             </td>
+                            <Show when={o().dry_run}>
+                              <td>
+                                <Show
+                                  when={editingItemIdx() === idx()}
+                                  fallback={
+                                    <button
+                                      type="button"
+                                      class="btn-secondary orders-btn-compact"
+                                      aria-label={`Override category for ${item.name}`}
+                                      disabled={savingOverride()}
+                                      onClick={() => handleStartItemOverride(idx(), item)}
+                                    >
+                                      Override
+                                    </button>
+                                  }
+                                >
+                                  <div class="orders-inline-override">
+                                    <Show
+                                      when={!categoriesLoading()}
+                                      fallback={<span class="meta-label">Loading…</span>}
+                                    >
+                                      <select
+                                        class="select"
+                                        aria-label={`New category for ${item.name}`}
+                                        value={overrideCategoryId()}
+                                        disabled={savingOverride()}
+                                        onChange={(e) =>
+                                          setOverrideCategoryId(e.currentTarget.value)
+                                        }
+                                      >
+                                        <option value="">Select category…</option>
+                                        <For each={eligibleCategories() ?? []}>
+                                          {(cat) => <option value={cat.id}>{cat.name}</option>}
+                                        </For>
+                                      </select>
+                                      <button
+                                        type="button"
+                                        class="btn-primary orders-btn-compact"
+                                        disabled={
+                                          savingOverride() ||
+                                          !(eligibleCategories() ?? []).some(
+                                            (c) => c.id === overrideCategoryId().trim(),
+                                          )
+                                        }
+                                        onClick={() => void handleSaveItemOverride(item)}
+                                      >
+                                        {savingOverride() ? "Saving…" : "Save"}
+                                      </button>
+                                    </Show>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary orders-btn-compact"
+                                      disabled={savingOverride()}
+                                      onClick={() => setEditingItemIdx(null)}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </Show>
+                              </td>
+                            </Show>
                           </tr>
                         )}
                       </For>

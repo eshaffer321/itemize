@@ -181,6 +181,7 @@ func (o *Orchestrator) processAmazonReturns(
 			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, categoryNameLookup(monarchCategories))
 			refundReport.OrderID = record.OrderID
+			refundReport.StagedOrderID = refund.GetID()
 			if saveErr != nil {
 				wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
 				result.ErrorCount++

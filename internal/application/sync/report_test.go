@@ -764,3 +764,74 @@ func TestFormatOrderReports(t *testing.T) {
 	srcGroup[0] = "MUTATED"
 	assert.Equal(t, []string{"Item A", "Item B"}, got.GroupItems)
 }
+
+func TestBuildSplitReportsAndFormatOrderReport_ItemIndexAndStagedOrderID(t *testing.T) {
+	items := []categorizer.Item{
+		{Name: "Coffee Beans", Price: 12.00, Quantity: 1},
+		{Name: "Paper Towels", Price: 18.00, Quantity: 1},
+	}
+	cats := []categorizer.ItemCategorization{
+		{ItemName: "Coffee Beans", CategoryID: "cat_groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.9},
+		{ItemName: "Paper Towels", CategoryID: "cat_home", CategoryName: "Household", Source: categorizer.SourceLLM, Confidence: 0.6},
+	}
+	splits := []*monarch.TransactionSplit{
+		{CategoryID: "cat_groc", Amount: -12.00},
+		{CategoryID: "cat_home", Amount: -18.00},
+	}
+	catNames := map[string]string{"cat_groc": "Groceries", "cat_home": "Household"}
+
+	built := buildSplitReports(splits, "", "", "", -30.00, items, cats, catNames)
+	require.Len(t, built, 2)
+
+	// Verify 0-based ItemIndex is attached to each item across splits.
+	idxByName := make(map[string]int, 2)
+	for _, sp := range built {
+		for _, it := range sp.Items {
+			require.NotNil(t, it.ItemIndex, "buildSplitReports must populate 0-based ItemIndex for %s", it.Name)
+			idxByName[it.Name] = *it.ItemIndex
+		}
+	}
+	assert.Equal(t, map[string]int{"Coffee Beans": 0, "Paper Towels": 1}, idxByName)
+
+	// Verify FormatOrderReport clones non-nil ItemIndex, preserves nil ItemIndex,
+	// and propagates StagedOrderID in JSON wire output.
+	zero := 0
+	rep := FormatOrderReport(OrderReport{
+		OrderID:       "AMZ-100",
+		StagedOrderID: "amazon-refund:RMA-1",
+		Outcome:       OutcomeRefund,
+		Splits: []SplitReport{
+			{
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Amount:       12.00,
+				Items: []ItemReport{
+					{ItemIndex: &zero, Name: "Indexed Zero", Price: 12.00, Quantity: 1},
+					{ItemIndex: nil, Name: "Unindexed Legacy", Price: 5.00, Quantity: 1},
+				},
+			},
+		},
+	}, 0.75, nil)
+
+	assert.Equal(t, "AMZ-100", rep.OrderID)
+	assert.Equal(t, "amazon-refund:RMA-1", rep.StagedOrderID)
+	require.Len(t, rep.Splits, 1)
+	require.Len(t, rep.Splits[0].Items, 2)
+	require.NotNil(t, rep.Splits[0].Items[0].ItemIndex)
+	assert.Equal(t, 0, *rep.Splits[0].Items[0].ItemIndex)
+	assert.Nil(t, rep.Splits[0].Items[1].ItemIndex)
+
+	// Mutating source zero must not mutate formatted pointer.
+	zero = 99
+	assert.Equal(t, 0, *rep.Splits[0].Items[0].ItemIndex)
+
+	rawJSON, err := json.Marshal(rep)
+	require.NoError(t, err)
+	assert.Contains(t, string(rawJSON), `"staged_order_id":"amazon-refund:RMA-1"`)
+	item0JSON, err := json.Marshal(rep.Splits[0].Items[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(item0JSON), `"item_index":0`)
+	item1JSON, err := json.Marshal(rep.Splits[0].Items[1])
+	require.NoError(t, err)
+	assert.NotContains(t, string(item1JSON), `"item_index"`)
+}

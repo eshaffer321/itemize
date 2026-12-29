@@ -16,6 +16,8 @@ export interface ListOrdersParams {
   provider?: string;
   status?: string;
   search?: string;
+  run_id?: number;
+  needs_review?: boolean;
   days_back?: number;
   limit?: number;
   offset?: number;
@@ -36,6 +38,12 @@ export function listOrders(params: ListOrdersParams = {}): Promise<OrderListResp
   }
   if (search) {
     qs.set("search", search);
+  }
+  if (params.run_id !== undefined && params.run_id > 0) {
+    qs.set("run_id", String(params.run_id));
+  }
+  if (params.needs_review !== undefined) {
+    qs.set("needs_review", String(params.needs_review));
   }
   if (params.days_back !== undefined && params.days_back > 0) {
     qs.set("days_back", String(params.days_back));
@@ -96,6 +104,14 @@ export function getStats(daysBack?: number): Promise<StatsResponse> {
 
 export function orderHref(orderId: string): string {
   return `/orders/${encodeURIComponent(orderId)}`;
+}
+
+export function ordersRunHref(runId: number): string {
+  return `/orders?run_id=${encodeURIComponent(String(runId))}`;
+}
+
+export function ordersNeedsReviewHref(): string {
+  return "/orders?needs_review=true";
 }
 
 export function orderStatusClass(status: string): string {

@@ -5,7 +5,11 @@ import { App } from "../../App";
 import { clearStoredToken, getStoredToken, setStoredToken } from "../../api";
 import { navigate } from "../../router";
 import {
+  ErrCodeMonarchAuthFailed,
   ErrCodeNotConfigured,
+  ErrCodeProposalAlreadyApplied,
+  ErrCodeProposalExpired,
+  ErrCodeProposalStale,
   ErrCodeServiceUnavailable,
   ErrCodeUnauthorized,
   type ProvidersResponse,
@@ -364,8 +368,11 @@ function createBaseFetch(overrides?: {
   runs?: (url: URL, init?: RequestInit) => Promise<Response>;
   startSync?: (init?: RequestInit) => Promise<Response>;
   startMultiSync?: (init?: RequestInit) => Promise<Response>;
+  applyProposal?: (jobId: string, init?: RequestInit) => Promise<Response>;
   getJob?: (jobId: string, init?: RequestInit) => Promise<Response>;
   cancelJob?: (jobId: string, init?: RequestInit) => Promise<Response>;
+  categories?: (url: URL, init?: RequestInit) => Promise<Response>;
+  putCache?: (init?: RequestInit) => Promise<Response>;
 }) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = requestPath(input);
@@ -374,6 +381,36 @@ function createBaseFetch(overrides?: {
 
     if (method === "GET" && url.pathname === "/api/providers") {
       return overrides?.providers ? overrides.providers() : jsonResponse(sampleProviders);
+    }
+    if (method === "GET" && url.pathname === "/api/categories") {
+      return overrides?.categories
+        ? overrides.categories(url, init)
+        : jsonResponse({
+            count: 2,
+            categories: [
+              { id: "cat-groceries", name: "Groceries", eligible: true },
+              { id: "cat-home", name: "Home Improvement", eligible: true },
+            ],
+          });
+    }
+    if (method === "PUT" && url.pathname === "/api/cache") {
+      return overrides?.putCache
+        ? overrides.putCache(init)
+        : jsonResponse({
+            entry: {
+              cache_key: "sparkling water",
+              item_name: "Sparkling Water",
+              category_id: "cat-home",
+              category_name: "Home Improvement",
+              source: "user",
+              confidence: 1,
+              needs_review: false,
+              hit_count: 1,
+              created_at: "2026-12-26T12:00:00Z",
+              updated_at: "2026-12-26T12:00:00Z",
+              last_used_at: "2026-12-26T12:00:00Z",
+            },
+          });
     }
     if (method === "GET" && url.pathname === "/api/sync/active") {
       return overrides?.activeJobs ? overrides.activeJobs() : jsonResponse({ jobs: [], count: 0 });
@@ -390,6 +427,26 @@ function createBaseFetch(overrides?: {
       return overrides?.startMultiSync
         ? overrides.startMultiSync(init)
         : jsonResponse({ job_id: "all-job-1", provider: "all", status: "pending" }, 202);
+    }
+    if (
+      method === "POST" &&
+      url.pathname.startsWith("/api/sync/") &&
+      url.pathname.endsWith("/apply")
+    ) {
+      const jobId = decodeURIComponent(url.pathname.slice("/api/sync/".length, -"/apply".length));
+      if (overrides?.applyProposal) {
+        return overrides.applyProposal(jobId, init);
+      }
+      return jsonResponse(
+        {
+          job_id: "apply-1",
+          source_job_id: jobId,
+          provider: "costco",
+          account: "personal",
+          status: "pending",
+        },
+        202,
+      );
     }
     if (method === "GET" && url.pathname.startsWith("/api/sync/")) {
       const jobId = decodeURIComponent(url.pathname.slice("/api/sync/".length));
@@ -2954,5 +3011,860 @@ describe("SyncView", () => {
       expect(document.body.textContent).toContain("API token required");
     });
     expect(getStoredToken()).toBeNull();
+  });
+
+  it("links run history IDs and completed report run IDs to /orders?run_id=", async () => {
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [singleCompletedJob], count: 1 }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('a[href="/orders?run_id=41"]')?.textContent).toBe("#41");
+      expect(document.body.querySelector('a[href="/orders?run_id=40"]')?.textContent).toBe("#40");
+      expect(document.body.querySelector('a[href="/orders?run_id=99"]')?.textContent).toBe(
+        "run #99",
+      );
+      expect(document.body.querySelector('a[href="/orders?needs_review=true"]')?.textContent).toBe(
+        "Review queue",
+      );
+    });
+  });
+
+  it("supports inline dry-run item overrides, save-to-cache, and two-step staged proposal apply with live polling", async () => {
+    let categoriesCalls = 0;
+    let putCacheBody: unknown;
+    let applyBody: unknown;
+    let applyFinished = false;
+
+    const baseResult = singleCompletedJob.result;
+    const baseOrderReport = baseResult?.order_reports[0];
+    if (!baseResult || !baseOrderReport) {
+      throw new Error("missing base fixture");
+    }
+
+    const baseProposal = {
+      status: "ready",
+      proposal_hash: "sha256-deadbeef",
+      staged_at: "2026-12-26T12:00:10Z",
+      expires_at: "2026-12-26T12:30:00Z",
+      applicable_orders: 1,
+    };
+
+    const stagedDryRunJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-staged-1",
+      staged_proposal: baseProposal,
+      result: {
+        ...baseResult,
+        order_reports: [
+          {
+            ...baseOrderReport,
+            splits: [
+              {
+                category_id: "cat-groceries",
+                category_name: "Groceries",
+                amount: 54.5,
+                items: [
+                  {
+                    item_index: 0,
+                    name: "Coffee Beans",
+                    price: 24.5,
+                    quantity: 1,
+                    source: "cache",
+                    cache_source: "user",
+                    confidence: 0.92,
+                    needs_review: false,
+                  },
+                  {
+                    item_index: 1,
+                    name: "Sparkling Water",
+                    price: 30,
+                    quantity: 2,
+                    source: "llm",
+                    confidence_unknown: true,
+                    needs_review: true,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const appliedLiveJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "apply-live-1",
+      source_job_id: "dry-staged-1",
+      dry_run: false,
+      status: "completed",
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [stagedDryRunJob], count: 1 }),
+        categories: async () => {
+          categoriesCalls += 1;
+          return jsonResponse({
+            count: 2,
+            categories: [
+              { id: "cat-groceries", name: "Groceries", eligible: true },
+              { id: "cat-home", name: "Home Improvement", eligible: true },
+            ],
+          });
+        },
+        putCache: async (init) => {
+          putCacheBody = JSON.parse(String(init?.body ?? "{}"));
+          return jsonResponse({
+            entry: {
+              cache_key: "sparkling water",
+              item_name: "Sparkling Water",
+              category_id: "cat-home",
+              category_name: "Home Improvement",
+              source: "user",
+              confidence: 1,
+              needs_review: false,
+              hit_count: 1,
+              created_at: "2026-12-26T12:00:00Z",
+              updated_at: "2026-12-26T12:00:00Z",
+              last_used_at: "2026-12-26T12:00:00Z",
+            },
+          });
+        },
+        applyProposal: async (jobId, init) => {
+          expect(jobId).toBe("dry-staged-1");
+          applyBody = JSON.parse(String(init?.body ?? "{}"));
+          return jsonResponse(
+            {
+              job_id: "apply-live-1",
+              source_job_id: "dry-staged-1",
+              provider: "costco",
+              account: "personal",
+              status: "pending",
+            },
+            202,
+          );
+        },
+        getJob: async (jobId) => {
+          if (jobId === "apply-live-1") {
+            applyFinished = true;
+            return jsonResponse(appliedLiveJob);
+          }
+          if (jobId === "dry-staged-1") {
+            return jsonResponse({
+              ...stagedDryRunJob,
+              staged_proposal: {
+                ...baseProposal,
+                status: applyFinished ? "applied" : "ready",
+                applied_job_id: applyFinished ? "apply-live-1" : undefined,
+                applied_at: applyFinished ? "2026-12-26T12:01:00Z" : undefined,
+              },
+            });
+          }
+          throw new Error(`unexpected jobId: ${jobId}`);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Ready to apply");
+      expect(document.body.textContent).toContain("1 applicable order");
+    });
+    // Eligible categories are lazily fetched only on Edit click, never on mount.
+    expect(categoriesCalls).toBe(0);
+
+    // 1. Edit Sparkling Water -> Save to cache (PUT /api/cache).
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(categoriesCalls).toBe(1);
+      expect(
+        document.body.querySelector<HTMLSelectElement>(
+          'select[aria-label="Override category for Sparkling Water"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Save to cache").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(
+        'Saved user cache override for "Sparkling Water" → Home Improvement.',
+      );
+    });
+    expect(putCacheBody).toEqual({
+      item_name: "Sparkling Water",
+      category_id: "cat-home",
+      category_name: "Home Improvement",
+    });
+
+    // 2. Stage override for apply, reset it, then re-stage it.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Set override").click();
+    flush();
+
+    expect(document.body.textContent).toContain("override → Home Improvement");
+    expect(document.body.textContent).toContain("1 override staged");
+
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Reset override for Sparkling Water"]')
+      ?.click();
+    flush();
+    expect(document.body.textContent).not.toContain("1 override staged");
+
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Set override").click();
+    flush();
+
+    // 3. Two-step confirm-apply flow -> POST /api/sync/dry-staged-1/apply -> polls live job & refreshes dry-run job.
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    expect(document.body.querySelector('[aria-label="Confirm apply"]')?.textContent).toContain(
+      "Apply 1 staged order with 1 category override directly to Monarch Money?",
+    );
+
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(applyBody).toEqual({
+        proposal_hash: "sha256-deadbeef",
+        confirm: true,
+        save_overrides: true,
+        overrides: [
+          {
+            order_id: "ORD-100",
+            provider: "costco",
+            account: "personal",
+            kind: "order",
+            item_name: "Sparkling Water",
+            item_index: 1,
+            category_id: "cat-home",
+            category_name: "Home Improvement",
+          },
+        ],
+      });
+      expect(document.body.textContent).toContain("apply-live-1");
+    });
+
+    // Switch back to the dry-run job tab and verify it refreshed to Applied to Monarch.
+    await vi.waitFor(() => {
+      const dryTab = Array.from(
+        document.body.querySelectorAll<HTMLButtonElement>(
+          '[aria-label="Completed jobs"] [role="tab"]',
+        ),
+      ).find((el) => el.textContent?.includes("dry-run"));
+      expect(dryTab).toBeDefined();
+      dryTab?.click();
+      flush();
+      expect(document.body.textContent).toContain("Applied to Monarch");
+      expect(document.body.textContent).toContain("View live apply report");
+    });
+  });
+
+  it("handles 409 proposal conflict codes, 502 monarch_auth_failed, and 401 on staged apply", async () => {
+    setStoredToken("staged-apply-token");
+    const stagedDryRunJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-err-1",
+      staged_proposal: {
+        status: "ready",
+        proposal_hash: "sha256-err",
+        staged_at: "2026-12-26T12:00:10Z",
+        expires_at: "2026-12-26T12:30:00Z",
+        applicable_orders: 1,
+      },
+    };
+
+    type ApplyErrMode = "expired" | "stale" | "already_applied" | "monarch_502" | "unauth";
+    let allJobsCalls = 0;
+    let mode: ApplyErrMode = "expired";
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => {
+          allJobsCalls += 1;
+          return jsonResponse({ jobs: [stagedDryRunJob], count: 1 });
+        },
+        applyProposal: async () => {
+          switch (mode) {
+            case "expired":
+              return jsonResponse(
+                { code: ErrCodeProposalExpired, message: "proposal TTL elapsed" },
+                409,
+              );
+            case "stale":
+              return jsonResponse(
+                { code: ErrCodeProposalStale, message: "proposal hash mismatch" },
+                409,
+              );
+            case "already_applied":
+              return jsonResponse(
+                { code: ErrCodeProposalAlreadyApplied, message: "already applied by apply-0" },
+                409,
+              );
+            case "monarch_502":
+              return jsonResponse(
+                { code: ErrCodeMonarchAuthFailed, message: "Monarch session expired" },
+                502,
+              );
+            case "unauth":
+              return jsonResponse({ code: ErrCodeUnauthorized, message: "bad token" }, 401);
+          }
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Review & apply to Monarch…");
+    });
+
+    const triggerApply = () => {
+      findButton("Review & apply to Monarch…").click();
+      flush();
+      findButton("Confirm apply to Monarch").click();
+      flush();
+    };
+
+    const cases: Array<{
+      nextMode: ApplyErrMode;
+      expectedText: string;
+      expectsRefresh: boolean;
+    }> = [
+      {
+        nextMode: "expired",
+        expectedText: "Staged dry-run expired: proposal TTL elapsed",
+        expectsRefresh: true,
+      },
+      {
+        nextMode: "stale",
+        expectedText: "Staged dry-run is stale: proposal hash mismatch",
+        expectsRefresh: true,
+      },
+      {
+        nextMode: "already_applied",
+        expectedText: "Proposal already applied: already applied by apply-0",
+        expectsRefresh: true,
+      },
+      {
+        nextMode: "monarch_502",
+        expectedText:
+          "Monarch authentication failed: Monarch session expired. Local API token preserved.",
+        expectsRefresh: false,
+      },
+    ];
+
+    for (const tc of cases) {
+      const callsBefore = allJobsCalls;
+      mode = tc.nextMode;
+      triggerApply();
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+          tc.expectedText,
+        );
+      });
+      if (tc.expectsRefresh) {
+        await vi.waitFor(() => {
+          expect(allJobsCalls).toBeGreaterThan(callsBefore);
+        });
+      }
+      expect(document.body.querySelector('[aria-label="Confirm apply"]')).toBeNull();
+      expect(getStoredToken()).toBe("staged-apply-token");
+    }
+
+    // 401 clears stored token and triggers TokenPrompt.
+    mode = "unauth";
+    triggerApply();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("keeps 409 apply alert visible after status transitions to expired, reflects applying immediately on 202, and disables sibling cache saves while one is in flight", async () => {
+    let proposalStatus: "ready" | "expired" = "ready";
+    let putCount = 0;
+    let resolvePut!: (res: Response) => void;
+    const putDeferred = new Promise<Response>((r) => {
+      resolvePut = r;
+    });
+    let resolveApply!: (res: Response) => void;
+    const applyDeferred = new Promise<Response>((r) => {
+      resolveApply = r;
+    });
+
+    const baseResult = singleCompletedJob.result;
+    const baseOrderReport = baseResult?.order_reports[0];
+    if (!baseResult || !baseOrderReport) {
+      throw new Error("missing base fixture");
+    }
+
+    const makeDryJob = (): SyncJobResponse => ({
+      ...singleCompletedJob,
+      job_id: "dry-race-1",
+      staged_proposal: {
+        status: proposalStatus,
+        proposal_hash: "sha256-race",
+        staged_at: "2026-12-26T12:00:10Z",
+        expires_at: "2026-12-26T12:30:00Z",
+        applicable_orders: 1,
+      },
+      result: baseResult,
+    });
+
+    let applyMode: "expired_transition" | "in_flight_202" = "in_flight_202";
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [makeDryJob()], count: 1 }),
+        putCache: async () => {
+          putCount += 1;
+          return putDeferred;
+        },
+        applyProposal: async () => {
+          if (applyMode === "expired_transition") {
+            proposalStatus = "expired";
+            return jsonResponse(
+              { code: ErrCodeProposalExpired, message: "proposal TTL elapsed" },
+              409,
+            );
+          }
+          return applyDeferred;
+        },
+        getJob: async (jobId) =>
+          jsonResponse({
+            ...singleCompletedJob,
+            job_id: jobId,
+            source_job_id: "dry-race-1",
+            dry_run: false,
+            status: "running",
+          }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Ready to apply");
+    });
+
+    // 1. Open editors for two items and start Save to cache on Item A -> Item B's Save to cache must disable.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Coffee Beans"]')
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      expect(
+        document.body.querySelector<HTMLSelectElement>(
+          'select[aria-label="Override category for Coffee Beans"]',
+        ),
+      ).not.toBeNull();
+    });
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Coffee Beans"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+
+    findButton("Save to cache").click();
+    flush();
+    expect(document.body.textContent).toContain("Saving…");
+
+    // While Item A's PUT is still in flight, open Item B (Sparkling Water) and assert its Save to cache is disabled.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    const siblingSaveBtn = findButton("Save to cache");
+    expect(siblingSaveBtn.disabled).toBe(true);
+    siblingSaveBtn.click();
+    flush();
+    expect(putCount).toBe(1);
+
+    // Resolve Item A's in-flight cache save -> notice appears and Item B's Save to cache re-enables.
+    resolvePut(
+      jsonResponse({
+        entry: {
+          cache_key: "coffee beans",
+          item_name: "Coffee Beans",
+          category_id: "cat-home",
+          category_name: "Home Improvement",
+          source: "user",
+          confidence: 1,
+          needs_review: false,
+          hit_count: 1,
+          created_at: "2026-12-26T12:00:00Z",
+          updated_at: "2026-12-26T12:00:00Z",
+          last_used_at: "2026-12-26T12:00:00Z",
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain(
+        'Saved user cache override for "Coffee Beans" → Home Improvement.',
+      );
+      expect(findButton("Save to cache").disabled).toBe(false);
+    });
+    findButton("Cancel").click();
+    flush();
+
+    // 2. While apply submission is in flight, Edit buttons are disabled; on 202 Accepted, dry-run transitions immediately to Applying.
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    const editBtnWhileApplying = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Edit category for Coffee Beans"]',
+    );
+    expect(editBtnWhileApplying?.disabled).toBe(true);
+
+    resolveApply(
+      jsonResponse(
+        {
+          job_id: "apply-running-1",
+          source_job_id: "dry-race-1",
+          provider: "costco",
+          account: "personal",
+          status: "pending",
+          proposal_hash: "sha256-race",
+        },
+        202,
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Applying staged proposal to Monarch");
+      expect(document.body.textContent).not.toContain("Ready to apply");
+    });
+
+    // 3. Remount and verify 409 transitioning proposal status to expired keeps alert visible.
+    unmount();
+    proposalStatus = "ready";
+    applyMode = "expired_transition";
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Review & apply to Monarch…");
+    });
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Staged proposal is expired.");
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Staged dry-run expired: proposal TTL elapsed",
+      );
+    });
+  });
+
+  it("recovers from dry-run editor category 502 and cache PUT 500 errors, and clears token on 401", async () => {
+    setStoredToken("editor-token-1");
+    let catAttempt = 0;
+    let putAttempt = 0;
+    const baseRes = singleCompletedJob.result;
+    if (!baseRes) {
+      throw new Error("missing base fixture");
+    }
+    const cleanDryJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      result: { ...baseRes, non_order_errors: [] },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [cleanDryJob], count: 1 }),
+        categories: async () => {
+          catAttempt += 1;
+          if (catAttempt === 1) {
+            return jsonResponse(
+              { code: ErrCodeMonarchAuthFailed, message: "Monarch login expired" },
+              502,
+            );
+          }
+          return jsonResponse({
+            count: 2,
+            categories: [
+              { id: "cat-groceries", name: "Groceries", eligible: true },
+              { id: "cat-home", name: "Home Improvement", eligible: true },
+            ],
+          });
+        },
+        putCache: async () => {
+          putAttempt += 1;
+          if (putAttempt === 1) {
+            return jsonResponse({ code: "internal_error", message: "sqlite write failed" }, 500);
+          }
+          if (putAttempt === 2) {
+            return jsonResponse({
+              entry: {
+                cache_key: "sparkling water",
+                item_name: "Sparkling Water",
+                category_id: "cat-home",
+                category_name: "Home Improvement",
+                source: "user",
+                confidence: 1,
+                needs_review: false,
+                hit_count: 1,
+                created_at: "2026-12-26T12:00:00Z",
+                updated_at: "2026-12-26T12:00:00Z",
+                last_used_at: "2026-12-26T12:00:00Z",
+              },
+            });
+          }
+          return jsonResponse({ code: ErrCodeUnauthorized, message: "token rejected" }, 401);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Sparkling Water");
+    });
+
+    // 1. Category load fails with 502 -> token preserved, Retry categories recovers cleanly.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Sparkling Water"]')
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch authentication failed: Monarch login expired. Local API token preserved.",
+      );
+    });
+    expect(getStoredToken()).toBe("editor-token-1");
+
+    findButton("Retry categories").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        document.body.querySelector<HTMLSelectElement>(
+          'select[aria-label="Override category for Sparkling Water"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    // 2. PUT /api/cache fails with 500 -> editor stays open, retry succeeds and unmounts alert.
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Save to cache").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "sqlite write failed",
+      );
+    });
+    expect(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Sparkling Water"]',
+      ),
+    ).not.toBeNull();
+    expect(getStoredToken()).toBe("editor-token-1");
+
+    findButton("Save to cache").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.textContent).toContain(
+        'Saved user cache override for "Sparkling Water" → Home Improvement.',
+      );
+    });
+
+    // 3. Subsequent 401 on PUT /api/cache clears stored token and opens TokenPrompt.
+    document.body
+      .querySelector<HTMLButtonElement>('button[aria-label="Edit category for Coffee Beans"]')
+      ?.click();
+    flush();
+    setInputValue(
+      document.body.querySelector<HTMLSelectElement>(
+        'select[aria-label="Override category for Coffee Beans"]',
+      ) as HTMLSelectElement,
+      "cat-home",
+    );
+    flush();
+    findButton("Save to cache").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("surfaces failed source-proposal refresh after apply completes and recovers via Retry status refresh", async () => {
+    let sourceGetCount = 0;
+    const baseProposal = {
+      status: "ready",
+      proposal_hash: "sha256-src-err",
+      staged_at: "2026-12-26T12:00:10Z",
+      expires_at: "2026-12-26T12:30:00Z",
+      applicable_orders: 1,
+    };
+    const baseRes = singleCompletedJob.result;
+    if (!baseRes) {
+      throw new Error("missing base fixture");
+    }
+    const cleanRes = { ...baseRes, non_order_errors: [] };
+    const dryJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-src-1",
+      staged_proposal: baseProposal,
+      result: cleanRes,
+    };
+    const liveDone: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "apply-src-1",
+      source_job_id: "dry-src-1",
+      dry_run: false,
+      status: "completed",
+      result: cleanRes,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () => jsonResponse({ jobs: [dryJob], count: 1 }),
+        applyProposal: async () =>
+          jsonResponse(
+            {
+              job_id: "apply-src-1",
+              source_job_id: "dry-src-1",
+              provider: "costco",
+              account: "personal",
+              status: "pending",
+              proposal_hash: "sha256-src-err",
+            },
+            202,
+          ),
+        getJob: async (jobId) => {
+          if (jobId === "apply-src-1") {
+            return jsonResponse(liveDone);
+          }
+          if (jobId === "dry-src-1") {
+            sourceGetCount += 1;
+            if (sourceGetCount === 1) {
+              return jsonResponse(
+                { code: "internal_error", message: "temporary backend hiccup" },
+                500,
+              );
+            }
+            return jsonResponse({
+              ...dryJob,
+              staged_proposal: {
+                ...baseProposal,
+                status: "applied",
+                applied_job_id: "apply-src-1",
+                applied_at: "2026-12-26T12:01:00Z",
+              },
+            });
+          }
+          throw new Error(`unexpected jobId: ${jobId}`);
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Review & apply to Monarch…");
+    });
+
+    findButton("Review & apply to Monarch…").click();
+    flush();
+    findButton("Confirm apply to Monarch").click();
+    flush();
+
+    // Wait for live apply job to finish and source refresh attempt #1 to fail.
+    await vi.waitFor(() => {
+      expect(sourceGetCount).toBe(1);
+    });
+
+    // Switch back to the dry-run job tab -> shows Applying + recoverable refresh error alert.
+    const dryTab = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Completed jobs"] [role="tab"]',
+      ),
+    ).find((el) => el.textContent?.includes("dry-run"));
+    expect(dryTab).toBeDefined();
+    dryTab?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not refresh proposal status: temporary backend hiccup",
+      );
+    });
+
+    // Clicking Retry status refresh recovers to Applied to Monarch and unmounts the error alert.
+    findButton("Retry status refresh").click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')).toBeNull();
+      expect(document.body.textContent).toContain("Applied to Monarch");
+    });
   });
 });

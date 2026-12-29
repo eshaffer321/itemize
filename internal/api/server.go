@@ -245,6 +245,15 @@ func WithUIAssets(assets fs.FS) ServerOption {
 	}
 }
 
+// WithOnListening registers a callback invoked once the server's TCP listener
+// has bound and is ready to accept connections, receiving the actual bound
+// host:port address (useful for ephemeral -port 0 and launching a browser).
+func WithOnListening(fn func(boundAddr string)) ServerOption {
+	return func(s *Server) {
+		s.onListening = fn
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -271,6 +280,7 @@ type Server struct {
 	connectDeps     handlers.ConnectDeps
 	connectHandler  *handlers.ConnectHandler
 	uiAssets        fs.FS
+	onListening     func(boundAddr string)
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -409,6 +419,13 @@ func (s *Server) routeExists(r *http.Request) bool {
 	return false
 }
 
+// SameOrigin returns the canonical HTTP origin trusted by the server's
+// same-origin CORS guard for loopback binds, or empty for non-loopback binds
+// (or before an ephemeral port binds).
+func (s *Server) SameOrigin() string {
+	return s.sameOrigin()
+}
+
 // sameOrigin returns the canonical HTTP origin for the server's bound loopback
 // address, or empty when binding non-loopback or before an ephemeral port binds.
 // Unbound loopback aliases (such as [::1] or localhost when bound to 127.0.0.1)
@@ -488,7 +505,7 @@ func (s *Server) setupRoutes() {
 // default per-route deadlines.
 func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	// Orders
-	ordersHandler := handlers.NewOrdersHandler(s.repo)
+	ordersHandler := handlers.NewOrdersHandler(s.repo, s.appConfig)
 	r.Get("/orders", ordersHandler.List)
 	r.Get("/orders/{id}", ordersHandler.Get)
 
@@ -548,6 +565,7 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	// Category cache (always mounted; offline SQLite, returns 503 when repo is nil)
 	cacheHandler := handlers.NewCacheHandler(s.repo, s.appConfig)
 	r.Get("/cache", cacheHandler.List)
+	r.Put("/cache", cacheHandler.Upsert)
 	r.Delete("/cache", cacheHandler.Delete)
 	r.Post("/cache/clear", cacheHandler.Clear)
 	r.Get("/cache/suggest-rules", cacheHandler.SuggestRules)
@@ -612,6 +630,7 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 		r.Get("/sync", syncHandler.ListAllSyncs)
 		r.Get("/sync/active", syncHandler.ListActiveSyncs)
 		r.Get("/sync/{jobId}", syncHandler.GetSyncStatus)
+		r.Post("/sync/{jobId}/apply", syncHandler.ApplySync)
 		r.Delete("/sync/{jobId}", syncHandler.CancelSync)
 	}
 }
@@ -661,6 +680,7 @@ func (s *Server) Start() error {
 		return fmt.Errorf("server error: %w", err)
 	}
 
+	boundAddr := ln.Addr().String()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -668,10 +688,14 @@ func (s *Server) Start() error {
 		return nil
 	}
 	s.httpServer = httpSrv
-	s.boundAddr = ln.Addr().String()
+	s.boundAddr = boundAddr
+	onListening := s.onListening
 	s.mu.Unlock()
 
-	s.logger.Info("starting API server", "addr", addr)
+	s.logger.Info("starting API server", "addr", boundAddr)
+	if onListening != nil {
+		onListening(boundAddr)
+	}
 
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)

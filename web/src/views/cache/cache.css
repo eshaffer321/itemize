@@ -188,3 +188,14 @@
   font-size: 0.82rem;
   word-break: break-word;
 }
+
+.cache-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.cache-edit-select {
+  min-width: 10.5rem;
+}

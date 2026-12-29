@@ -2,8 +2,64 @@ package storage
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
+
+// OrderItemNeedsReview reports whether one stored OrderItem requires human
+// review under threshold, delegating provenance/confidence rules to
+// categorizer.IsLowConfidenceSignals.
+func OrderItemNeedsReview(item OrderItem, recordCategoryID string, threshold float64) bool {
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
+	source := strings.ToLower(strings.TrimSpace(item.Source))
+	cacheSource := strings.ToLower(strings.TrimSpace(item.CacheSource))
+
+	if categorizer.IsLowConfidenceSignals(source, cacheSource, item.Confidence, false, item.NeedsReview || item.Unmapped, threshold) {
+		return true
+	}
+	if source == categorizer.SourceLLM || (source == categorizer.SourceCache && cacheSource == categorizer.SourceLLM) {
+		return strings.TrimSpace(item.CategoryID) == "" &&
+			strings.TrimSpace(recordCategoryID) == "" &&
+			strings.TrimSpace(item.Category) == ""
+	}
+	return false
+}
+
+// RecordNeedsReview reports whether record contains at least one item
+// requiring human review under threshold.
+func RecordNeedsReview(record *ProcessingRecord, threshold float64) bool {
+	if record == nil || len(record.Items) == 0 {
+		return false
+	}
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
+	for _, item := range record.Items {
+		if OrderItemNeedsReview(item, record.CategoryID, threshold) {
+			return true
+		}
+	}
+	return false
+}
+
+// CacheEntryNeedsReview reports whether a category cache entry requires human
+// review under threshold, delegating threshold/confidence checks to categorizer.
+func CacheEntryNeedsReview(entry CategoryCacheEntry, threshold float64) bool {
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
+	source := strings.ToLower(strings.TrimSpace(entry.Source))
+	if source == CacheSourceUser || source == CacheSourceLearned {
+		return false
+	}
+	var conf float64
+	confUnknown := true
+	if entry.Confidence != nil {
+		if c, ok := categorizer.ClampFiniteConfidence(*entry.Confidence); ok {
+			conf = c
+			confUnknown = false
+		}
+	}
+	return categorizer.IsLowConfidenceSignals(categorizer.SourceLLM, "", conf, confUnknown, false, threshold)
+}
 
 // ProcessingRecord includes detailed split information
 type ProcessingRecord struct {

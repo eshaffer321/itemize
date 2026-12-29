@@ -271,3 +271,136 @@ func TestSuggestRules(t *testing.T) {
 		assert.Equal(t, 2, suggestions[1].TotalHits)
 	})
 }
+
+func TestValidateSourceFilter(t *testing.T) {
+	got, err := ValidateSourceFilter("")
+	require.NoError(t, err)
+	assert.Equal(t, "", got)
+
+	for _, tc := range []struct{ in, want string }{
+		{" user ", storage.CacheSourceUser},
+		{"LEARNED", storage.CacheSourceLearned},
+		{"llm", storage.CacheSourceLLM},
+	} {
+		got, err := ValidateSourceFilter(tc.in)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, got)
+	}
+
+	_, err = ValidateSourceFilter("rule")
+	require.ErrorIs(t, err, ErrInvalidParam)
+}
+
+func TestUpsertUserOverride(t *testing.T) {
+	t.Run("rejects nil repo and missing required fields", func(t *testing.T) {
+		_, err := UpsertUserOverride(nil, UpsertUserOverrideInput{
+			ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries",
+		})
+		require.ErrorIs(t, err, ErrNilRepository)
+
+		repo := storage.NewMockRepository()
+		for _, bad := range []UpsertUserOverrideInput{
+			{CategoryID: "cat_groc", CategoryName: "Groceries"},
+			{ItemName: "   ", CacheKey: " ", CategoryID: "cat_groc", CategoryName: "Groceries"},
+			{ItemName: "Milk", CategoryID: " ", CategoryName: "Groceries"},
+			{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: " "},
+		} {
+			_, err := UpsertUserOverride(repo, bad)
+			require.ErrorIs(t, err, ErrInvalidParam)
+		}
+	})
+
+	t.Run("derives normalized cache key from item_name and upgrades llm/learned entries to user", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		low := 0.42
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "kirkland milk",
+			ItemName:     "Kirkland Milk",
+			CategoryID:   "cat_other",
+			CategoryName: "Shopping",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   &low,
+			Model:        "gpt-6-luna",
+		}))
+		_, err := repo.GetCachedCategory("kirkland milk")
+		require.NoError(t, err)
+
+		entry, err := UpsertUserOverride(repo, UpsertUserOverrideInput{
+			ItemName:     "  Kirkland Milk ",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "kirkland milk", entry.CacheKey)
+		assert.Equal(t, "Kirkland Milk", entry.ItemName)
+		assert.Equal(t, "cat_groc", entry.CategoryID)
+		assert.Equal(t, "Groceries", entry.CategoryName)
+		assert.Equal(t, storage.CacheSourceUser, entry.Source)
+		require.NotNil(t, entry.Confidence)
+		assert.InDelta(t, 1.0, *entry.Confidence, 1e-9)
+		assert.Empty(t, entry.Model)
+		assert.Equal(t, 1, entry.HitCount, "existing hit_count should be preserved")
+
+		// Subsequent learned upsert cannot downgrade user override.
+		written, err := repo.UpsertCachedCategoryPreserving(&storage.CategoryCacheEntry{
+			CacheKey:     "kirkland milk",
+			ItemName:     "Kirkland Milk",
+			CategoryID:   "cat_other",
+			CategoryName: "Shopping",
+			Source:       storage.CacheSourceLearned,
+		})
+		require.NoError(t, err)
+		assert.False(t, written)
+	})
+
+	t.Run("preserves existing item_name when updating by cache_key only", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "organic oats",
+			ItemName:     "Organic Oats 32oz",
+			CategoryID:   "cat_old",
+			CategoryName: "Old",
+			Source:       storage.CacheSourceLearned,
+		}))
+
+		entry, err := UpsertUserOverride(repo, UpsertUserOverrideInput{
+			CacheKey:     " ORGANIC OATS ",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "organic oats", entry.CacheKey)
+		assert.Equal(t, "Organic Oats 32oz", entry.ItemName)
+		assert.Equal(t, storage.CacheSourceUser, entry.Source)
+	})
+
+	t.Run("returns lookup error before writing when updating by cache_key only", func(t *testing.T) {
+		peekErr := errors.New("sqlite busy")
+		repo := &failingPeekCacheRepo{
+			Repository: storage.NewMockRepository(),
+			peekErr:    peekErr,
+		}
+		_, err := UpsertUserOverride(repo, UpsertUserOverrideInput{
+			CacheKey:     "organic oats",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+		})
+		require.ErrorIs(t, err, peekErr)
+		assert.False(t, repo.upserted, "must not overwrite display name when lookup fails")
+	})
+}
+
+type failingPeekCacheRepo struct {
+	storage.Repository
+	peekErr  error
+	upserted bool
+}
+
+func (r *failingPeekCacheRepo) PeekCachedCategory(string) (*storage.CategoryCacheEntry, error) {
+	return nil, r.peekErr
+}
+
+func (r *failingPeekCacheRepo) UpsertCachedCategoryPreserving(*storage.CategoryCacheEntry) (bool, error) {
+	r.upserted = true
+	return true, nil
+}

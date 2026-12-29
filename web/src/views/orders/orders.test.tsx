@@ -2159,4 +2159,300 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
       });
     },
   );
+
+  it("hydrates run_id and needs_review from URL, clears run filter, renders review badge, and reacts to navigation", async () => {
+    const requestedUrls: string[] = [];
+    const reviewOrder: OrderResponse = {
+      ...sampleWalmartOrder,
+      order_id: "WM-REV-1",
+      needs_review: true,
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/stats") {
+          return Promise.resolve(jsonResponse(sampleStats));
+        }
+        if (url.startsWith("/api/orders?")) {
+          const qs = new URLSearchParams(url.slice("/api/orders?".length));
+          if (qs.get("run_id") === "42" && qs.get("needs_review") === "true") {
+            return Promise.resolve(
+              jsonResponse({
+                orders: [reviewOrder],
+                total_count: 1,
+                limit: 25,
+                offset: 0,
+              } satisfies OrderListResponse),
+            );
+          }
+          if (qs.get("run_id") === "99") {
+            return Promise.resolve(
+              jsonResponse({
+                orders: [sampleCostcoOrder],
+                total_count: 1,
+                limit: 25,
+                offset: 0,
+              } satisfies OrderListResponse),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders?run_id=42&needs_review=true");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Showing orders from sync run #42");
+      expect(container.textContent).toContain("WM-REV-1");
+      const row = Array.from(container.querySelectorAll("tbody tr")).find((tr) =>
+        tr.textContent?.includes("WM-REV-1"),
+      );
+      const warnBadges = Array.from(row?.querySelectorAll(".badge-warn") ?? []).map((el) =>
+        el.textContent?.trim(),
+      );
+      expect(warnBadges).toContain("Needs review");
+    });
+
+    const reviewBox = container.querySelector("#orders-needs-review") as HTMLInputElement;
+    expect(reviewBox.checked).toBe(true);
+    expect(
+      requestedUrls.some((u) => u.includes("run_id=42") && u.includes("needs_review=true")),
+    ).toBe(true);
+
+    // Changing provider keeps URL synchronized with active filters (not stale initial URL params).
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "costco";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?run_id=42&needs_review=true&provider=costco");
+
+    // Reset provider back before checking Clear run filter URL behavior.
+    providerSelect.value = "";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?run_id=42&needs_review=true");
+    await vi.waitFor(() => {
+      flush();
+      const btn = Array.from(container.querySelectorAll("button")).find(
+        (b) => b.textContent?.trim() === "Clear run filter",
+      );
+      expect(btn?.disabled).toBe(false);
+    });
+
+    // Clear run filter keeps needs_review=true while removing run_id from URL and query.
+    requestedUrls.length = 0;
+    const clearRunBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "Clear run filter",
+    );
+    clearRunBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).not.toContain("Showing orders from sync run");
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+    expect(window.location.search).toBe("?needs_review=true");
+    const afterClearUrl = requestedUrls.find((u) => u.startsWith("/api/orders?"));
+    expect(afterClearUrl).toContain("needs_review=true");
+    expect(afterClearUrl).not.toContain("run_id=");
+
+    // Uncheck Needs review only -> drops needs_review param from both request and URL.
+    requestedUrls.length = 0;
+    reviewBox.checked = false;
+    reviewBox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(
+        requestedUrls.some((u) => u.startsWith("/api/orders?") && !u.includes("needs_review")),
+      ).toBe(true);
+    });
+    expect(window.location.search).toBe("");
+
+    // Re-checking Needs review only writes needs_review=true back to the URL.
+    reviewBox.checked = true;
+    reviewBox.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+    expect(window.location.search).toBe("?needs_review=true");
+
+    // Navigating to another run query while mounted updates filters and refetches.
+    navigate("/orders?run_id=99");
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Showing orders from sync run #99");
+      expect(container.textContent).toContain("COSTCO-2002");
+    });
+  });
+
+  it("supports lazy dry-run inline category override on OrderDetailView with 502 retry and 401 handling", async () => {
+    setStoredToken("detail-override-token");
+    const dryRunDetail: OrderDetailResponse = {
+      ...sampleOrderDetail,
+      status: "dry-run",
+      dry_run: true,
+    };
+    let catCalls = 0;
+    let putCalls = 0;
+    let putPayload: unknown;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(dryRunDetail));
+        }
+        if (method === "GET" && url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (method === "GET" && url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse({ ...sampleSnapshots, revertible: false }));
+        }
+        if (method === "GET" && url === "/api/categories?eligible=true") {
+          catCalls += 1;
+          if (catCalls === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeMonarchAuthFailed, message: "Monarch session expired" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({
+              count: 2,
+              categories: [
+                { id: "cat-tools", name: "Tools", eligible: true },
+                { id: "cat-home", name: "Home Improvement", eligible: true },
+              ],
+            }),
+          );
+        }
+        if (method === "PUT" && url === "/api/cache") {
+          putCalls += 1;
+          putPayload = JSON.parse(String(init?.body ?? "{}"));
+          if (putCalls === 1) {
+            return Promise.resolve(
+              jsonResponse({
+                entry: {
+                  cache_key: "cordless drill bit set",
+                  item_name: "Cordless Drill Bit Set",
+                  category_id: "cat-home",
+                  category_name: "Home Improvement",
+                  source: "user",
+                  confidence: 1,
+                  needs_review: false,
+                  hit_count: 1,
+                  created_at: "2026-12-21T10:00:00Z",
+                  updated_at: "2026-12-21T10:00:00Z",
+                  last_used_at: "2026-12-21T10:00:00Z",
+                },
+              }),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeUnauthorized, message: "invalid token" }, 401),
+          );
+        }
+        throw new Error(`unexpected fetch: ${method} ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Cordless Drill Bit Set");
+    });
+    expect(catCalls).toBe(0);
+
+    // Click Override -> first categories fetch fails with 502, preserving token.
+    container
+      .querySelector<HTMLButtonElement>(
+        'button[aria-label="Override category for Cordless Drill Bit Set"]',
+      )
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch authentication failed: Monarch session expired. Local API token preserved.",
+      );
+    });
+    expect(getStoredToken()).toBe("detail-override-token");
+
+    // Retry categories succeeds and unmounts alert.
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Retry categories")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(
+        container.querySelector<HTMLSelectElement>(
+          'select[aria-label="New category for Cordless Drill Bit Set"]',
+        ),
+      ).not.toBeNull();
+    });
+
+    const catSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="New category for Cordless Drill Bit Set"]',
+    ) as HTMLSelectElement;
+    catSelect.value = "cat-home";
+    catSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Save")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".ok-banner")?.textContent).toContain(
+        'Saved user cache override for "Cordless Drill Bit Set" → Home Improvement.',
+      );
+    });
+    expect(putPayload).toEqual({
+      item_name: "Cordless Drill Bit Set",
+      category_id: "cat-home",
+      category_name: "Home Improvement",
+    });
+
+    // 401 on subsequent override clears token and opens TokenPrompt.
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Override category for LED Bulbs"]')
+      ?.click();
+    flush();
+    const ledSelect = container.querySelector<HTMLSelectElement>(
+      'select[aria-label="New category for LED Bulbs"]',
+    ) as HTMLSelectElement;
+    ledSelect.value = "cat-tools";
+    ledSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent?.trim() === "Save")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#token-prompt-heading")?.textContent).toBe(
+        "API token required",
+      );
+    });
+    expect(getStoredToken()).toBeNull();
+  });
 });

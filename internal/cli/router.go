@@ -207,8 +207,16 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	case "version", "-version", "--version":
 		_, _ = fmt.Fprintln(stdout, r.deps.VersionString())
 		return 0
-	case "serve":
-		flags, err := ParseServeFlags(rest, stderr)
+	case "serve", "ui":
+		var (
+			flags *ServeFlags
+			err   error
+		)
+		if command == "ui" {
+			flags, err = ParseUIFlags(rest, stderr)
+		} else {
+			flags, err = ParseServeFlags(rest, stderr)
+		}
 		if err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return 0
@@ -217,10 +225,10 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		flush := r.deps.InitTelemetry()
 		defer flush()
-		r.deps.CaptureCommand("serve", telemetry.CommandMeta{})
+		r.deps.CaptureCommand(command, telemetry.CommandMeta{})
 		cfg := r.deps.LoadConfig()
 		if err := r.deps.RunServe(cfg, flags); err != nil {
-			r.deps.CaptureError(err, "serve", "serve")
+			r.deps.CaptureError(err, command, command)
 			return errorf(stderr, "Server error: %v", err)
 		}
 		return 0

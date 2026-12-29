@@ -15,12 +15,13 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 func TestOrdersHandler_List(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		handler := handlers.NewOrdersHandler(nil)
+		handler := handlers.NewOrdersHandler(nil, nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 		rec := httptest.NewRecorder()
 
@@ -35,7 +36,7 @@ func TestOrdersHandler_List(t *testing.T) {
 
 	t.Run("returns empty list when no orders", func(t *testing.T) {
 		repo := storage.NewMockRepository()
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 		rec := httptest.NewRecorder()
@@ -79,7 +80,7 @@ func TestOrdersHandler_List(t *testing.T) {
 			ItemCount:   5,
 		})
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 		rec := httptest.NewRecorder()
@@ -109,7 +110,7 @@ func TestOrdersHandler_List(t *testing.T) {
 			Status:   "success",
 		})
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?provider=walmart", nil)
 		rec := httptest.NewRecorder()
@@ -139,7 +140,7 @@ func TestOrdersHandler_List(t *testing.T) {
 			Status:   "failed",
 		})
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?status=failed", nil)
 		rec := httptest.NewRecorder()
@@ -166,7 +167,7 @@ func TestOrdersHandler_List(t *testing.T) {
 			})
 		}
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?limit=3&offset=2", nil)
 		rec := httptest.NewRecorder()
@@ -188,7 +189,7 @@ func TestOrdersHandler_List(t *testing.T) {
 
 func TestOrdersHandler_Get(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		handler := handlers.NewOrdersHandler(nil)
+		handler := handlers.NewOrdersHandler(nil, nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil)
 		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORDER-123"))
 		rec := httptest.NewRecorder()
@@ -203,7 +204,7 @@ func TestOrdersHandler_Get(t *testing.T) {
 	})
 
 	t.Run("returns 400 on malformed percent-encoded order ID", func(t *testing.T) {
-		handler := handlers.NewOrdersHandler(storage.NewMockRepository())
+		handler := handlers.NewOrdersHandler(storage.NewMockRepository(), nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1", nil)
 		req.URL.RawPath = "/api/orders/%ZZ"
 		req = req.WithContext(setChiURLParam(req.Context(), "id", "%ZZ"))
@@ -237,7 +238,7 @@ func TestOrdersHandler_Get(t *testing.T) {
 			},
 		})
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		// Set up chi router context for URL params
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil)
@@ -273,7 +274,7 @@ func TestOrdersHandler_Get(t *testing.T) {
 			MatchConfidence: 1.0,
 		})
 
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-CONF", nil)
 		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORDER-CONF"))
 		rec := httptest.NewRecorder()
@@ -289,7 +290,7 @@ func TestOrdersHandler_Get(t *testing.T) {
 
 	t.Run("returns 404 for non-existent order", func(t *testing.T) {
 		repo := storage.NewMockRepository()
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/NONEXISTENT", nil)
 		req = req.WithContext(setChiURLParam(req.Context(), "id", "NONEXISTENT"))
@@ -317,7 +318,7 @@ func TestOrdersHandler_List_QueryParamHardening(t *testing.T) {
 			OrderTotal: 10.00,
 			Status:     "success",
 		})
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?limit=-5&offset=-5", nil)
 		rec := httptest.NewRecorder()
@@ -336,7 +337,7 @@ func TestOrdersHandler_List_QueryParamHardening(t *testing.T) {
 		repo := storage.NewMockRepository()
 		repo.AddRecord(&storage.ProcessingRecord{OrderID: "LOW", Provider: "walmart", OrderTotal: 10.00})
 		repo.AddRecord(&storage.ProcessingRecord{OrderID: "HIGH", Provider: "walmart", OrderTotal: 99.00})
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?order_by=total&order_desc=garbage", nil)
 		rec := httptest.NewRecorder()
@@ -355,7 +356,7 @@ func TestOrdersHandler_List_QueryParamHardening(t *testing.T) {
 		repo := storage.NewMockRepository()
 		repo.AddRecord(&storage.ProcessingRecord{OrderID: "LOW", Provider: "walmart", OrderTotal: 10.00})
 		repo.AddRecord(&storage.ProcessingRecord{OrderID: "HIGH", Provider: "walmart", OrderTotal: 99.00})
-		handler := handlers.NewOrdersHandler(repo)
+		handler := handlers.NewOrdersHandler(repo, nil)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/orders?order_by=total&order_desc=TRUE", nil)
 		rec := httptest.NewRecorder()
@@ -406,7 +407,7 @@ func TestOrdersHandler_UTCTimestampSerialization(t *testing.T) {
 		Status:    "success",
 	})
 
-	handler := handlers.NewOrdersHandler(repo)
+	handler := handlers.NewOrdersHandler(repo, nil)
 
 	t.Run("Get converts non-UTC ProcessedAt to UTC RFC3339 while keeping OrderDate calendar date", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-MST", nil)
@@ -543,7 +544,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 		mockRepo.AddRecord(rec)
 
 		spy := &ordersSpyRepo{Repository: mockRepo}
-		handler := handlers.NewOrdersHandler(spy)
+		handler := handlers.NewOrdersHandler(spy, nil)
 
 		httpRec := httptest.NewRecorder()
 		handler.List(httpRec, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
@@ -656,7 +657,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 			},
 		}))
 
-		handler := handlers.NewOrdersHandler(mockRepo)
+		handler := handlers.NewOrdersHandler(mockRepo, nil)
 		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-HIST", nil)
 		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-HIST"))
 		httpRec := httptest.NewRecorder()
@@ -692,7 +693,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 			returnNilTxns:     true,
 			returnNilAttempts: true,
 		}
-		handlerEmpty := handlers.NewOrdersHandler(spy)
+		handlerEmpty := handlers.NewOrdersHandler(spy, nil)
 		reqEmpty := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-HIST", nil)
 		reqEmpty = reqEmpty.WithContext(setChiURLParam(reqEmpty.Context(), "id", "ORD-HIST"))
 		recEmpty := httptest.NewRecorder()
@@ -726,7 +727,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 			MultiDeliveryData:    "null",
 		})
 
-		handler := handlers.NewOrdersHandler(mockRepo)
+		handler := handlers.NewOrdersHandler(mockRepo, nil)
 		for _, id := range []string{"ORD-CORRUPT", "ORD-NULL-MD"} {
 			req := httptest.NewRequest(http.MethodGet, "/api/orders/"+id, nil)
 			req = req.WithContext(setChiURLParam(req.Context(), "id", id))
@@ -749,7 +750,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 		t.Run("GetRecord error", func(t *testing.T) {
 			errRepo := storage.NewMockRepository()
 			errRepo.GetRecordErr = errors.New("db unavailable")
-			h := handlers.NewOrdersHandler(errRepo)
+			h := handlers.NewOrdersHandler(errRepo, nil)
 			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
 			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
 			rec := httptest.NewRecorder()
@@ -759,7 +760,7 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 
 		t.Run("GetOrderTransactions error", func(t *testing.T) {
 			spy := &ordersSpyRepo{Repository: baseRepo, getTxnsErr: errors.New("txns query failed")}
-			h := handlers.NewOrdersHandler(spy)
+			h := handlers.NewOrdersHandler(spy, nil)
 			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
 			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
 			rec := httptest.NewRecorder()
@@ -769,12 +770,112 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 
 		t.Run("GetAttemptsByOrderID error", func(t *testing.T) {
 			spy := &ordersSpyRepo{Repository: baseRepo, getAttemptsErr: errors.New("attempts query failed")}
-			h := handlers.NewOrdersHandler(spy)
+			h := handlers.NewOrdersHandler(spy, nil)
 			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
 			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
 			rec := httptest.NewRecorder()
 			h.Get(rec, req)
 			assert.Equal(t, http.StatusInternalServerError, rec.Code)
 		})
+	})
+}
+
+func TestOrdersHandler_List_RunIDAndNeedsReview(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+
+	repo := storage.NewMockRepository()
+	run1, err := repo.StartSyncRun("Costco", 14, true)
+	require.NoError(t, err)
+	run2, err := repo.StartSyncRun("Costco", 14, false)
+	require.NoError(t, err)
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+		RunID:       run1,
+		OrderID:     "ORD-1",
+		Provider:    "costco",
+		OrderDate:   now,
+		ProcessedAt: now,
+		Status:      "dry-run",
+		DryRun:      true,
+		Items: []storage.OrderItem{
+			{Name: "Mystery Item", Source: "llm", Confidence: 0.60, CategoryID: "cat_groc"},
+		},
+	}))
+	require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+		RunID:       run2,
+		OrderID:     "ORD-1",
+		Provider:    "costco",
+		OrderDate:   now,
+		ProcessedAt: now.Add(time.Hour),
+		Status:      "success",
+		DryRun:      false,
+		Items: []storage.OrderItem{
+			{Name: "Mystery Item", Source: "user", Confidence: 1.0, CategoryID: "cat_groc"},
+		},
+	}))
+	require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+		RunID:       run2,
+		OrderID:     "ORD-2",
+		Provider:    "amazon",
+		OrderDate:   now.Add(2 * time.Hour),
+		ProcessedAt: now.Add(2 * time.Hour),
+		Status:      "success",
+		Items: []storage.OrderItem{
+			{Name: "Low Conf Item", Source: "llm", Confidence: 0.40, CategoryID: "cat_home"},
+		},
+	}))
+
+	handler := handlers.NewOrdersHandler(repo, nil)
+
+	t.Run("rejects invalid run_id and needs_review params with 400", func(t *testing.T) {
+		for _, q := range []string{"run_id=0", "run_id=-5", "run_id=abc", "run_id=%ZZ", "needs_review=maybe", "needs_review=%ZZ"} {
+			rec := httptest.NewRecorder()
+			handler.List(rec, httptest.NewRequest(http.MethodGet, "/api/orders?"+q, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, q)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, q)
+		}
+	})
+
+	t.Run("filters historical orders by run_id", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		handler.List(rec, httptest.NewRequest(http.MethodGet, "/api/orders?run_id=1", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 1, resp.TotalCount)
+		require.Len(t, resp.Orders, 1)
+		assert.Equal(t, "ORD-1", resp.Orders[0].OrderID)
+		assert.Equal(t, run1, resp.Orders[0].RunID)
+		assert.Equal(t, "dry-run", resp.Orders[0].Status)
+		assert.True(t, resp.Orders[0].NeedsReview)
+	})
+
+	t.Run("filters orders by needs_review=true and respects configured review_threshold", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		handler.List(rec, httptest.NewRequest(http.MethodGet, "/api/orders?needs_review=true", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 1, resp.TotalCount)
+		require.Len(t, resp.Orders, 1)
+		assert.Equal(t, "ORD-2", resp.Orders[0].OrderID)
+		assert.True(t, resp.Orders[0].NeedsReview)
+
+		// Lower threshold (0.35) clears ORD-2 (0.40 >= 0.35).
+		customHandler := handlers.NewOrdersHandler(repo, &config.Config{
+			Categorizer: config.CategorizerConfig{ReviewThreshold: floatPtr(0.35)},
+		})
+		recCustom := httptest.NewRecorder()
+		customHandler.List(recCustom, httptest.NewRequest(http.MethodGet, "/api/orders?needs_review=true", nil))
+		require.Equal(t, http.StatusOK, recCustom.Code)
+		var respCustom dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(recCustom.Body.Bytes(), &respCustom))
+		assert.Equal(t, 0, respCustom.TotalCount)
+		assert.Empty(t, respCustom.Orders)
 	})
 }

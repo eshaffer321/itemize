@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/signal"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -32,10 +36,11 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
-// ServeFlags holds the CLI flags for the serve command.
+// ServeFlags holds the CLI flags for the serve and ui commands.
 type ServeFlags struct {
 	Host    string
 	Port    int
+	Open    bool
 	Verbose bool
 	// AllowedOrigins is the parsed -allowed-origins list; it applies only when
 	// AllowedOriginsSet (an explicit -allowed-origins="" disables CORS origins).
@@ -50,8 +55,18 @@ type ServeFlags struct {
 
 // ParseServeFlags parses CLI flags for the serve command using an isolated FlagSet.
 func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
+	return parseServeFlags("serve", false, args, errOut)
+}
+
+// ParseUIFlags parses CLI flags for the ui command (same flags as serve, with
+// -open defaulting to true).
+func ParseUIFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
+	return parseServeFlags("ui", true, args, errOut)
+}
+
+func parseServeFlags(cmdName string, defaultOpen bool, args []string, errOut io.Writer) (*ServeFlags, error) {
 	flags := &ServeFlags{}
-	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
 	if errOut == nil {
 		errOut = io.Discard
 	}
@@ -59,6 +74,7 @@ func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 	var allowedOrigins string
 	fs.StringVar(&flags.Host, "host", api.DefaultHost, "Host address to bind to (overrides server.host)")
 	fs.IntVar(&flags.Port, "port", 8080, "Port to listen on (overrides server.port)")
+	fs.BoolVar(&flags.Open, "open", defaultOpen, "Open the local Web UI in the default browser once listening (loopback interactive sessions only)")
 	fs.StringVar(&allowedOrigins, "allowed-origins", "", "Comma-separated CORS origins; replaces defaults, empty disables (overrides ITEMIZE_API_ALLOWED_ORIGINS and server.allowed_origins)")
 	fs.BoolVar(&flags.AllowInsecureRemote, "allow-insecure-remote", false, "Allow a non-loopback -host without ITEMIZE_API_TOKEN (unauthenticated; not recommended)")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
@@ -118,7 +134,10 @@ func resolveServeAPIConfig(cfg *config.Config, flags *ServeFlags) (api.Config, e
 	return apiCfg, nil
 }
 
-const defaultServeShutdownTimeout = 30 * time.Second
+const (
+	defaultServeShutdownTimeout = 30 * time.Second
+	browserOpenTimeout          = 5 * time.Second
+)
 
 type serveDeps struct {
 	openStorage       func(dbPath string) (storage.Repository, error)
@@ -131,6 +150,9 @@ type serveDeps struct {
 	discoverCostco    func() ([]string, bool, error)
 	ownersPath        func() (string, error)
 	providerFactory   func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
+	openBrowser       func(ctx context.Context, targetURL string) error
+	isInteractive     func() bool
+	out               io.Writer
 	shutdownTimeout   time.Duration
 }
 
@@ -156,8 +178,26 @@ func defaultServeDeps() serveDeps {
 		discoverCostco:  connectadapter.DiscoverCostcoState,
 		ownersPath:      config.DefaultOwnersPath,
 		providerFactory: newServeProviderFactory,
+		openBrowser:     oauth.OpenBrowser,
+		isInteractive:   defaultBrowserInteractiveEnv,
+		out:             os.Stdout,
 		shutdownTimeout: defaultServeShutdownTimeout,
 	}
+}
+
+func defaultBrowserInteractiveEnv() bool {
+	if strings.TrimSpace(os.Getenv("CI")) != "" {
+		return false
+	}
+	if !isReaderTerminal(os.Stdin) && !isReaderTerminal(os.Stdout) {
+		return false
+	}
+	if runtime.GOOS == "linux" &&
+		strings.TrimSpace(os.Getenv("DISPLAY")) == "" &&
+		strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+		return false
+	}
+	return true
 }
 
 // RunServe runs the API server.
@@ -306,15 +346,78 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		}))
 	}
 
-	// Create and start server
-	server := api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
-
-	// Log server info
-	if syncService != nil {
-		fmt.Printf("Sync API available at http://%s/api/sync\n", apiCfg.ListenAddr())
-	} else {
-		fmt.Printf("Sync API disabled (client initialization failed)\n")
+	out := deps.out
+	if out == nil {
+		out = os.Stdout
 	}
+	var outMu sync.Mutex
+	printfOut := func(format string, args ...any) {
+		outMu.Lock()
+		_, _ = fmt.Fprintf(out, format, args...)
+		outMu.Unlock()
+	}
+
+	var server *api.Server
+	var browserWG sync.WaitGroup
+	serverOpts = append(serverOpts, api.WithOnListening(func(boundAddr string) {
+		// Use server.SameOrigin() as the single source of truth for loopback UI
+		// URLs so binds like "-host localhost" open http://localhost:<port>,
+		// matching the server's CORS same-origin policy instead of 127.0.0.1.
+		uiURL := ""
+		if server != nil {
+			uiURL = server.SameOrigin()
+		}
+		isLoopbackURL := uiURL != ""
+		displayURL := uiURL
+		if displayURL == "" {
+			displayURL = "http://" + boundAddr
+		}
+		printfOut("Web UI available at %s\n", displayURL)
+		if syncService != nil {
+			printfOut("Sync API available at %s/api/sync\n", displayURL)
+		} else {
+			printfOut("Sync API disabled (client initialization failed)\n")
+		}
+		if !flags.Open {
+			return
+		}
+		if !api.IsLoopbackHost(apiCfg.Host) || !isLoopbackURL {
+			logger.Info("skipping automatic browser launch for non-loopback bind", "addr", boundAddr)
+			printfOut("Skipping automatic browser launch for non-loopback bind; open %s manually\n", displayURL)
+			return
+		}
+		if deps.isInteractive != nil && !deps.isInteractive() {
+			logger.Info("skipping automatic browser launch in non-interactive environment", "url", uiURL)
+			printfOut("Skipping automatic browser launch in non-interactive environment; open %s manually\n", uiURL)
+			return
+		}
+		openBrowser := deps.openBrowser
+		if openBrowser == nil {
+			openBrowser = oauth.OpenBrowser
+		}
+		browserWG.Add(1)
+		go func() {
+			defer browserWG.Done()
+			openCtx, openCancel := context.WithTimeout(ctx, browserOpenTimeout)
+			defer openCancel()
+			if openErr := openBrowser(openCtx, uiURL); openErr != nil {
+				if errors.Is(openErr, oauth.ErrBrowserLaunchUnconfirmed) {
+					logger.Debug("browser launcher stayed running past startup grace period", "url", uiURL)
+					return
+				}
+				if errors.Is(openErr, context.Canceled) {
+					return
+				}
+				logger.Warn("could not open browser automatically", "url", uiURL, "error", openErr)
+				printfOut("Could not open browser automatically (%v); open %s manually\n", openErr, uiURL)
+				return
+			}
+			logger.Info("opened Web UI in browser", "url", uiURL)
+		}()
+	}))
+
+	// Create and start server
+	server = api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
 
 	startErrCh := make(chan error, 1)
 	go func() {
@@ -326,6 +429,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout(deps.shutdownTimeout))
 		defer cancel()
 		srvShutdownErr, syncShutdownErr := drainServe(shutdownCtx, server, syncService, logger)
+		browserWG.Wait()
 		return errors.Join(err, srvShutdownErr, syncShutdownErr)
 	case <-ctx.Done():
 		logger.Info("received shutdown signal")
@@ -336,6 +440,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		srvShutdownErr, syncShutdownErr := drainServe(shutdownCtx, server, syncService, logger)
 
 		startErr := <-startErrCh
+		browserWG.Wait()
 		if shutdownErr := errors.Join(startErr, srvShutdownErr, syncShutdownErr); shutdownErr != nil {
 			return shutdownErr
 		}

@@ -1,7 +1,7 @@
-import { createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Loading, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { formatCurrency, formatTimestamp } from "../../format";
-import { Link } from "../../router";
+import { Link, locationSearch, navigate } from "../../router";
 import type { ItemSearchResponse, OrderListResponse, StatsResponse } from "../../types.generated";
 import {
   getStats,
@@ -59,6 +59,8 @@ interface OrdersFilterState {
   provider: string;
   status: string;
   search: string;
+  run_id?: number;
+  needs_review: boolean;
   days_back: number;
   order_by: OrderSortField;
   order_desc: boolean;
@@ -70,12 +72,49 @@ const DEFAULT_FILTERS: OrdersFilterState = {
   provider: "",
   status: "",
   search: "",
+  run_id: undefined,
+  needs_review: false,
   days_back: 0,
   order_by: "processed_at",
   order_desc: true,
   limit: 25,
   offset: 0,
 };
+
+function parseOrdersInitialSearch(search: string): Partial<OrdersFilterState> {
+  const qs = new URLSearchParams(search);
+  const patch: Partial<OrdersFilterState> = {};
+
+  const rawRunId = qs.get("run_id")?.trim() ?? "";
+  if (/^\d+$/.test(rawRunId)) {
+    const parsed = Number.parseInt(rawRunId, 10);
+    if (Number.isSafeInteger(parsed) && parsed > 0) {
+      patch.run_id = parsed;
+    }
+  }
+
+  const rawNeedsReview = qs.get("needs_review")?.trim().toLowerCase();
+  if (rawNeedsReview === "true" || rawNeedsReview === "1") {
+    patch.needs_review = true;
+  }
+
+  const rawProvider = qs.get("provider")?.trim().toLowerCase() ?? "";
+  if (PROVIDER_OPTIONS.some((opt) => opt.value === rawProvider && opt.value !== "")) {
+    patch.provider = rawProvider;
+  }
+
+  const rawStatus = qs.get("status")?.trim().toLowerCase() ?? "";
+  if (STATUS_OPTIONS.some((opt) => opt.value === rawStatus && opt.value !== "")) {
+    patch.status = rawStatus;
+  }
+
+  const rawSearch = qs.get("search")?.trim() ?? "";
+  if (rawSearch) {
+    patch.search = rawSearch;
+  }
+
+  return patch;
+}
 
 async function fetchStatsSafe(): Promise<StatsLoadResult> {
   try {
@@ -122,12 +161,15 @@ function parseDays(raw: string): number {
 
 export function OrdersView() {
   const statsResult = createMemo(() => fetchStatsSafe());
+  const initialSearch = window.location.search;
+  const initialPatch = parseOrdersInitialSearch(initialSearch);
+  const initialFilters: OrdersFilterState = { ...DEFAULT_FILTERS, ...initialPatch };
 
   const [mode, setMode] = createSignal<ViewMode>("orders");
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
 
-  const [filters, setFilters] = createSignal<OrdersFilterState>({ ...DEFAULT_FILTERS });
-  const [searchDraft, setSearchDraft] = createSignal("");
+  const [filters, setFilters] = createSignal<OrdersFilterState>(initialFilters);
+  const [searchDraft, setSearchDraft] = createSignal(initialFilters.search);
 
   const [ordersData, setOrdersData] = createSignal<OrderListResponse | null>(null);
   const [ordersLoading, setOrdersLoading] = createSignal(false);
@@ -147,11 +189,13 @@ export function OrdersView() {
   } | null>(null);
 
   let disposed = false;
+  let ordersMounted = false;
   let ordersSeq = 0;
   let itemSeq = 0;
   // Track the latest filter snapshot synchronously because Solid 2.0 batches
   // signal writes until flush/microtask.
-  let latestFilters: OrdersFilterState = { ...DEFAULT_FILTERS };
+  let latestFilters: OrdersFilterState = { ...initialFilters };
+  let lastObservedSearch = initialSearch;
 
   // Propagate 401 unauthorized from imperative fetches to App's <Errored>.
   const authGuard = createMemo(() => {
@@ -167,7 +211,18 @@ export function OrdersView() {
     setOrdersLoading(true);
     setOrdersError(null);
     try {
-      const res = await listOrders(snapshot);
+      const res = await listOrders({
+        provider: snapshot.provider,
+        status: snapshot.status,
+        search: snapshot.search,
+        run_id: snapshot.run_id,
+        needs_review: snapshot.needs_review ? true : undefined,
+        days_back: snapshot.days_back,
+        limit: snapshot.limit,
+        offset: snapshot.offset,
+        order_by: snapshot.order_by,
+        order_desc: snapshot.order_desc,
+      });
       if (disposed || seq !== ordersSeq) {
         return;
       }
@@ -189,9 +244,35 @@ export function OrdersView() {
     }
   }
 
+  function syncURLFromFilters(f: OrdersFilterState) {
+    const next = new URLSearchParams();
+    if (f.run_id !== undefined) {
+      next.set("run_id", String(f.run_id));
+    }
+    if (f.needs_review) {
+      next.set("needs_review", "true");
+    }
+    if (f.provider) {
+      next.set("provider", f.provider);
+    }
+    if (f.status) {
+      next.set("status", f.status);
+    }
+    if (f.search) {
+      next.set("search", f.search);
+    }
+    const qs = next.toString();
+    const nextSearch = qs ? `?${qs}` : "";
+    if (nextSearch !== window.location.search) {
+      lastObservedSearch = nextSearch;
+      navigate(qs ? `/orders?${qs}` : "/orders", { replace: true });
+    }
+  }
+
   function applyFilterChange(patch: Partial<OrdersFilterState>) {
     latestFilters = { ...latestFilters, search: searchDraft().trim(), ...patch };
     setFilters(latestFilters);
+    syncURLFromFilters(latestFilters);
     void loadOrders(latestFilters);
   }
 
@@ -237,8 +318,27 @@ export function OrdersView() {
     }
   }
 
+  createEffect(
+    () => locationSearch(),
+    (current) => {
+      if (!ordersMounted) {
+        ordersMounted = true;
+        lastObservedSearch = current;
+        void loadOrders(latestFilters);
+        return;
+      }
+      if (current !== lastObservedSearch) {
+        lastObservedSearch = current;
+        const patch = parseOrdersInitialSearch(current);
+        latestFilters = { ...DEFAULT_FILTERS, ...patch };
+        setSearchDraft(latestFilters.search);
+        setFilters(latestFilters);
+        void loadOrders(latestFilters);
+      }
+    },
+  );
+
   onSettled(() => {
-    void loadOrders(latestFilters);
     return () => {
       disposed = true;
     };
@@ -253,7 +353,19 @@ export function OrdersView() {
     setSearchDraft("");
     latestFilters = { ...DEFAULT_FILTERS };
     setFilters(latestFilters);
+    if (window.location.search) {
+      lastObservedSearch = "";
+      navigate("/orders", { replace: true });
+    }
     void loadOrders(latestFilters);
+  }
+
+  function handleClearRunFilter() {
+    applyFilterChange({ run_id: undefined, offset: 0 });
+  }
+
+  function handleNeedsReviewToggle(checked: boolean) {
+    applyFilterChange({ needs_review: checked, offset: 0 });
   }
 
   function handleItemSubmit(e: SubmitEvent) {
@@ -280,6 +392,8 @@ export function OrdersView() {
       f.provider !== "" ||
       f.status !== "" ||
       f.search !== "" ||
+      f.run_id !== undefined ||
+      f.needs_review ||
       f.days_back !== 0 ||
       f.order_by !== "processed_at" ||
       !f.order_desc
@@ -507,6 +621,16 @@ export function OrdersView() {
               </select>
             </div>
 
+            <label class="orders-checkbox" for="orders-needs-review">
+              <input
+                id="orders-needs-review"
+                type="checkbox"
+                checked={filters().needs_review}
+                onChange={(e) => handleNeedsReviewToggle(e.currentTarget.checked)}
+              />
+              Needs review only
+            </label>
+
             <div class="orders-filter-actions">
               <button type="submit" class="btn-primary" disabled={ordersLoading()}>
                 Apply
@@ -521,6 +645,24 @@ export function OrdersView() {
               </button>
             </div>
           </form>
+
+          <Show when={filters().run_id}>
+            {(runId) => (
+              <div role="status" class="orders-run-banner">
+                <span class="tabular">
+                  Showing orders from sync run <strong>#{runId()}</strong>
+                </span>
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  disabled={ordersLoading()}
+                  onClick={handleClearRunFilter}
+                >
+                  Clear run filter
+                </button>
+              </div>
+            )}
+          </Show>
 
           <Show when={ordersError()}>
             {(err) => (
@@ -616,8 +758,13 @@ export function OrdersView() {
                               </time>
                             </td>
                             <td>
-                              <span class={["badge", orderStatusClass(order.status)]}>
-                                {order.status}
+                              <span class="cell-badges">
+                                <span class={["badge", orderStatusClass(order.status)]}>
+                                  {order.status}
+                                </span>
+                                <Show when={order.needs_review}>
+                                  <span class="badge badge-warn">Needs review</span>
+                                </Show>
                               </span>
                             </td>
                             <td class="num tabular">{formatCurrency(order.order_total)}</td>

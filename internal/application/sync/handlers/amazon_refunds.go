@@ -285,8 +285,14 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group preview failed: %w", err)
 		}
+		memberOrderIDs := make([]string, 0, len(refunds))
+		for _, rf := range refunds {
+			if id := rf.GetID(); id != "" {
+				memberOrderIDs = append(memberOrderIDs, id)
+			}
+		}
 		var skip *ProcessResult
-		groupSplit, groupOutcome, skip, err = h.gate(ctx, h.splitter, groupView, previewTx, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
+		groupSplit, groupOutcome, skip, err = h.gate(ctx, h.splitter, groupView, previewTx, SortedTransactionIDs(candidates...), memberOrderIDs, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
 		if err != nil {
 			return nil, "", err
 		}
