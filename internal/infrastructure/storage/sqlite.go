@@ -1075,10 +1075,18 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 		filters.OrderBy = "processed_at"
 	}
 
-	// Build WHERE clause
+	// Build FROM and WHERE clause. When RunID > 0, query processing_attempts
+	// deduplicated to the latest attempt per order_id in that run so historical
+	// run drill-downs show the exact orders and statuses from that run.
+	tableName := "processing_records"
 	where := "WHERE 1=1"
 	args := []interface{}{}
 
+	if filters.RunID > 0 {
+		tableName = "processing_attempts"
+		where += " AND run_id = ? AND id IN (SELECT MAX(id) FROM processing_attempts WHERE run_id = ? GROUP BY order_id)"
+		args = append(args, filters.RunID, filters.RunID)
+	}
 	if filters.Provider != "" {
 		where += " AND LOWER(provider) = LOWER(?)"
 		args = append(args, filters.Provider)
@@ -1094,6 +1102,46 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	if filters.Search != "" {
 		where += ` AND order_id LIKE ? ESCAPE '\'`
 		args = append(args, "%"+escapeLikePattern(filters.Search)+"%")
+	}
+	if filters.NeedsReview != nil {
+		threshold := NormalizeReviewThreshold(filters.ReviewThreshold)
+		existsClause := `EXISTS (
+			SELECT 1
+			FROM json_each(CASE
+				WHEN json_valid(items_json) THEN
+					CASE WHEN json_type(items_json) = 'array' THEN items_json ELSE '[]' END
+				ELSE '[]'
+			END) AS item
+			WHERE item.type = 'object'
+			  AND (
+				LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'none'
+				OR (
+					(
+						LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'llm'
+						OR (
+							LOWER(COALESCE(json_extract(item.value, '$.source'), '')) = 'cache'
+							AND LOWER(COALESCE(json_extract(item.value, '$.cache_source'), '')) = 'llm'
+						)
+					)
+					AND (
+						COALESCE(json_extract(item.value, '$.needs_review'), 0) != 0
+						OR COALESCE(json_extract(item.value, '$.unmapped'), 0) != 0
+						OR (
+							TRIM(COALESCE(json_extract(item.value, '$.category_id'), '')) = ''
+							AND TRIM(COALESCE(category_id, '')) = ''
+							AND TRIM(COALESCE(json_extract(item.value, '$.category'), '')) = ''
+						)
+						OR COALESCE(json_extract(item.value, '$.confidence'), 0.0) < ?
+					)
+				)
+			  )
+		)`
+		if *filters.NeedsReview {
+			where += " AND " + existsClause
+		} else {
+			where += " AND NOT " + existsClause
+		}
+		args = append(args, threshold)
 	}
 
 	// Validate and set ORDER BY
@@ -1112,7 +1160,7 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	}
 
 	// Get total count
-	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM processing_records %s", where)
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM %s %s", tableName, where)
 	var totalCount int
 	if err := s.db.QueryRow(countQuery, args...).Scan(&totalCount); err != nil {
 		return nil, err
@@ -1121,11 +1169,11 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	// Get paginated results
 	query := fmt.Sprintf(`
 		SELECT %s
-		FROM processing_records
+		FROM %s
 		%s
 		ORDER BY %s %s
 		LIMIT ? OFFSET ?
-	`, processingRecordColumns, where, orderBy, direction)
+	`, processingRecordColumns, tableName, where, orderBy, direction)
 
 	args = append(args, filters.Limit, filters.Offset)
 
@@ -1140,6 +1188,9 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 		record, err := scanProcessingRecord(rows)
 		if err != nil {
 			return nil, err
+		}
+		if filters.RunID > 0 {
+			record.RunID = filters.RunID
 		}
 		orders = append(orders, record)
 	}

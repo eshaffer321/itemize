@@ -87,6 +87,86 @@ func EvaluateConfidence(source string, confidence *float64, threshold float64) C
 	}
 }
 
+// ValidateSourceFilter normalizes and validates an optional cache source filter.
+// Empty input returns ("", nil); valid sources are "user", "learned", and "llm".
+func ValidateSourceFilter(raw string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" {
+		return "", nil
+	}
+	switch clean {
+	case storage.CacheSourceUser, storage.CacheSourceLearned, storage.CacheSourceLLM:
+		return clean, nil
+	default:
+		return "", fmt.Errorf("%w: invalid source parameter %q (expected user, learned, or llm)", ErrInvalidParam, raw)
+	}
+}
+
+// UpsertUserOverrideInput describes a manual user category override to persist
+// into item_category_cache with user provenance.
+type UpsertUserOverrideInput struct {
+	CacheKey     string
+	ItemName     string
+	CategoryID   string
+	CategoryName string
+}
+
+// UpsertUserOverride validates and persists a user-provenance category override
+// via UpsertCachedCategoryPreserving (honoring user > learned > llm precedence)
+// and returns the resulting stored entry.
+func UpsertUserOverride(repo storage.CategoryCacheRepository, in UpsertUserOverrideInput) (*storage.CategoryCacheEntry, error) {
+	if repo == nil {
+		return nil, ErrNilRepository
+	}
+	key := categorizer.NormalizeItemName(in.CacheKey)
+	if key == "" {
+		key = categorizer.NormalizeItemName(in.ItemName)
+	}
+	if key == "" {
+		return nil, fmt.Errorf("%w: item_name or cache_key is required", ErrInvalidParam)
+	}
+	categoryID := strings.TrimSpace(in.CategoryID)
+	if categoryID == "" {
+		return nil, fmt.Errorf("%w: category_id is required", ErrInvalidParam)
+	}
+	categoryName := strings.TrimSpace(in.CategoryName)
+	if categoryName == "" {
+		return nil, fmt.Errorf("%w: category_name is required", ErrInvalidParam)
+	}
+
+	itemName := strings.TrimSpace(in.ItemName)
+	if itemName == "" {
+		if existing, err := repo.PeekCachedCategory(key); err == nil && existing != nil && strings.TrimSpace(existing.ItemName) != "" {
+			itemName = existing.ItemName
+		} else {
+			itemName = key
+		}
+	}
+
+	conf := 1.0
+	entry := &storage.CategoryCacheEntry{
+		CacheKey:     key,
+		ItemName:     itemName,
+		CategoryID:   categoryID,
+		CategoryName: categoryName,
+		Source:       storage.CacheSourceUser,
+		Confidence:   &conf,
+		Model:        "",
+	}
+	if _, err := repo.UpsertCachedCategoryPreserving(entry); err != nil {
+		return nil, fmt.Errorf("upsert user category override: %w", err)
+	}
+
+	stored, err := repo.PeekCachedCategory(key)
+	if err != nil {
+		return nil, fmt.Errorf("read stored category override: %w", err)
+	}
+	if stored != nil {
+		return stored, nil
+	}
+	return entry, nil
+}
+
 // SuggestRulesOptions configures deterministic rule suggestion orchestration.
 type SuggestRulesOptions struct {
 	MinHits       int

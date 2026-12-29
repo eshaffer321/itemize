@@ -25,7 +25,10 @@ type stubCacheHandlerRepo struct {
 	listErr          error
 	listEntries      []storage.CategoryCacheEntry
 	lastFilter       string
+	lastSource       string
+	lastNeedsReview  *bool
 	lastLimit        int
+	upsertErr        error
 	deleteKeyErr     error
 	deletePatternErr error
 	clearErr         error
@@ -33,15 +36,28 @@ type stubCacheHandlerRepo struct {
 }
 
 func (s *stubCacheHandlerRepo) ListCachedCategories(filter string, limit int) ([]storage.CategoryCacheEntry, error) {
-	s.lastFilter = filter
-	s.lastLimit = limit
+	return s.ListCachedCategoriesFiltered(storage.CategoryCacheFilter{Query: filter, Limit: limit})
+}
+
+func (s *stubCacheHandlerRepo) ListCachedCategoriesFiltered(filter storage.CategoryCacheFilter) ([]storage.CategoryCacheEntry, error) {
+	s.lastFilter = filter.Query
+	s.lastSource = filter.Source
+	s.lastNeedsReview = filter.NeedsReview
+	s.lastLimit = filter.Limit
 	if s.listErr != nil {
 		return nil, s.listErr
 	}
 	if s.listEntries != nil {
 		return s.listEntries, nil
 	}
-	return s.Repository.ListCachedCategories(filter, limit)
+	return s.Repository.ListCachedCategoriesFiltered(filter)
+}
+
+func (s *stubCacheHandlerRepo) UpsertCachedCategoryPreserving(entry *storage.CategoryCacheEntry) (bool, error) {
+	if s.upsertErr != nil {
+		return false, s.upsertErr
+	}
+	return s.Repository.UpsertCachedCategoryPreserving(entry)
 }
 
 func (s *stubCacheHandlerRepo) DeleteCachedCategory(cacheKey string) (bool, error) {
@@ -232,6 +248,127 @@ func TestCacheHandler_List(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
 		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
 		assert.NotContains(t, apiErr.Message, "sqlite locked")
+	})
+
+	t.Run("filters by source and needs_review and rejects invalid values with 400", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "user milk", ItemName: "User Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "llm low", ItemName: "LLM Low", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: floatPtr(0.40),
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "llm high", ItemName: "LLM High", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: floatPtr(0.95),
+		}))
+
+		h := NewCacheHandler(repo, nil)
+
+		for _, badQ := range []string{"source=rule", "needs_review=maybe"} {
+			rec := httptest.NewRecorder()
+			h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?"+badQ, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, badQ)
+		}
+
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?source=llm&needs_review=true", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.CacheListResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "llm", resp.Source)
+		require.NotNil(t, resp.NeedsReview)
+		assert.True(t, *resp.NeedsReview)
+		require.Len(t, resp.Entries, 1)
+		assert.Equal(t, "llm low", resp.Entries[0].CacheKey)
+		assert.True(t, resp.Entries[0].NeedsReview)
+	})
+}
+
+func TestCacheHandler_Upsert(t *testing.T) {
+	testenv.Isolate(t)
+
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := NewCacheHandler(nil, nil)
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(`{"item_name":"Milk","category_id":"c1","category_name":"Groceries"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Upsert(rec, req)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("enforces strict JSON validation (415, 400 unknown fields, trailing tokens, missing fields, 413)", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+
+		// Missing Content-Type -> 415
+		rec := httptest.NewRecorder()
+		h.Upsert(rec, httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(`{}`)))
+		assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+
+		badBodies := []string{
+			``,
+			`{"item_name":"Milk","category_id":"c1","category_name":"Groceries","extra":1}`,
+			`{"item_name":"Milk","category_id":"c1","category_name":"Groceries"}{"extra":1}`,
+			`{"category_id":"c1","category_name":"Groceries"}`,
+			`{"item_name":"Milk","category_name":"Groceries"}`,
+			`{"item_name":"Milk","category_id":"c1"}`,
+		}
+		for _, body := range badBodies {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			h.Upsert(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", body)
+		}
+
+		// Oversized body -> 413
+		oversized := `{"item_name":"` + strings.Repeat("a", maxJSONRequestBytes+100) + `","category_id":"c1","category_name":"Groceries"}`
+		recLarge := httptest.NewRecorder()
+		reqLarge := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(oversized))
+		reqLarge.Header.Set("Content-Type", "application/json")
+		h.Upsert(recLarge, reqLarge)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, recLarge.Code)
+	})
+
+	t.Run("persists user override and upgrades existing llm entry", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		low := 0.35
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "kirkland towels", ItemName: "Kirkland Towels", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: &low, Model: "gpt-6-luna",
+		}))
+
+		h := NewCacheHandler(repo, nil)
+		body := `{"item_name":"Kirkland Towels","category_id":"cat_home","category_name":"Household"}`
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Upsert(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.CacheUpsertResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "kirkland towels", resp.Entry.CacheKey)
+		assert.Equal(t, "Kirkland Towels", resp.Entry.ItemName)
+		assert.Equal(t, "cat_home", resp.Entry.CategoryID)
+		assert.Equal(t, "Household", resp.Entry.CategoryName)
+		assert.Equal(t, storage.CacheSourceUser, resp.Entry.Source)
+		require.NotNil(t, resp.Entry.Confidence)
+		assert.InDelta(t, 1.0, *resp.Entry.Confidence, 1e-9)
+		assert.False(t, resp.Entry.NeedsReview)
+		assert.Empty(t, resp.Entry.Model)
+	})
+
+	t.Run("returns 500 on repository write error", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{
+			Repository: storage.NewMockRepository(),
+			upsertErr:  errors.New("disk full"),
+		}
+		h := NewCacheHandler(repo, nil)
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(`{"item_name":"Milk","category_id":"c1","category_name":"Groceries"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Upsert(rec, req)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "disk full")
 	})
 }
 

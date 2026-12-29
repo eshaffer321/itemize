@@ -80,14 +80,17 @@ type OrderRepository interface {
 
 // OrderFilters defines filters for listing orders
 type OrderFilters struct {
-	Provider  string // Filter by provider (empty = all)
-	Status    string // Filter by status (empty = all)
-	Search    string // Search order IDs (partial match)
-	DaysBack  int    // How many days back to look (0 = all time)
-	Limit     int    // Max results (0 = default 50)
-	Offset    int    // Pagination offset
-	OrderBy   string // Sort field: "date", "total", "processed_at" (default: "processed_at")
-	OrderDesc bool   // Sort descending (default: true)
+	Provider        string  // Filter by provider (empty = all)
+	Status          string  // Filter by status (empty = all)
+	Search          string  // Search order IDs (partial match)
+	RunID           int64   // Filter by sync run ID (> 0 queries processing_attempts)
+	NeedsReview     *bool   // Optional filter for orders containing low-confidence/needs-review items
+	ReviewThreshold float64 // Confidence threshold for NeedsReview (<= 0 defaults to 0.75)
+	DaysBack        int     // How many days back to look (0 = all time)
+	Limit           int     // Max results (0 = default 50)
+	Offset          int     // Pagination offset
+	OrderBy         string  // Sort field: "date", "total", "processed_at" (default: "processed_at")
+	OrderDesc       bool    // Sort descending (default: true)
 }
 
 // OrderListResult contains paginated order results
@@ -185,6 +188,15 @@ type LedgerRepository interface {
 	ListLedgers(filters LedgerFilters) (*LedgerListResult, error)
 }
 
+// CategoryCacheFilter defines filter parameters for listing category cache entries.
+type CategoryCacheFilter struct {
+	Query           string  // Case-insensitive substring on item_name, cache_key, or category_name
+	Source          string  // Optional normalized source filter ("user", "learned", "llm")
+	NeedsReview     *bool   // Optional filter for unconfirmed low-confidence/unknown entries
+	ReviewThreshold float64 // Threshold in (0, 1] for NeedsReview (<= 0 defaults to 0.75)
+	Limit           int     // Max results (<= 0 defaults to 200)
+}
+
 // CategoryCacheRepository handles persistent item-to-category cache storage.
 type CategoryCacheRepository interface {
 	// GetCachedCategory returns the cached entry for cacheKey (nil, nil if not found)
@@ -207,6 +219,10 @@ type CategoryCacheRepository interface {
 	// ListCachedCategories lists cached mappings matching an optional case-insensitive
 	// substring filter on item_name, cache_key, or category_name.
 	ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error)
+
+	// ListCachedCategoriesFiltered lists cached mappings matching optional query,
+	// source, and needs_review filters, applying Limit after filtering.
+	ListCachedCategoriesFiltered(filter CategoryCacheFilter) ([]CategoryCacheEntry, error)
 
 	// ListAllCachedCategories returns all cached item-to-category mappings
 	// without a row cap, ordered by last_used_at DESC, cache_key ASC.

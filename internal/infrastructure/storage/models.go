@@ -2,8 +2,82 @@ package storage
 
 import (
 	"encoding/json"
+	"math"
+	"strings"
 	"time"
 )
+
+const defaultReviewThreshold = 0.75
+
+// NormalizeReviewThreshold returns threshold when finite and in (0, 1],
+// otherwise falling back to defaultReviewThreshold (0.75).
+func NormalizeReviewThreshold(threshold float64) float64 {
+	if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 1 {
+		return defaultReviewThreshold
+	}
+	return threshold
+}
+
+// OrderItemNeedsReview reports whether one stored OrderItem requires human
+// review under threshold, mirroring categorizer.IsLowConfidence and
+// recordCategorizations provenance rules.
+func OrderItemNeedsReview(item OrderItem, recordCategoryID string, threshold float64) bool {
+	threshold = NormalizeReviewThreshold(threshold)
+	source := strings.ToLower(strings.TrimSpace(item.Source))
+	cacheSource := strings.ToLower(strings.TrimSpace(item.CacheSource))
+
+	switch source {
+	case "none":
+		return true
+	case "llm":
+		// evaluate below
+	case "cache":
+		if cacheSource != "llm" {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if item.NeedsReview || item.Unmapped {
+		return true
+	}
+	if strings.TrimSpace(item.CategoryID) == "" &&
+		strings.TrimSpace(recordCategoryID) == "" &&
+		strings.TrimSpace(item.Category) == "" {
+		return true
+	}
+	return item.Confidence < threshold
+}
+
+// RecordNeedsReview reports whether record contains at least one item
+// requiring human review under threshold.
+func RecordNeedsReview(record *ProcessingRecord, threshold float64) bool {
+	if record == nil || len(record.Items) == 0 {
+		return false
+	}
+	threshold = NormalizeReviewThreshold(threshold)
+	for _, item := range record.Items {
+		if OrderItemNeedsReview(item, record.CategoryID, threshold) {
+			return true
+		}
+	}
+	return false
+}
+
+// CacheEntryNeedsReview reports whether a category cache entry requires human
+// review under threshold.
+func CacheEntryNeedsReview(entry CategoryCacheEntry, threshold float64) bool {
+	threshold = NormalizeReviewThreshold(threshold)
+	source := strings.ToLower(strings.TrimSpace(entry.Source))
+	if source == CacheSourceUser || source == CacheSourceLearned {
+		return false
+	}
+	if entry.Confidence == nil || math.IsNaN(*entry.Confidence) || math.IsInf(*entry.Confidence, 0) {
+		return true
+	}
+	return *entry.Confidence < threshold
+}
 
 // ProcessingRecord includes detailed split information
 type ProcessingRecord struct {

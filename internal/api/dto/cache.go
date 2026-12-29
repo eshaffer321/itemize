@@ -18,9 +18,24 @@ type CacheEntryResponse struct {
 
 // CacheListResponse is returned by GET /api/cache.
 type CacheListResponse struct {
-	Entries []CacheEntryResponse `json:"entries"`
-	Count   int                  `json:"count"`
-	Query   string               `json:"query,omitempty"`
+	Entries     []CacheEntryResponse `json:"entries"`
+	Count       int                  `json:"count"`
+	Query       string               `json:"query,omitempty"`
+	Source      string               `json:"source,omitempty"`
+	NeedsReview *bool                `json:"needs_review,omitempty"`
+}
+
+// CacheUpsertRequest is the request body for PUT /api/cache.
+type CacheUpsertRequest struct {
+	CacheKey     string `json:"cache_key,omitempty"`
+	ItemName     string `json:"item_name,omitempty"`
+	CategoryID   string `json:"category_id"`
+	CategoryName string `json:"category_name"`
+}
+
+// CacheUpsertResponse is returned by PUT /api/cache.
+type CacheUpsertResponse struct {
+	Entry CacheEntryResponse `json:"entry"`
 }
 
 // CacheDeleteResponse is returned by DELETE /api/cache.

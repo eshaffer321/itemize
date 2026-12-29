@@ -488,7 +488,7 @@ func (s *Server) setupRoutes() {
 // default per-route deadlines.
 func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	// Orders
-	ordersHandler := handlers.NewOrdersHandler(s.repo)
+	ordersHandler := handlers.NewOrdersHandler(s.repo, s.appConfig)
 	r.Get("/orders", ordersHandler.List)
 	r.Get("/orders/{id}", ordersHandler.Get)
 
@@ -548,6 +548,7 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	// Category cache (always mounted; offline SQLite, returns 503 when repo is nil)
 	cacheHandler := handlers.NewCacheHandler(s.repo, s.appConfig)
 	r.Get("/cache", cacheHandler.List)
+	r.Put("/cache", cacheHandler.Upsert)
 	r.Delete("/cache", cacheHandler.Delete)
 	r.Post("/cache/clear", cacheHandler.Clear)
 	r.Get("/cache/suggest-rules", cacheHandler.SuggestRules)

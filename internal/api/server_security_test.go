@@ -260,3 +260,55 @@ func TestServer_ConfigErrorsClassifyAsConfigTelemetry(t *testing.T) {
 	require.ErrorIs(t, invalid, api.ErrInvalidConfig)
 	assert.Equal(t, "config", telemetry.ClassifyErrorKindForProvider(invalid, "serve"))
 }
+
+func TestServer_PutCacheSecurityGuards(t *testing.T) {
+	repo := storage.NewMockRepository()
+	logger := slog.New(slog.DiscardHandler)
+	cfg := api.DefaultConfig()
+	cfg.Port = 8080
+	cfg.BearerToken = testAPIToken
+	srv := api.NewServer(cfg, repo, nil, logger)
+
+	body := `{"item_name":"Kirkland Milk","category_id":"cat_groc","category_name":"Groceries"}`
+
+	t.Run("rejects rebound Host with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", bytes.NewBufferString(body))
+		req.Host = "evil.example:8080"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testAPIToken)
+		assert.Equal(t, http.StatusForbidden, serveRouter(srv, req).Code)
+	})
+
+	t.Run("rejects disallowed cross-site Origin with 403", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testAPIToken)
+		assert.Equal(t, http.StatusForbidden, serveRouter(srv, req).Code)
+	})
+
+	t.Run("rejects missing bearer token with 401", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		req.Header.Set("Content-Type", "application/json")
+		assert.Equal(t, http.StatusUnauthorized, serveRouter(srv, req).Code)
+	})
+
+	t.Run("admits valid same-origin authenticated PUT /api/cache and persists user override", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPut, "/api/cache", bytes.NewBufferString(body))
+		req.Host = "127.0.0.1:8080"
+		req.Header.Set("Origin", "http://127.0.0.1:8080")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testAPIToken)
+		rec := serveRouter(srv, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		stored, err := repo.PeekCachedCategory("kirkland milk")
+		require.NoError(t, err)
+		require.NotNil(t, stored)
+		assert.Equal(t, storage.CacheSourceUser, stored.Source)
+		assert.Equal(t, "cat_groc", stored.CategoryID)
+	})
+}
