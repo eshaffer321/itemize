@@ -418,6 +418,18 @@ describe("ConnectView", () => {
 
     const costcoCard = findCard(container, "Costco");
 
+    // Paste disclosure starts collapsed and opens through its summary control.
+    const disclosure = costcoCard.querySelector<HTMLDetailsElement>(
+      "details.connect-paste-disclosure",
+    );
+    expect(disclosure).not.toBeNull();
+    expect(disclosure?.open).toBe(false);
+    const summary = disclosure?.querySelector("summary");
+    expect(summary).not.toBeNull();
+    summary?.click();
+    flush();
+    expect(disclosure?.open).toBe(true);
+
     // Empty paste fails validation client-side without calling fetch.
     findButton(costcoCard, "Submit paste")?.click();
     flush();

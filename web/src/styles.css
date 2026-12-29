@@ -485,7 +485,7 @@ code {
 
 .readiness-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
   gap: 0.75rem;
   margin: 0;
 }
@@ -679,6 +679,7 @@ code {
   font-size: var(--text-sm);
   color: var(--text-muted);
   max-width: 68ch;
+  overflow-wrap: anywhere;
 }
 
 .check-fix {
@@ -686,6 +687,7 @@ code {
   font-size: var(--text-sm);
   color: var(--text);
   max-width: 68ch;
+  overflow-wrap: anywhere;
 }
 
 .fix-label {
@@ -1253,6 +1255,22 @@ code {
 }
 
 @media (max-width: 640px) {
+  .app-rail {
+    height: auto;
+    min-height: 3.25rem;
+    flex-wrap: wrap;
+    row-gap: 0.4rem;
+    padding: 0.45rem 0.75rem;
+  }
+
+  .app-nav {
+    order: 3;
+    flex: 1 0 100%;
+    width: 100%;
+    padding-top: 0.35rem;
+    border-top: 1px solid var(--border);
+  }
+
   .app-main {
     padding: 1rem 0.85rem 2.5rem;
   }
