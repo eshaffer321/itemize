@@ -1024,9 +1024,14 @@ export function SyncView() {
   const [maxOrders, setMaxOrders] = createSignal(prefill.maxOrders ?? "");
   const [force, setForce] = createSignal(false);
   const [noCache, setNoCache] = createSignal(false);
-  const [advancedOpen, setAdvancedOpen] = createSignal(
-    Boolean(prefill.account || prefill.orderId || prefill.maxOrders),
-  );
+  const initialAdvancedOpen = Boolean(prefill.account || prefill.orderId || prefill.maxOrders);
+  const [advancedOpen, setAdvancedOpen] = createSignal(initialAdvancedOpen);
+  let advancedOpenSnapshot = initialAdvancedOpen;
+
+  function setAdvancedDisclosure(open: boolean) {
+    advancedOpenSnapshot = open;
+    setAdvancedOpen(open);
+  }
 
   const [launching, setLaunching] = createSignal(false);
   const [launchError, setLaunchError] = createSignal<string | null>(null);
@@ -1964,7 +1969,7 @@ export function SyncView() {
 
     const maxOrdersParsed = parseIntField(maxOrders(), 0, 1000, "Max orders");
     if (typeof maxOrdersParsed === "string") {
-      setAdvancedOpen(true);
+      setAdvancedDisclosure(true);
       setValidationError(maxOrdersParsed);
       return;
     }
@@ -1974,7 +1979,7 @@ export function SyncView() {
       const provider = effectiveProvider();
       const trimmedOrderId = orderId().trim();
       if (provider === "walmart" && trimmedOrderId !== "") {
-        setAdvancedOpen(true);
+        setAdvancedDisclosure(true);
         setValidationError("Order ID is not supported for the walmart provider.");
         return;
       }
@@ -2406,8 +2411,8 @@ export function SyncView() {
             open={advancedOpen()}
             onToggle={(e) => {
               const isOpen = e.currentTarget.open;
-              if (isOpen !== advancedOpen()) {
-                setAdvancedOpen(isOpen);
+              if (isOpen !== advancedOpenSnapshot) {
+                setAdvancedDisclosure(isOpen);
               }
             }}
           >

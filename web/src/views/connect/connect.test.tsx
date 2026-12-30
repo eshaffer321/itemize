@@ -3838,7 +3838,7 @@ describe("ConnectView", () => {
 
     // Start OpenRouter OAuth flow -> while start is in flight, API-key submit must be disabled.
     const orCard = findCard(container, "OpenRouter");
-    findButton(orCard, "Connect OpenRouter")?.click();
+    findButton(orCard, "Reconnect OpenRouter")?.click();
     flush();
     expect(findButton(container, "Save & verify key")?.disabled).toBe(true);
 
@@ -3909,7 +3909,7 @@ describe("ConnectView", () => {
 
     // Start OpenRouter OAuth -> Save and Reset to default must disable while OAuth start is busy.
     const orCard = findCard(container, "OpenRouter");
-    findButton(orCard, "Connect OpenRouter")?.click();
+    findButton(orCard, "Reconnect OpenRouter")?.click();
     flush();
     expect(findButton(credRow ?? container, "Save")?.disabled).toBe(true);
     expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(true);

@@ -740,11 +740,10 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                     fallback={<p class="empty-state">No items recorded.</p>}
                   >
                     <ScrollRegion label="Order items table">
-                      <table class="runs-table">
+                      <table class="runs-table order-items-table">
                         <thead>
                           <tr>
                             <th scope="col">Item</th>
-                            <th scope="col">SKU</th>
                             <th scope="col" class="num">
                               Qty
                             </th>
@@ -771,8 +770,12 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                               const isEditing = createMemo(() => editingItemIdx() === idx());
                               return (
                                 <tr>
-                                  <td>{item.name}</td>
-                                  <td class="mono orders-cell-nowrap">{item.sku || "—"}</td>
+                                  <td class="order-item-cell">
+                                    <span class="order-item-name">{item.name}</span>
+                                    <Show when={item.sku}>
+                                      {(sku) => <code class="order-item-sku">{sku()}</code>}
+                                    </Show>
+                                  </td>
                                   <td class="num tabular">{item.quantity}</td>
                                   <td class="num tabular">{formatCurrency(item.unit_price)}</td>
                                   <td class="num tabular">{formatCurrency(item.total_price)}</td>
@@ -1015,7 +1018,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       fallback={<p class="empty-state">No Monarch transaction links recorded.</p>}
                     >
                       <ScrollRegion label="Monarch transactions table">
-                        <table class="runs-table">
+                        <table class="runs-table order-txns-table">
                           <thead>
                             <tr>
                               <th scope="col">Transaction ID</th>
@@ -1032,7 +1035,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                             <For each={o().transactions}>
                               {(txn) => (
                                 <tr>
-                                  <td class="mono orders-cell-nowrap">
+                                  <td class="mono order-txn-id-cell">
                                     {txn.transaction_id}
                                     <Show when={txn.notes}>
                                       {(notes) => <span class="cell-subtext">{notes()}</span>}
@@ -1041,10 +1044,10 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                   <td class="orders-cell-nowrap">{txn.role}</td>
                                   <td class="num tabular">{formatCurrency(txn.amount)}</td>
                                   <td>{txn.category_name || txn.category_id || "—"}</td>
-                                  <td class="tabular orders-cell-nowrap">
+                                  <td class="tabular order-ts-cell">
                                     {txn.observed_at ? formatTimestamp(txn.observed_at) : "—"}
                                   </td>
-                                  <td class="orders-cell-nowrap">
+                                  <td class="order-state-cell">
                                     <Show
                                       when={txn.superseded_at}
                                       fallback={<StatusBadge tone="ok">Active</StatusBadge>}
@@ -1052,7 +1055,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                       {(ts) => (
                                         <>
                                           <StatusBadge tone="muted">Superseded</StatusBadge>
-                                          <span class="cell-subtext tabular nowrap">
+                                          <span class="cell-subtext tabular">
                                             {formatTimestamp(ts())}
                                           </span>
                                         </>
@@ -1165,7 +1168,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                                   <td class="num tabular">
                                                     {charge.charge_sequence}
                                                   </td>
-                                                  <td class="tabular orders-cell-nowrap">
+                                                  <td class="tabular order-ts-cell">
                                                     {charge.charged_at
                                                       ? formatTimestamp(charge.charged_at)
                                                       : "—"}
@@ -1233,7 +1236,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                   <td class="tabular orders-cell-nowrap">
                                     {attempt.run_id ?? "—"}
                                   </td>
-                                  <td class="tabular orders-cell-nowrap">
+                                  <td class="tabular order-ts-cell">
                                     {formatTimestamp(attempt.created_at || attempt.processed_at)}
                                   </td>
                                   <td class="orders-cell-nowrap">

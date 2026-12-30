@@ -2512,5 +2512,14 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     // Undo snapshots render as compact stacked cards inside the right rail (no 8-col table clipping).
     expect(container.querySelectorAll(".undo-snapshot-list .undo-snapshot-item")).toHaveLength(1);
     expect(container.querySelector(".undo-workbench table")).toBeNull();
+
+    // Items table merges SKU cleanly inside the Item cell (no separate SKU column).
+    const itemHeaders = Array.from(container.querySelectorAll(".order-items-table thead th")).map(
+      (th) => th.textContent?.trim(),
+    );
+    expect(itemHeaders).not.toContain("SKU");
+    expect(container.querySelector(".order-item-cell .order-item-sku")?.textContent).toBe(
+      "HD-9988",
+    );
   });
 });

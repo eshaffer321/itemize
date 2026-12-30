@@ -259,14 +259,75 @@
 @media (min-width: 1280px) {
   .order-folio-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.85fr) minmax(20rem, 1fr);
-    gap: 1.5rem;
+    grid-template-columns: minmax(0, 1fr) 20.5rem;
+    gap: 1.25rem;
     align-items: start;
   }
 
   .order-folio-rail {
     position: sticky;
     top: 1.25rem;
+  }
+}
+
+@media (min-width: 1600px) {
+  .order-folio-grid {
+    grid-template-columns: minmax(0, 1fr) 23rem;
+    gap: 1.5rem;
+  }
+}
+
+.order-item-cell {
+  min-width: 11.5rem;
+}
+
+.order-item-name {
+  display: block;
+  font-weight: 560;
+  line-height: 1.35;
+}
+
+.order-item-sku {
+  display: block;
+  margin-top: 0.14rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.order-txn-id-cell {
+  overflow-wrap: anywhere;
+  min-width: 9rem;
+}
+
+.order-ts-cell {
+  min-width: 6.25rem;
+  line-height: 1.35;
+}
+
+.order-state-cell {
+  min-width: 6.5rem;
+}
+
+@media (max-width: 1599.98px) {
+  .order-folio-main .runs-table {
+    font-size: var(--text-xs);
+  }
+
+  .order-folio-main .runs-table th,
+  .order-folio-main .runs-table td {
+    padding: 0.5rem 0.45rem;
+  }
+
+  .order-folio-main .runs-table th:first-child,
+  .order-folio-main .runs-table td:first-child {
+    padding-left: 0.7rem;
+  }
+
+  .order-folio-main .runs-table th:last-child,
+  .order-folio-main .runs-table td:last-child {
+    padding-right: 0.7rem;
   }
 }
 
@@ -728,13 +789,10 @@
 }
 
 @media (max-width: 1359.98px) {
-  .detail-section .runs-table,
   .undo-workbench .runs-table {
     font-size: var(--text-xs);
   }
 
-  .detail-section .runs-table th,
-  .detail-section .runs-table td,
   .undo-workbench .runs-table th,
   .undo-workbench .runs-table td {
     padding: 0.44rem 0.42rem;
