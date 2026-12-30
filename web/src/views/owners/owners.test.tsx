@@ -988,4 +988,55 @@ describe("OwnersView", () => {
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(newToken);
     });
   });
+
+  it("styles per-row Save as quiet secondary when untouched and promotes to primary only when dirty", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/owners") {
+          return Promise.resolve(jsonResponse(sampleOwners));
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+
+    const container = mountOwners();
+    await vi.waitFor(() => {
+      flush();
+      expect(findRow(container, "walmart")).toBeDefined();
+    });
+
+    const walmartRow = mustFindRow(container, "walmart");
+    const costcoRow = mustFindRow(container, "costco");
+    const walmartSave = mustFindButton(walmartRow, "Save");
+    const costcoSave = mustFindButton(costcoRow, "Save");
+
+    // Untouched rows render quiet disabled secondary Save buttons.
+    expect(walmartSave.disabled).toBe(true);
+    expect(walmartSave.classList.contains("btn-secondary")).toBe(true);
+    expect(walmartSave.classList.contains("btn-primary")).toBe(false);
+    expect(costcoSave.disabled).toBe(true);
+    expect(costcoSave.classList.contains("btn-secondary")).toBe(true);
+
+    // Modifying Walmart's select promotes ONLY Walmart's Save to enabled btn-primary.
+    const select = walmartRow.querySelector("select") as HTMLSelectElement;
+    select.value = "Shared";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    expect(walmartSave.disabled).toBe(false);
+    expect(walmartSave.classList.contains("btn-primary")).toBe(true);
+    expect(walmartRow.classList.contains("owner-row-dirty")).toBe(true);
+    expect(costcoSave.disabled).toBe(true);
+    expect(costcoSave.classList.contains("btn-secondary")).toBe(true);
+
+    // Reverting Walmart back to its saved value restores quiet secondary disabled state.
+    select.value = "alex@example.com";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    expect(walmartSave.disabled).toBe(true);
+    expect(walmartSave.classList.contains("btn-secondary")).toBe(true);
+    expect(walmartRow.classList.contains("owner-row-dirty")).toBe(false);
+  });
 });

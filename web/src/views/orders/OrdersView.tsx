@@ -429,10 +429,15 @@ export function OrdersView() {
     <div class="orders-stack">
       {authGuard()}
 
-      <div class="orders-header">
-        <h2>Orders</h2>
-        <span class="meta-label">Browse processed orders, search items, and inspect history</span>
-      </div>
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Ledger</p>
+          <h2>Orders</h2>
+          <p class="page-subtitle">
+            Browse processed orders, search items, and inspect reconciliation history.
+          </p>
+        </div>
+      </header>
 
       <Loading fallback={<LoadingSkeleton compact label="Loading summary…" rows={1} />}>
         <Show when={statsUnavailable()}>
@@ -452,34 +457,34 @@ export function OrdersView() {
         <Show when={statsOk()}>
           {(stats) => (
             <section aria-label="Order summary">
-              <dl class="stats-strip">
-                <div class="stats-strip-item">
+              <dl class="telemetry-strip stats-strip">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>{stats().window_days === 0 ? "All time" : `Last ${stats().window_days}d`}</dt>
                   <dd>{stats().total_processed}</dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Success</dt>
                   <dd>{stats().success_count}</dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Provisional</dt>
                   <dd class={{ "count-warn": stats().provisional_count > 0 }}>
                     {stats().provisional_count}
                   </dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Failed</dt>
                   <dd class={{ "count-fail": stats().failed_count > 0 }}>{stats().failed_count}</dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Reverted</dt>
                   <dd>{stats().reverted_count}</dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Total amount</dt>
                   <dd>{formatCurrency(stats().total_amount)}</dd>
                 </div>
-                <div class="stats-strip-item">
+                <div class="telemetry-cell stats-strip-item">
                   <dt>Total splits</dt>
                   <dd>{stats().total_splits}</dd>
                 </div>
@@ -551,21 +556,21 @@ export function OrdersView() {
             </div>
 
             <div class="field field-grow">
-              <div class="field-label-row">
-                <label for="orders-search">Order ID</label>
-                <kbd class="kbd-hint" title="Press / to focus search">
+              <label for="orders-search">Order ID</label>
+              <div class="search-input-wrap">
+                <input
+                  id="orders-search"
+                  type="search"
+                  class="input"
+                  data-shortcut-search=""
+                  placeholder="Search order ID…"
+                  value={searchDraft()}
+                  onInput={(e) => setSearchDraft(e.currentTarget.value)}
+                />
+                <kbd class="kbd-hint kbd-inline" title="Press / to focus search">
                   /
                 </kbd>
               </div>
-              <input
-                id="orders-search"
-                type="search"
-                class="input"
-                data-shortcut-search=""
-                placeholder="Search order ID…"
-                value={searchDraft()}
-                onInput={(e) => setSearchDraft(e.currentTarget.value)}
-              />
             </div>
 
             <div class="field">
@@ -827,24 +832,24 @@ export function OrdersView() {
         >
           <form class="filter-bar" onSubmit={handleItemSubmit}>
             <div class="field field-grow">
-              <div class="field-label-row">
-                <label for="item-search-input">Item name or SKU</label>
-                <kbd class="kbd-hint" title="Press / to focus search">
+              <label for="item-search-input">Item name or SKU</label>
+              <div class="search-input-wrap">
+                <input
+                  id="item-search-input"
+                  type="search"
+                  class="input"
+                  data-shortcut-search=""
+                  placeholder="e.g. paper towels or SKU…"
+                  value={itemQueryDraft()}
+                  onInput={(e) => {
+                    setItemQueryDraft(e.currentTarget.value);
+                    setItemValidation(null);
+                  }}
+                />
+                <kbd class="kbd-hint kbd-inline" title="Press / to focus search">
                   /
                 </kbd>
               </div>
-              <input
-                id="item-search-input"
-                type="search"
-                class="input"
-                data-shortcut-search=""
-                placeholder="e.g. paper towels or SKU…"
-                value={itemQueryDraft()}
-                onInput={(e) => {
-                  setItemQueryDraft(e.currentTarget.value);
-                  setItemValidation(null);
-                }}
-              />
             </div>
 
             <div class="field">

@@ -877,13 +877,16 @@ export function CacheView() {
     <div class="cache-view">
       {authGuard()}
 
-      <div class="cache-header">
-        <h2>Cache &amp; Rules</h2>
-        <p class="cache-subtitle">
-          Inspect cached categorizations, learn overrides from Monarch, and generate deterministic
-          rules for <code>config.yaml</code>.
-        </p>
-      </div>
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Ledger</p>
+          <h2>Cache &amp; Rules</h2>
+          <p class="page-subtitle">
+            Inspect cached categorizations, learn overrides from Monarch, and generate deterministic
+            rules for <code>config.yaml</code>.
+          </p>
+        </div>
+      </header>
 
       <div class="tabs" role="tablist" aria-label="Cache tools">
         <For each={TABS}>
@@ -918,21 +921,21 @@ export function CacheView() {
           <div class="cache-controls-panel">
             <form class="filter-bar" onSubmit={handleCacheSearch} novalidate>
               <div class="field cache-field-grow">
-                <div class="field-label-row">
-                  <label for="cache-search-input">Search</label>
-                  <kbd class="kbd-hint" title="Press / to focus search">
+                <label for="cache-search-input">Search</label>
+                <div class="search-input-wrap">
+                  <input
+                    id="cache-search-input"
+                    type="search"
+                    class="input"
+                    data-shortcut-search=""
+                    placeholder="Filter by item name or key"
+                    value={searchDraft()}
+                    onInput={(e) => setSearchDraft(e.currentTarget.value)}
+                  />
+                  <kbd class="kbd-hint kbd-inline" title="Press / to focus search">
                     /
                   </kbd>
                 </div>
-                <input
-                  id="cache-search-input"
-                  type="search"
-                  class="input"
-                  data-shortcut-search=""
-                  placeholder="Filter by item name or key"
-                  value={searchDraft()}
-                  onInput={(e) => setSearchDraft(e.currentTarget.value)}
-                />
               </div>
               <div class="field">
                 <label for="cache-source-select">Source</label>
@@ -1203,7 +1206,11 @@ export function CacheView() {
                                   </Show>
                                 </td>
                                 <td>
-                                  <StatusBadge tone={badgeClassToTone(sourceBadgeClass(entry))}>
+                                  <StatusBadge
+                                    tone={badgeClassToTone(sourceBadgeClass(entry))}
+                                    variant="inline"
+                                    class="cache-source-badge"
+                                  >
                                     {entry.source}
                                   </StatusBadge>
                                 </td>
@@ -1217,15 +1224,26 @@ export function CacheView() {
                                 <td>
                                   <Show
                                     when={entry.needs_review}
-                                    fallback={<StatusBadge tone="muted">OK</StatusBadge>}
+                                    fallback={
+                                      <StatusBadge tone="muted" variant="inline">
+                                        OK
+                                      </StatusBadge>
+                                    }
                                   >
-                                    <StatusBadge tone="warn">Needs review</StatusBadge>
+                                    <StatusBadge tone="warn" variant="pill">
+                                      Needs review
+                                    </StatusBadge>
                                   </Show>
                                 </td>
                                 <td class="num tabular">{entry.hit_count}</td>
                                 <td>{entry.model || "—"}</td>
                                 <td class="cache-actions-cell">
-                                  <div class="cache-row-actions">
+                                  <div
+                                    class={[
+                                      "cache-row-actions",
+                                      { "cache-row-actions-editing": isEditing() },
+                                    ]}
+                                  >
                                     <Show
                                       when={isEditing()}
                                       fallback={

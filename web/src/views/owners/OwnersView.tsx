@@ -370,23 +370,26 @@ export function OwnersView() {
     <section class="owners-stack" aria-labelledby="owners-heading">
       {authGuard()}
 
-      <div class="section-head">
-        <div class="owners-header-copy">
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Setup</p>
           <h2 id="owners-heading">Household owners</h2>
-          <span class="meta-label">
+          <p class="page-subtitle">
             Map each retail target to a Monarch household member or Shared ownership.
-          </span>
+          </p>
         </div>
-        <button
-          type="button"
-          class="btn-secondary"
-          disabled={loading()}
-          aria-busy={loading() ? "true" : "false"}
-          onClick={() => void loadOwners()}
-        >
-          {loading() ? "Refreshing…" : "Refresh"}
-        </button>
-      </div>
+        <div class="page-masthead-actions">
+          <button
+            type="button"
+            class="btn-secondary"
+            disabled={loading()}
+            aria-busy={loading() ? "true" : "false"}
+            onClick={() => void loadOwners()}
+          >
+            {loading() ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+      </header>
 
       <Show when={readOnlyMessage()}>
         {(msg) => (
@@ -419,25 +422,22 @@ export function OwnersView() {
       <Show when={data()}>
         {(loaded) => (
           <>
-            <div class="card">
+            <div class="card owners-household-strip">
               <div class="section-head">
-                <div>
+                <div class="owners-household-meta">
                   <strong>{loaded().household.name || "Monarch household"}</strong>
-                  <span class="meta-label">
-                    {" "}
+                  <span class="meta-label tabular">
                     · {loaded().household.members.length}{" "}
                     {loaded().household.members.length === 1 ? "member" : "members"}
                   </span>
                 </div>
                 <div class="household-members">
                   <For each={loaded().household.members}>
-                    {(member) => (
-                      <StatusBadge tone="muted" showIcon={false}>
-                        {member.label}
-                      </StatusBadge>
-                    )}
+                    {(member) => <span class="household-member-chip">{member.label}</span>}
                   </For>
-                  <StatusBadge tone="ok">{loaded().household.shared_value || "Shared"}</StatusBadge>
+                  <StatusBadge tone="ok" variant="inline">
+                    {loaded().household.shared_value || "Shared"}
+                  </StatusBadge>
                 </div>
               </div>
             </div>
@@ -464,13 +464,12 @@ export function OwnersView() {
                         const isReadOnly = () => readOnlyMessage() !== null;
                         const currentMatch = () => matchedOptionValue(row, loaded().household);
                         const draftValue = () => drafts()[row.target] ?? "";
-                        const saveDisabled = () =>
-                          isReadOnly() ||
-                          isBusy() ||
-                          draftValue().trim() === "" ||
-                          (row.status === "ok" && draftValue() === currentMatch());
+                        const isDirty = () =>
+                          draftValue().trim() !== "" &&
+                          (row.status !== "ok" || draftValue() !== currentMatch());
+                        const saveDisabled = () => isReadOnly() || isBusy() || !isDirty();
                         return (
-                          <tr>
+                          <tr class={{ "owner-row-dirty": isDirty() && !isReadOnly() }}>
                             <td>
                               <div class="owner-target-row">
                                 <ProviderMark provider={row.target} size="md" />
@@ -482,7 +481,14 @@ export function OwnersView() {
                             </td>
                             <td>
                               <div class="owner-status-cell">
-                                <StatusBadge tone={badgeClassToTone(badge().cls)}>
+                                <StatusBadge
+                                  tone={badgeClassToTone(badge().cls)}
+                                  variant={
+                                    row.status === "invalid" || row.status === "unset"
+                                      ? "pill"
+                                      : "inline"
+                                  }
+                                >
                                   {badge().label}
                                 </StatusBadge>
                                 <Show when={row.error}>
@@ -520,7 +526,9 @@ export function OwnersView() {
                                 </select>
                                 <button
                                   type="button"
-                                  class="btn-primary"
+                                  class={
+                                    saveDisabled() ? "btn-secondary owner-save-idle" : "btn-primary"
+                                  }
                                   disabled={saveDisabled()}
                                   onClick={() => void handleSave(row)}
                                 >

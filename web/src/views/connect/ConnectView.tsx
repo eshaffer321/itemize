@@ -1864,9 +1864,27 @@ export function ConnectView() {
     void handleSwitchActive(cred.provider, trimmed);
   }
 
+  const showCliOnlySection = createMemo(
+    () =>
+      targetsResult().kind !== "ok" ||
+      providersResult().kind !== "ok" ||
+      cliOnlyProviders().length > 0 ||
+      Boolean(providersRefreshFeedback()),
+  );
+
   return (
     <div class="connect-stack">
       {authGuard()}
+
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Setup</p>
+          <h2>Connect &amp; Credentials</h2>
+          <p class="page-subtitle">
+            Manage Monarch and retailer sessions, AI provider sign-in, and local LLM endpoints.
+          </p>
+        </div>
+      </header>
 
       <Show when={showLoopbackBanner()}>
         <div role="alert" class="error-banner connect-loopback-banner">
@@ -1881,7 +1899,7 @@ export function ConnectView() {
 
       <section class="connect-section" aria-labelledby="connect-retailers-heading">
         <div class="section-head">
-          <h2 id="connect-retailers-heading">Monarch &amp; Retailers</h2>
+          <h3 id="connect-retailers-heading">Monarch &amp; Retailers</h3>
         </div>
 
         <Show when={unavailableMessage(targetsResult())}>
@@ -1935,257 +1953,268 @@ export function ConnectView() {
                 const crossAccountLocked = () =>
                   flowActive() && selectedAcct() !== (flow()?.account ?? "");
 
+                const isConnected = () => Boolean(target.status?.connected);
+
                 return (
                   <article class="card connect-card" aria-labelledby={`connect-${target.name}`}>
-                    <div class="connect-card-head">
-                      <div class="connect-card-title-row">
-                        <ProviderMark provider={target.name} size="lg" />
-                        <h3 id={`connect-${target.name}`} class="connect-card-title">
-                          {target.display_name}
-                        </h3>
-                      </div>
-                      <StatusBadge tone={target.status?.connected ? "ok" : "muted"}>
-                        {target.status?.connected ? "Connected" : "Not connected"}
-                      </StatusBadge>
-                    </div>
-
-                    <Show when={target.status?.connected}>
-                      <div class="connect-meta">
-                        <Show when={target.status?.source}>
-                          {(source) => (
-                            <span class="connect-meta-row">
-                              <span class="connect-meta-key">Source:</span> {source()}
-                            </span>
-                          )}
-                        </Show>
-                        <Show when={target.status?.expires_at}>
-                          {(expiresAt) => (
-                            <span class="connect-meta-row">
-                              <span class="connect-meta-key">Expires:</span>{" "}
-                              <time datetime={expiresAt()}>{formatTimestamp(expiresAt())}</time>
-                            </span>
-                          )}
-                        </Show>
-                        <Show when={target.status?.accounts && target.status.accounts.length > 0}>
-                          <span class="connect-meta-row">
-                            <span class="connect-meta-key">Accounts:</span>{" "}
-                            {target.status?.accounts?.join(", ")}
-                          </span>
-                        </Show>
-                      </div>
-                    </Show>
-
-                    <Show when={target.supports_accounts}>
-                      <div class="field">
-                        <label for={`connect-account-${target.name}`}>Account</label>
-                        <select
-                          id={`connect-account-${target.name}`}
-                          class="select"
-                          disabled={busy() || disconnecting() || flowActive()}
-                          value={accountChoice()}
-                          onChange={(e) => {
-                            const val = e.currentTarget.value;
-                            setConfirmDisconnectKey((cur) => (cur === confirmKey() ? null : cur));
-                            setAccountChoices((prev) => ({ ...prev, [target.name]: val }));
-                          }}
+                    <div class="connect-card-body">
+                      <div class="connect-card-head">
+                        <div class="connect-card-title-row">
+                          <ProviderMark provider={target.name} size="lg" />
+                          <h4 id={`connect-${target.name}`} class="connect-card-title">
+                            {target.display_name}
+                          </h4>
+                        </div>
+                        <StatusBadge
+                          tone={isConnected() ? "ok" : "muted"}
+                          variant={isConnected() ? "inline" : "pill"}
                         >
-                          <option value="">Default account</option>
-                          <For each={knownAccounts()}>
-                            {(acct) => <option value={acct}>{acct}</option>}
-                          </For>
-                          <option value={CUSTOM_ACCOUNT_OPTION}>Other account…</option>
-                        </select>
-                        <Show when={accountChoice() === CUSTOM_ACCOUNT_OPTION}>
-                          <input
-                            type="text"
-                            class="input"
-                            aria-label={`${target.display_name} custom account`}
-                            placeholder="e.g. partner"
-                            autocomplete="off"
+                          {isConnected() ? "Connected" : "Not connected"}
+                        </StatusBadge>
+                      </div>
+
+                      <Show when={isConnected()}>
+                        <div class="connect-meta">
+                          <Show when={target.status?.source}>
+                            {(source) => (
+                              <span class="connect-meta-row">
+                                <span class="connect-meta-key">Source:</span> {source()}
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={target.status?.expires_at}>
+                            {(expiresAt) => (
+                              <span class="connect-meta-row">
+                                <span class="connect-meta-key">Expires:</span>{" "}
+                                <time datetime={expiresAt()}>{formatTimestamp(expiresAt())}</time>
+                              </span>
+                            )}
+                          </Show>
+                          <Show when={target.status?.accounts && target.status.accounts.length > 0}>
+                            <span class="connect-meta-row">
+                              <span class="connect-meta-key">Accounts:</span>{" "}
+                              {target.status?.accounts?.join(", ")}
+                            </span>
+                          </Show>
+                        </div>
+                      </Show>
+
+                      <Show when={target.supports_accounts}>
+                        <div class="field">
+                          <label for={`connect-account-${target.name}`}>Account</label>
+                          <select
+                            id={`connect-account-${target.name}`}
+                            class="select"
                             disabled={busy() || disconnecting() || flowActive()}
-                            value={customAccounts()[target.name] ?? ""}
-                            onInput={(e) => {
+                            value={accountChoice()}
+                            onChange={(e) => {
                               const val = e.currentTarget.value;
-                              setCustomAccounts((prev) => ({ ...prev, [target.name]: val }));
+                              setConfirmDisconnectKey((cur) => (cur === confirmKey() ? null : cur));
+                              setAccountChoices((prev) => ({ ...prev, [target.name]: val }));
                             }}
-                          />
-                        </Show>
-                      </div>
-                    </Show>
-
-                    <div class="connect-actions">
-                      <button
-                        type="button"
-                        class="btn-primary"
-                        disabled={busy() || disconnecting() || flowActive()}
-                        onClick={() => void handleStartConnect(target, "browser")}
-                      >
-                        Connect
-                      </button>
-                      <Show
-                        when={target.status?.connected && confirmDisconnectKey() !== confirmKey()}
-                      >
-                        <button
-                          type="button"
-                          class="btn-secondary"
-                          disabled={busy() || disconnecting() || crossAccountLocked()}
-                          onClick={() => {
-                            const acctCheck = validateSelectedAccount(target);
-                            if (!acctCheck.ok) {
-                              setConnectTargetFeedback(target.name, {
-                                kind: "error",
-                                message: acctCheck.message,
-                              });
-                              return;
-                            }
-                            setConnectTargetFeedback(target.name, undefined);
-                            setConfirmDisconnectKey(confirmKey());
-                          }}
-                        >
-                          Disconnect
-                        </button>
+                          >
+                            <option value="">Default account</option>
+                            <For each={knownAccounts()}>
+                              {(acct) => <option value={acct}>{acct}</option>}
+                            </For>
+                            <option value={CUSTOM_ACCOUNT_OPTION}>Other account…</option>
+                          </select>
+                          <Show when={accountChoice() === CUSTOM_ACCOUNT_OPTION}>
+                            <input
+                              type="text"
+                              class="input"
+                              aria-label={`${target.display_name} custom account`}
+                              placeholder="e.g. partner"
+                              autocomplete="off"
+                              disabled={busy() || disconnecting() || flowActive()}
+                              value={customAccounts()[target.name] ?? ""}
+                              onInput={(e) => {
+                                const val = e.currentTarget.value;
+                                setCustomAccounts((prev) => ({ ...prev, [target.name]: val }));
+                              }}
+                            />
+                          </Show>
+                        </div>
                       </Show>
                     </div>
 
-                    <Show when={confirmDisconnectKey() === confirmKey()}>
-                      <section class="inline-confirm" aria-label="Confirm disconnect">
-                        <span>
-                          Disconnect {target.display_name}
-                          {selectedAcct() ? ` (${selectedAcct()})` : ""}?
-                        </span>
-                        <div class="connect-actions">
+                    <div class="connect-card-footer">
+                      <div class="connect-actions">
+                        <button
+                          type="button"
+                          class={isConnected() ? "btn-secondary" : "btn-primary"}
+                          disabled={busy() || disconnecting() || flowActive()}
+                          onClick={() => void handleStartConnect(target, "browser")}
+                        >
+                          {isConnected() ? "Reconnect" : "Connect"}
+                        </button>
+                        <Show when={isConnected() && confirmDisconnectKey() !== confirmKey()}>
                           <button
                             type="button"
-                            class="btn-danger"
+                            class="btn-ghost-danger"
                             disabled={busy() || disconnecting() || crossAccountLocked()}
-                            onClick={() => void handleDisconnectTarget(target)}
+                            onClick={() => {
+                              const acctCheck = validateSelectedAccount(target);
+                              if (!acctCheck.ok) {
+                                setConnectTargetFeedback(target.name, {
+                                  kind: "error",
+                                  message: acctCheck.message,
+                                });
+                                return;
+                              }
+                              setConnectTargetFeedback(target.name, undefined);
+                              setConfirmDisconnectKey(confirmKey());
+                            }}
                           >
-                            Confirm disconnect
+                            Disconnect
                           </button>
-                          <button
-                            type="button"
-                            class="btn-secondary"
-                            disabled={disconnecting()}
-                            onClick={() => setConfirmDisconnectKey(null)}
-                          >
-                            Keep connected
-                          </button>
-                        </div>
-                      </section>
-                    </Show>
+                        </Show>
+                      </div>
 
-                    <Show when={target.supports_paste}>
-                      <details class="connect-paste-disclosure">
-                        <summary class="connect-paste-summary">
-                          <ChevronRightIcon class="connect-paste-chevron" />
-                          <span>Paste session token / cookies</span>
-                        </summary>
-                        <div class="connect-paste">
-                          <div class="field">
-                            <label for={`connect-paste-${target.name}`}>Paste credentials</label>
-                            <textarea
-                              id={`connect-paste-${target.name}`}
-                              class="textarea"
-                              autocomplete="off"
-                              spellcheck={false}
-                              placeholder="Paste session data or cookie payload"
-                              value={pasteValue()}
-                              onInput={(e) => {
-                                const val = e.currentTarget.value;
-                                setPasteDrafts((prev) => ({ ...prev, [target.name]: val }));
-                              }}
-                            />
-                          </div>
+                      <Show when={confirmDisconnectKey() === confirmKey()}>
+                        <section class="inline-confirm" aria-label="Confirm disconnect">
+                          <span>
+                            Disconnect {target.display_name}
+                            {selectedAcct() ? ` (${selectedAcct()})` : ""}?
+                          </span>
                           <div class="connect-actions">
                             <button
                               type="button"
-                              class="btn-secondary"
-                              disabled={busy() || disconnecting() || flowActive()}
-                              onClick={() => void handleStartConnect(target, "paste")}
+                              class="btn-danger"
+                              disabled={busy() || disconnecting() || crossAccountLocked()}
+                              onClick={() => void handleDisconnectTarget(target)}
                             >
-                              Submit paste
+                              Confirm disconnect
                             </button>
-                            <Show when={pasteValue().length > 0}>
+                            <button
+                              type="button"
+                              class="btn-secondary"
+                              disabled={disconnecting()}
+                              onClick={() => setConfirmDisconnectKey(null)}
+                            >
+                              Keep connected
+                            </button>
+                          </div>
+                        </section>
+                      </Show>
+
+                      <Show when={target.supports_paste}>
+                        <details class="connect-paste-disclosure">
+                          <summary class="connect-paste-summary">
+                            <ChevronRightIcon class="connect-paste-chevron" />
+                            <span>Paste session token / cookies</span>
+                          </summary>
+                          <div class="connect-paste">
+                            <div class="field">
+                              <label for={`connect-paste-${target.name}`}>Paste credentials</label>
+                              <textarea
+                                id={`connect-paste-${target.name}`}
+                                class="textarea"
+                                autocomplete="off"
+                                spellcheck={false}
+                                placeholder="Paste session data or cookie payload"
+                                value={pasteValue()}
+                                onInput={(e) => {
+                                  const val = e.currentTarget.value;
+                                  setPasteDrafts((prev) => ({ ...prev, [target.name]: val }));
+                                }}
+                              />
+                            </div>
+                            <div class="connect-actions">
                               <button
                                 type="button"
                                 class="btn-secondary"
-                                onClick={() => clearPasteDraft(target.name)}
+                                disabled={busy() || disconnecting() || flowActive()}
+                                onClick={() => void handleStartConnect(target, "paste")}
                               >
-                                Clear paste
+                                Submit paste
                               </button>
-                            </Show>
-                          </div>
-                        </div>
-                      </details>
-                    </Show>
-
-                    <Show when={flow()}>
-                      {(f) => (
-                        <div class="connect-flow-box" role="status">
-                          <div class="connect-flow-head">
-                            <StatusBadge tone={badgeClassToTone(flowBadgeClass(f().state))}>
-                              {flowStateLabel(f().state)}
-                            </StatusBadge>
-                            <div class="connect-actions">
-                              <Show when={!isConnectTerminal(f().state) && pollStopped()}>
+                              <Show when={pasteValue().length > 0}>
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={busy() || disconnecting()}
-                                  onClick={() => handleRetryConnectPoll(target.name, f().flow_id)}
+                                  onClick={() => clearPasteDraft(target.name)}
                                 >
-                                  Retry status
-                                </button>
-                                <button
-                                  type="button"
-                                  class="btn-secondary"
-                                  disabled={busy() || disconnecting()}
-                                  onClick={() => handleDismissConnectFlow(target.name)}
-                                >
-                                  Dismiss
-                                </button>
-                              </Show>
-                              <Show when={!isConnectTerminal(f().state)}>
-                                <button
-                                  type="button"
-                                  class="btn-secondary"
-                                  disabled={busy() || disconnecting() || f().state === "committing"}
-                                  onClick={() => void handleCancelConnect(target.name, f().flow_id)}
-                                >
-                                  Cancel
+                                  Clear paste
                                 </button>
                               </Show>
                             </div>
                           </div>
-                          <Show when={target.supports_accounts}>
-                            <p class="meta-label">Account: {f().account || "Default account"}</p>
-                          </Show>
-                          <Show when={f().message}>
-                            {(msg) => <p class="connect-flow-message">{msg()}</p>}
-                          </Show>
-                          <Show when={f().connection?.storage_backend}>
-                            {(backend) => <p class="meta-label">Stored in {backend()}</p>}
-                          </Show>
-                          <Show when={f().connection?.shadow_warning}>
-                            {(warn) => <p class="connect-flow-warning">{warn()}</p>}
-                          </Show>
-                          <Show when={f().error}>
-                            {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
-                          </Show>
-                        </div>
-                      )}
-                    </Show>
+                        </details>
+                      </Show>
 
-                    <Show when={feedback()}>
-                      {(fb) => (
-                        <p
-                          role={fb().kind === "unavailable" ? "status" : "alert"}
-                          class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
-                        >
-                          {fb().message}
-                        </p>
-                      )}
-                    </Show>
+                      <Show when={flow()}>
+                        {(f) => (
+                          <div class="connect-flow-box" role="status">
+                            <div class="connect-flow-head">
+                              <StatusBadge tone={badgeClassToTone(flowBadgeClass(f().state))}>
+                                {flowStateLabel(f().state)}
+                              </StatusBadge>
+                              <div class="connect-actions">
+                                <Show when={!isConnectTerminal(f().state) && pollStopped()}>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={busy() || disconnecting()}
+                                    onClick={() => handleRetryConnectPoll(target.name, f().flow_id)}
+                                  >
+                                    Retry status
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={busy() || disconnecting()}
+                                    onClick={() => handleDismissConnectFlow(target.name)}
+                                  >
+                                    Dismiss
+                                  </button>
+                                </Show>
+                                <Show when={!isConnectTerminal(f().state)}>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={
+                                      busy() || disconnecting() || f().state === "committing"
+                                    }
+                                    onClick={() =>
+                                      void handleCancelConnect(target.name, f().flow_id)
+                                    }
+                                  >
+                                    Cancel
+                                  </button>
+                                </Show>
+                              </div>
+                            </div>
+                            <Show when={target.supports_accounts}>
+                              <p class="meta-label">Account: {f().account || "Default account"}</p>
+                            </Show>
+                            <Show when={f().message}>
+                              {(msg) => <p class="connect-flow-message">{msg()}</p>}
+                            </Show>
+                            <Show when={f().connection?.storage_backend}>
+                              {(backend) => <p class="meta-label">Stored in {backend()}</p>}
+                            </Show>
+                            <Show when={f().connection?.shadow_warning}>
+                              {(warn) => <p class="connect-flow-warning">{warn()}</p>}
+                            </Show>
+                            <Show when={f().error}>
+                              {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
+                            </Show>
+                          </div>
+                        )}
+                      </Show>
+
+                      <Show when={feedback()}>
+                        {(fb) => (
+                          <p
+                            role={fb().kind === "unavailable" ? "status" : "alert"}
+                            class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+                          >
+                            {fb().message}
+                          </p>
+                        )}
+                      </Show>
+                    </div>
                   </article>
                 );
               }}
@@ -2193,78 +2222,77 @@ export function ConnectView() {
           </div>
         </Show>
 
-        <div class="connect-subsection">
-          <h3>
-            {targetsResult().kind === "ok" ? "CLI-only providers" : "Provider status (CLI hints)"}
-          </h3>
-          <Show when={unavailableMessage(providersResult())}>
-            {(msg) => (
-              <p role="status" class="notice-banner">
-                Provider list unavailable: {msg()}
-              </p>
-            )}
-          </Show>
-          <Show when={errorMessage(providersResult())}>
-            {(msg) => (
-              <p role="alert" class="error-banner">
-                Could not load providers: {msg()}
-              </p>
-            )}
-          </Show>
-          <Show when={providersRefreshFeedback()}>
-            {(fb) => (
-              <p
-                role={fb().kind === "unavailable" ? "status" : "alert"}
-                class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
-              >
-                Could not refresh providers: {fb().message}
-              </p>
-            )}
-          </Show>
-          <Show
-            when={providersResult().kind !== "ok" || cliOnlyProviders().length > 0}
-            fallback={<p class="empty-state">No additional CLI-only providers.</p>}
-          >
-            <div class="connect-grid">
-              <For each={cliOnlyProviders()}>
-                {(provider) => (
-                  <article class="card connect-card">
-                    <div class="connect-card-head">
-                      <div class="connect-card-title-row">
-                        <ProviderMark provider={provider.provider} size="md" />
-                        <h4 class="connect-card-title">{provider.display_name}</h4>
+        <Show when={showCliOnlySection()}>
+          <div class="connect-subsection">
+            <h4>
+              {targetsResult().kind === "ok" ? "CLI-only providers" : "Provider status (CLI hints)"}
+            </h4>
+            <Show when={unavailableMessage(providersResult())}>
+              {(msg) => (
+                <p role="status" class="notice-banner">
+                  Provider list unavailable: {msg()}
+                </p>
+              )}
+            </Show>
+            <Show when={errorMessage(providersResult())}>
+              {(msg) => (
+                <p role="alert" class="error-banner">
+                  Could not load providers: {msg()}
+                </p>
+              )}
+            </Show>
+            <Show when={providersRefreshFeedback()}>
+              {(fb) => (
+                <p
+                  role={fb().kind === "unavailable" ? "status" : "alert"}
+                  class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+                >
+                  Could not refresh providers: {fb().message}
+                </p>
+              )}
+            </Show>
+            <Show when={cliOnlyProviders().length > 0}>
+              <div class="connect-grid">
+                <For each={cliOnlyProviders()}>
+                  {(provider) => (
+                    <article class="card connect-card">
+                      <div class="connect-card-head">
+                        <div class="connect-card-title-row">
+                          <ProviderMark provider={provider.provider} size="md" />
+                          <h4 class="connect-card-title">{provider.display_name}</h4>
+                        </div>
+                        <div class="connect-badges">
+                          <StatusBadge
+                            tone={badgeClassToTone(providerStatusBadgeClass(provider.status))}
+                          >
+                            {provider.status}
+                          </StatusBadge>
+                          <StatusBadge tone="muted">CLI only</StatusBadge>
+                        </div>
                       </div>
-                      <div class="connect-badges">
-                        <StatusBadge
-                          tone={badgeClassToTone(providerStatusBadgeClass(provider.status))}
-                        >
-                          {provider.status}
-                        </StatusBadge>
-                        <StatusBadge tone="muted">CLI only</StatusBadge>
-                      </div>
-                    </div>
-                    <Show when={provider.detail}>
-                      {(detail) => <p class="meta-label">{detail()}</p>}
-                    </Show>
-                    <Show when={provider.fix_hint}>
-                      {(hint) => (
-                        <p class="connect-hint">
-                          <span class="fix-label">CLI setup:</span>{" "}
-                          <code class="connect-code">{hint()}</code>
-                        </p>
-                      )}
-                    </Show>
-                  </article>
-                )}
-              </For>
-            </div>
-          </Show>
-        </div>
+                      <Show when={provider.detail}>
+                        {(detail) => <p class="meta-label">{detail()}</p>}
+                      </Show>
+                      <Show when={provider.fix_hint}>
+                        {(hint) => (
+                          <p class="connect-hint">
+                            <span class="fix-label">CLI setup:</span>{" "}
+                            <code class="connect-code">{hint()}</code>
+                          </p>
+                        )}
+                      </Show>
+                    </article>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </div>
+        </Show>
       </section>
 
       <section class="connect-section" aria-labelledby="connect-ai-heading">
         <div class="section-head">
-          <h2 id="connect-ai-heading">AI Categorizer</h2>
+          <h3 id="connect-ai-heading">AI Categorizer</h3>
         </div>
 
         <Show when={unavailableMessage(authStatusResult())}>
@@ -2377,120 +2405,129 @@ export function ConnectView() {
                         const disconnecting = () => Boolean(disconnectBusy()[`cred:${provider}`]);
                         const feedback = () => authFeedback()[provider];
 
+                        const isHealthyConnected = () => Boolean(saved() && !saved()?.expired);
+
                         return (
                           <article class="card connect-card">
-                            <div class="connect-card-head">
-                              <h4 class="connect-card-title">{providerLabel(provider)}</h4>
-                              <StatusBadge
-                                tone={saved() ? (saved()?.expired ? "fail" : "ok") : "muted"}
-                              >
-                                {saved()
-                                  ? saved()?.expired
-                                    ? "Expired"
-                                    : "Connected"
-                                  : "Not connected"}
-                              </StatusBadge>
-                            </div>
-
-                            <div class="connect-actions">
-                              <button
-                                type="button"
-                                class="btn-primary"
-                                disabled={busy() || disconnecting() || flowActive()}
-                                onClick={() => void handleStartAuth(provider)}
-                              >
-                                Connect {providerLabel(provider)}
-                              </button>
-                            </div>
-
-                            <Show when={flow()}>
-                              {(f) => (
-                                <div class="connect-flow-box" role="status">
-                                  <div class="connect-flow-head">
-                                    <StatusBadge
-                                      tone={badgeClassToTone(flowBadgeClass(f().status))}
-                                    >
-                                      {flowStateLabel(f().status)}
-                                    </StatusBadge>
-                                    <div class="connect-actions">
-                                      <Show when={!isAuthTerminal(f().status) && pollStopped()}>
-                                        <button
-                                          type="button"
-                                          class="btn-secondary"
-                                          disabled={busy() || disconnecting()}
-                                          onClick={() => handleRetryAuthPoll(provider, f().flow_id)}
-                                        >
-                                          Retry status
-                                        </button>
-                                        <button
-                                          type="button"
-                                          class="btn-secondary"
-                                          disabled={busy() || disconnecting()}
-                                          onClick={() => handleDismissAuthFlow(provider)}
-                                        >
-                                          Dismiss
-                                        </button>
-                                      </Show>
-                                      <Show when={!isAuthTerminal(f().status)}>
-                                        <button
-                                          type="button"
-                                          class="btn-secondary"
-                                          disabled={busy() || disconnecting()}
-                                          onClick={() =>
-                                            void handleCancelAuth(provider, f().flow_id)
-                                          }
-                                        >
-                                          Cancel
-                                        </button>
-                                      </Show>
-                                    </div>
-                                  </div>
-                                  <Show when={!isAuthTerminal(f().status) ? safeAuthUrl() : null}>
-                                    {(url) => (
-                                      <a
-                                        href={url()}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        class="btn-secondary connect-auth-link"
-                                      >
-                                        Open authorization page
-                                      </a>
-                                    )}
-                                  </Show>
-                                  <Show when={hasUnsafeAuthUrl() && !isAuthTerminal(f().status)}>
-                                    <p role="alert" class="connect-flow-error">
-                                      Refused unsafe authorization URL (must use https:).
-                                    </p>
-                                  </Show>
-                                  <Show when={f().expires_at}>
-                                    {(expiresAt) => (
-                                      <p class="meta-label">
-                                        Expires{" "}
-                                        <time datetime={expiresAt()}>
-                                          {formatTimestamp(expiresAt())}
-                                        </time>
-                                      </p>
-                                    )}
-                                  </Show>
-                                  <Show when={f().error}>
-                                    {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
-                                  </Show>
-                                </div>
-                              )}
-                            </Show>
-
-                            <Show when={feedback()}>
-                              {(fb) => (
-                                <p
-                                  role={fb().kind === "unavailable" ? "status" : "alert"}
-                                  class={
-                                    fb().kind === "unavailable" ? "notice-banner" : "error-banner"
-                                  }
+                            <div class="connect-card-body">
+                              <div class="connect-card-head">
+                                <h4 class="connect-card-title">{providerLabel(provider)}</h4>
+                                <StatusBadge
+                                  tone={saved() ? (saved()?.expired ? "fail" : "ok") : "muted"}
+                                  variant={isHealthyConnected() ? "inline" : "pill"}
                                 >
-                                  {fb().message}
-                                </p>
-                              )}
-                            </Show>
+                                  {saved()
+                                    ? saved()?.expired
+                                      ? "Expired"
+                                      : "Connected"
+                                    : "Not connected"}
+                                </StatusBadge>
+                              </div>
+                            </div>
+
+                            <div class="connect-card-footer">
+                              <div class="connect-actions">
+                                <button
+                                  type="button"
+                                  class={isHealthyConnected() ? "btn-secondary" : "btn-primary"}
+                                  disabled={busy() || disconnecting() || flowActive()}
+                                  onClick={() => void handleStartAuth(provider)}
+                                >
+                                  {saved() ? "Reconnect" : "Connect"} {providerLabel(provider)}
+                                </button>
+                              </div>
+
+                              <Show when={flow()}>
+                                {(f) => (
+                                  <div class="connect-flow-box" role="status">
+                                    <div class="connect-flow-head">
+                                      <StatusBadge
+                                        tone={badgeClassToTone(flowBadgeClass(f().status))}
+                                      >
+                                        {flowStateLabel(f().status)}
+                                      </StatusBadge>
+                                      <div class="connect-actions">
+                                        <Show when={!isAuthTerminal(f().status) && pollStopped()}>
+                                          <button
+                                            type="button"
+                                            class="btn-secondary"
+                                            disabled={busy() || disconnecting()}
+                                            onClick={() =>
+                                              handleRetryAuthPoll(provider, f().flow_id)
+                                            }
+                                          >
+                                            Retry status
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="btn-secondary"
+                                            disabled={busy() || disconnecting()}
+                                            onClick={() => handleDismissAuthFlow(provider)}
+                                          >
+                                            Dismiss
+                                          </button>
+                                        </Show>
+                                        <Show when={!isAuthTerminal(f().status)}>
+                                          <button
+                                            type="button"
+                                            class="btn-secondary"
+                                            disabled={busy() || disconnecting()}
+                                            onClick={() =>
+                                              void handleCancelAuth(provider, f().flow_id)
+                                            }
+                                          >
+                                            Cancel
+                                          </button>
+                                        </Show>
+                                      </div>
+                                    </div>
+                                    <Show when={!isAuthTerminal(f().status) ? safeAuthUrl() : null}>
+                                      {(url) => (
+                                        <a
+                                          href={url()}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          class="btn-secondary connect-auth-link"
+                                        >
+                                          Open authorization page
+                                        </a>
+                                      )}
+                                    </Show>
+                                    <Show when={hasUnsafeAuthUrl() && !isAuthTerminal(f().status)}>
+                                      <p role="alert" class="connect-flow-error">
+                                        Refused unsafe authorization URL (must use https:).
+                                      </p>
+                                    </Show>
+                                    <Show when={f().expires_at}>
+                                      {(expiresAt) => (
+                                        <p class="meta-label">
+                                          Expires{" "}
+                                          <time datetime={expiresAt()}>
+                                            {formatTimestamp(expiresAt())}
+                                          </time>
+                                        </p>
+                                      )}
+                                    </Show>
+                                    <Show when={f().error}>
+                                      {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
+                                    </Show>
+                                  </div>
+                                )}
+                              </Show>
+
+                              <Show when={feedback()}>
+                                {(fb) => (
+                                  <p
+                                    role={fb().kind === "unavailable" ? "status" : "alert"}
+                                    class={
+                                      fb().kind === "unavailable" ? "notice-banner" : "error-banner"
+                                    }
+                                  >
+                                    {fb().message}
+                                  </p>
+                                )}
+                              </Show>
+                            </div>
                           </article>
                         );
                       }}

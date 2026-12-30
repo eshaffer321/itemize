@@ -2455,4 +2455,62 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     });
     expect(getStoredToken()).toBeNull();
   });
+
+  it("renders tabbed Audit Trail (Monarch transactions, Payment ledgers, Attempts) with keyboard navigation and stacked Undo snapshots", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#audit-tab-txns")).not.toBeNull();
+      expect(container.querySelector(".undo-snapshot-list")).not.toBeNull();
+    });
+
+    const txnsTab = container.querySelector<HTMLButtonElement>("#audit-tab-txns");
+    const ledgersTab = container.querySelector<HTMLButtonElement>("#audit-tab-ledgers");
+    const attemptsTab = container.querySelector<HTMLButtonElement>("#audit-tab-attempts");
+    const txnsPanel = container.querySelector<HTMLElement>("#audit-panel-txns");
+    const ledgersPanel = container.querySelector<HTMLElement>("#audit-panel-ledgers");
+    const attemptsPanel = container.querySelector<HTMLElement>("#audit-panel-attempts");
+
+    // Initially Monarch transactions tab is active; ledgers and attempts panels are hidden.
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(txnsPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.hidden).toBe(true);
+    expect(attemptsPanel?.hidden).toBe(true);
+
+    // Click Payment ledgers tab -> reveals ledgers panel, hides transactions panel.
+    ledgersTab?.click();
+    flush();
+    expect(ledgersTab?.getAttribute("aria-selected")).toBe("true");
+    expect(txnsPanel?.hidden).toBe(true);
+    expect(ledgersPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.textContent).toContain("Visa •••• 4242");
+
+    // ArrowRight moves to Attempts tab.
+    ledgersTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flush();
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(attemptsPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.hidden).toBe(true);
+    expect(attemptsPanel?.textContent).toContain("temporary timeout");
+
+    // Undo snapshots render as compact stacked cards inside the right rail (no 8-col table clipping).
+    expect(container.querySelectorAll(".undo-snapshot-list .undo-snapshot-item")).toHaveLength(1);
+    expect(container.querySelector(".undo-workbench table")).toBeNull();
+  });
 });

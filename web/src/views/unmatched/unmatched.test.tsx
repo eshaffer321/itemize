@@ -319,10 +319,10 @@ describe("UnmatchedView", () => {
       expect(container.textContent).toContain("Expected $21.49");
     });
 
-    // Verify all 5 summary pills.
+    // Verify all 5 summary queue bar segments.
     const pillPairs = Array.from(container.querySelectorAll(".unmatched-pill")).map((pill) => [
-      pill.querySelector("dt")?.textContent,
-      pill.querySelector("dd")?.textContent,
+      pill.querySelector(".unmatched-seg-label")?.textContent,
+      pill.querySelector(".unmatched-seg-value")?.textContent,
     ]);
     expect(pillPairs).toEqual([
       ["Open", "2"],
@@ -1906,5 +1906,47 @@ describe("UnmatchedView", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("filters unmatched queue when clicking hairline segmented queue bar items", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        return Promise.resolve(jsonResponse(sampleOpenResponse));
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Unmatched Orders");
+    });
+
+    const segments = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".unmatched-summary .unmatched-pill"),
+    );
+    expect(segments).toHaveLength(5);
+    expect(segments[0]?.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "Stale >5d" requests stale=true and marks Stale active.
+    segments[2]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(requestedUrls).toContain("/api/unmatched?stale=true");
+      expect(segments[2]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[0]?.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    // Clicking "Dismissed" requests state=dismissed.
+    segments[3]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(requestedUrls).toContain("/api/unmatched?state=dismissed");
+      expect(segments[3]?.getAttribute("aria-pressed")).toBe("true");
+    });
   });
 });

@@ -514,26 +514,63 @@ export function UnmatchedView() {
     }
   }
 
+  function handleQueueSegment(segment: "open" | "pending" | "stale" | "dismissed" | "resolved") {
+    if (submitting()) {
+      return;
+    }
+    const committed = committedFilters();
+    invalidateOpenForms();
+    let next: FilterSnapshot;
+    switch (segment) {
+      case "stale":
+        next = { state: "open", provider: committed.provider, stale: true, all: false };
+        break;
+      case "dismissed":
+        next = { state: "dismissed", provider: committed.provider, stale: false, all: false };
+        break;
+      case "resolved":
+        next = { state: "resolved", provider: committed.provider, stale: false, all: false };
+        break;
+      default:
+        next = { state: "open", provider: committed.provider, stale: false, all: false };
+        break;
+    }
+    setControlFilters(next);
+    void fetchFiltered(next);
+  }
+
+  const activeSegment = createMemo<"open" | "stale" | "dismissed" | "resolved" | "all">(() => {
+    const f = controlFilters();
+    if (f.all) {
+      return "all";
+    }
+    if (f.state === "dismissed" || f.state === "resolved") {
+      return f.state;
+    }
+    return f.stale ? "stale" : "open";
+  });
+
   const bulkDisabled = () => mutationBlocked() || Boolean(unavailableMessage());
 
   return (
     <div class="unmatched-stack">
       {authGuard()}
 
-      <div class="unmatched-header">
-        <div class="unmatched-header-title">
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Reconcile</p>
           <h2>Unmatched Orders</h2>
           <Show when={loadedData()}>
             {(data) => (
-              <span class="meta-label tabular">
-                {data().orders.length} order{data().orders.length === 1 ? "" : "s"}
+              <p class="page-subtitle tabular">
+                {data().orders.length} order{data().orders.length === 1 ? "" : "s"} in view
                 {refreshing() ? " · Refreshing…" : ""}
-              </span>
+              </p>
             )}
           </Show>
         </div>
         <Show when={loadedData()}>
-          <div class="unmatched-bulk-actions">
+          <div class="page-masthead-actions">
             <button
               type="button"
               class="btn-secondary"
@@ -552,7 +589,7 @@ export function UnmatchedView() {
             </button>
           </div>
         </Show>
-      </div>
+      </header>
 
       <Show when={actionError()}>
         {(msg) => (
@@ -658,30 +695,115 @@ export function UnmatchedView() {
       <Show when={loadedData()}>
         {(data) => (
           <>
-            <dl class="unmatched-summary" aria-label="Unmatched order summary">
-              <div class="unmatched-pill">
-                <dt>Open</dt>
-                <dd class="tabular">{data().summary.open}</dd>
-              </div>
-              <div
-                class={["unmatched-pill", { "unmatched-pill-warn": data().summary.pending > 0 }]}
+            <section class="telemetry-strip unmatched-summary" aria-label="Unmatched order summary">
+              <button
+                type="button"
+                class={[
+                  "telemetry-cell-btn",
+                  "unmatched-pill",
+                  { "telemetry-cell-active": activeSegment() === "open" },
+                ]}
+                aria-pressed={activeSegment() === "open" ? "true" : "false"}
+                disabled={submitting()}
+                onClick={() => handleQueueSegment("open")}
               >
-                <dt>Pending &lt;=5d</dt>
-                <dd class="tabular">{data().summary.pending}</dd>
-              </div>
-              <div class={["unmatched-pill", { "unmatched-pill-fail": data().summary.stale > 0 }]}>
-                <dt>Stale &gt;5d</dt>
-                <dd class="tabular">{data().summary.stale}</dd>
-              </div>
-              <div class="unmatched-pill">
-                <dt>Dismissed</dt>
-                <dd class="tabular">{data().summary.dismissed}</dd>
-              </div>
-              <div class={["unmatched-pill", { "unmatched-pill-ok": data().summary.resolved > 0 }]}>
-                <dt>Resolved</dt>
-                <dd class="tabular">{data().summary.resolved}</dd>
-              </div>
-            </dl>
+                <span class="telemetry-label unmatched-seg-label">Open</span>
+                <span class="telemetry-value unmatched-seg-value tabular">
+                  {data().summary.open}
+                </span>
+              </button>
+              <button
+                type="button"
+                class={[
+                  "telemetry-cell-btn",
+                  "unmatched-pill",
+                  { "unmatched-pill-warn": data().summary.pending > 0 },
+                ]}
+                aria-pressed="false"
+                disabled={submitting()}
+                onClick={() => handleQueueSegment("pending")}
+              >
+                <span class="telemetry-label unmatched-seg-label">Pending &lt;=5d</span>
+                <span
+                  class={[
+                    "telemetry-value",
+                    "unmatched-seg-value",
+                    "tabular",
+                    { "count-warn": data().summary.pending > 0 },
+                  ]}
+                >
+                  {data().summary.pending}
+                </span>
+              </button>
+              <button
+                type="button"
+                class={[
+                  "telemetry-cell-btn",
+                  "unmatched-pill",
+                  {
+                    "unmatched-pill-fail": data().summary.stale > 0,
+                    "telemetry-cell-active": activeSegment() === "stale",
+                  },
+                ]}
+                aria-pressed={activeSegment() === "stale" ? "true" : "false"}
+                disabled={submitting()}
+                onClick={() => handleQueueSegment("stale")}
+              >
+                <span class="telemetry-label unmatched-seg-label">Stale &gt;5d</span>
+                <span
+                  class={[
+                    "telemetry-value",
+                    "unmatched-seg-value",
+                    "tabular",
+                    { "count-fail": data().summary.stale > 0 },
+                  ]}
+                >
+                  {data().summary.stale}
+                </span>
+              </button>
+              <button
+                type="button"
+                class={[
+                  "telemetry-cell-btn",
+                  "unmatched-pill",
+                  { "telemetry-cell-active": activeSegment() === "dismissed" },
+                ]}
+                aria-pressed={activeSegment() === "dismissed" ? "true" : "false"}
+                disabled={submitting()}
+                onClick={() => handleQueueSegment("dismissed")}
+              >
+                <span class="telemetry-label unmatched-seg-label">Dismissed</span>
+                <span class="telemetry-value unmatched-seg-value tabular">
+                  {data().summary.dismissed}
+                </span>
+              </button>
+              <button
+                type="button"
+                class={[
+                  "telemetry-cell-btn",
+                  "unmatched-pill",
+                  {
+                    "unmatched-pill-ok": data().summary.resolved > 0,
+                    "telemetry-cell-active": activeSegment() === "resolved",
+                  },
+                ]}
+                aria-pressed={activeSegment() === "resolved" ? "true" : "false"}
+                disabled={submitting()}
+                onClick={() => handleQueueSegment("resolved")}
+              >
+                <span class="telemetry-label unmatched-seg-label">Resolved</span>
+                <span
+                  class={[
+                    "telemetry-value",
+                    "unmatched-seg-value",
+                    "tabular",
+                    { "count-ok": data().summary.resolved > 0 },
+                  ]}
+                >
+                  {data().summary.resolved}
+                </span>
+              </button>
+            </section>
 
             <Show when={data().suggested_retries.length > 0}>
               <section
@@ -742,23 +864,23 @@ export function UnmatchedView() {
               </div>
 
               <div class="field field-provider">
-                <div class="field-label-row">
-                  <label for="unmatched-provider">Provider</label>
-                  <kbd class="kbd-hint" title="Press / to focus provider filter">
+                <label for="unmatched-provider">Provider</label>
+                <div class="search-input-wrap">
+                  <input
+                    id="unmatched-provider"
+                    type="text"
+                    class="input"
+                    data-shortcut-search=""
+                    list="unmatched-provider-options"
+                    placeholder="walmart or amazon:wife"
+                    value={providerDraft()}
+                    disabled={submitting()}
+                    onInput={(e) => setProviderDraft(e.currentTarget.value)}
+                  />
+                  <kbd class="kbd-hint kbd-inline" title="Press / to focus provider filter">
                     /
                   </kbd>
                 </div>
-                <input
-                  id="unmatched-provider"
-                  type="text"
-                  class="input"
-                  data-shortcut-search=""
-                  list="unmatched-provider-options"
-                  placeholder="walmart or amazon:wife"
-                  value={providerDraft()}
-                  disabled={submitting()}
-                  onInput={(e) => setProviderDraft(e.currentTarget.value)}
-                />
                 <datalist id="unmatched-provider-options">
                   <For each={KNOWN_PROVIDERS}>{(provider) => <option value={provider} />}</For>
                 </datalist>
@@ -835,7 +957,6 @@ export function UnmatchedView() {
                     return (
                       <li
                         class={[
-                          "card",
                           "unmatched-row",
                           {
                             "unmatched-row-stale": order().status === "stale",

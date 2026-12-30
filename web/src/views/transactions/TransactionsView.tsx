@@ -384,17 +384,18 @@ export function TransactionsView() {
     <section class="transactions-stack" aria-labelledby="transactions-heading">
       {authGuard()}
 
-      <div class="section-head">
-        <div class="transactions-header-copy">
-          <div class="transactions-title-row">
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Ledger</p>
+          <div class="page-title-row">
             <ProviderMark provider="monarch" size="lg" />
             <h2 id="transactions-heading">Monarch explorer</h2>
           </div>
-          <span class="meta-label">
+          <p class="page-subtitle">
             Inspect transactions, splits, and eligible categorization categories.
-          </span>
+          </p>
         </div>
-      </div>
+      </header>
 
       <div class="tabs" role="tablist" aria-label="Monarch explorer">
         <button
@@ -434,23 +435,23 @@ export function TransactionsView() {
           aria-labelledby="tab-transactions"
           class="txn-panel"
         >
-          <form class="filter-bar" onSubmit={handleFilterSubmit} novalidate>
+          <form class="filter-bar txn-filter-bar" onSubmit={handleFilterSubmit} novalidate>
             <div class="field txn-search-field">
-              <div class="field-label-row">
-                <label for="txn-search">Search</label>
-                <kbd class="kbd-hint" title="Press / to focus search">
+              <label for="txn-search">Search</label>
+              <div class="search-input-wrap">
+                <input
+                  id="txn-search"
+                  type="search"
+                  class="input"
+                  data-shortcut-search=""
+                  placeholder="Merchant or text"
+                  value={draftSearch()}
+                  onInput={(e) => setDraftSearch(e.currentTarget.value)}
+                />
+                <kbd class="kbd-hint kbd-inline" title="Press / to focus search">
                   /
                 </kbd>
               </div>
-              <input
-                id="txn-search"
-                type="search"
-                class="input"
-                data-shortcut-search=""
-                placeholder="Merchant or text"
-                value={draftSearch()}
-                onInput={(e) => setDraftSearch(e.currentTarget.value)}
-              />
             </div>
 
             <div class="field">
@@ -494,7 +495,7 @@ export function TransactionsView() {
 
             <button
               type="submit"
-              class="btn-primary"
+              class="btn-primary txn-filter-submit"
               disabled={txnLoading()}
               aria-busy={txnLoading() ? "true" : "false"}
             >
@@ -572,13 +573,19 @@ export function TransactionsView() {
                                     <td>
                                       <div class="txn-flags">
                                         <Show when={txn.pending}>
-                                          <StatusBadge tone="warn">Pending</StatusBadge>
+                                          <StatusBadge tone="warn" variant="pill">
+                                            Pending
+                                          </StatusBadge>
                                         </Show>
                                         <Show when={txn.has_splits}>
-                                          <StatusBadge tone="ok">Split</StatusBadge>
+                                          <StatusBadge tone="ok" variant="pill">
+                                            Split
+                                          </StatusBadge>
                                         </Show>
                                         <Show when={txn.needs_review}>
-                                          <StatusBadge tone="warn">Review</StatusBadge>
+                                          <StatusBadge tone="warn" variant="pill">
+                                            Review
+                                          </StatusBadge>
                                         </Show>
                                       </div>
                                     </td>
@@ -910,11 +917,16 @@ export function TransactionsView() {
                               <td>{cat.is_system_category ? "System" : "Custom"}</td>
                               <td>
                                 <div class="txn-flags">
-                                  <StatusBadge tone={cat.eligible ? "ok" : "warn"}>
+                                  <StatusBadge
+                                    tone={cat.eligible ? "ok" : "warn"}
+                                    variant={cat.eligible ? "inline" : "pill"}
+                                  >
                                     {cat.eligible ? "Eligible" : "Excluded"}
                                   </StatusBadge>
                                   <Show when={cat.is_disabled}>
-                                    <StatusBadge tone="muted">Disabled</StatusBadge>
+                                    <StatusBadge tone="muted" variant="inline">
+                                      Disabled
+                                    </StatusBadge>
                                   </Show>
                                 </div>
                               </td>

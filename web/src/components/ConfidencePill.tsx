@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { StatusIcon } from "./Icons";
 
 export type ConfidenceTier = "high" | "medium" | "low" | "unknown";
 
@@ -57,7 +58,15 @@ export function ConfidencePill(props: {
   return (
     <Show when={hasValue()} fallback={<span class="meta-label">—</span>}>
       <span class={["confidence-pill", `confidence-pill-${tier()}`, props.class]}>
-        <span class="confidence-dot" aria-hidden="true" />
+        <span class="confidence-meter" aria-hidden="true">
+          <span class="confidence-bar" />
+          <span class="confidence-bar" />
+          <span class="confidence-bar" />
+          <span class="confidence-bar" />
+        </span>
+        <Show when={tier() === "low"}>
+          <StatusIcon tone="warn" class="confidence-warn-icon" />
+        </Show>
         <span class="tabular">{text()}</span>
       </span>
     </Show>
