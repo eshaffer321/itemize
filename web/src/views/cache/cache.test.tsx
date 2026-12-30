@@ -1960,7 +1960,7 @@ describe("CacheView", () => {
       expect(container.textContent).toContain("2% Milk 1/2 Gal");
     });
 
-    // Open inline edit, then press Escape to cancel.
+    // Open inline edit -> hides Delete on the actively-edited row to avoid column crush, then Escape cancels and restores Delete.
     container
       .querySelector<HTMLButtonElement>('button[aria-label="Edit 2% milk 1/2 gal"]')
       ?.click();
@@ -1971,12 +1971,18 @@ describe("CacheView", () => {
           'select[aria-label="Category for 2% milk 1/2 gal"]',
         ),
       ).not.toBeNull();
+      expect(
+        container.querySelector<HTMLButtonElement>('button[aria-label="Delete 2% milk 1/2 gal"]'),
+      ).toBeNull();
     });
     window.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
     );
     flush();
     expect(container.querySelector('select[aria-label="Category for 2% milk 1/2 gal"]')).toBeNull();
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="Delete 2% milk 1/2 gal"]'),
+    ).not.toBeNull();
 
     // Open Clear all inline confirmation, then press Escape to close it.
     findButton(container, "Clear all")?.click();

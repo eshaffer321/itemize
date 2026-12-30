@@ -156,6 +156,18 @@
   font-size: var(--text-sm);
 }
 
+@media (max-width: 1119.98px) {
+  .owners-table th,
+  .owners-table td {
+    padding: 0.5rem 0.6rem;
+  }
+
+  .owner-select {
+    min-width: 8rem;
+    flex: 1 1 8rem;
+  }
+}
+
 @media (max-width: 640px) {
   .owner-controls {
     flex-wrap: wrap;

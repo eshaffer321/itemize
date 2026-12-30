@@ -655,6 +655,8 @@ export function TransactionsView() {
                     id="transaction-detail-panel"
                     class="drawer txn-inspector"
                     aria-label="Transaction details"
+                    // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable split inspector requires keyboard focusability (WCAG 2.1 SC 2.1.1)
+                    tabindex={0}
                   >
                     <div class="txn-detail-head">
                       <div>
@@ -709,6 +711,50 @@ export function TransactionsView() {
                     <Show when={detail()}>
                       {(d) => (
                         <>
+                          <Show when={(d().splits?.length ?? 0) > 0}>
+                            <div class="txn-splits txn-splits-top">
+                              <h4>Splits</h4>
+                              <SplitBar
+                                compact
+                                segments={detailSplitSegments()}
+                                label="Transaction split allocation"
+                              />
+                              <ul class="txn-splits-list" aria-label="Transaction splits breakdown">
+                                <For each={d().splits ?? []}>
+                                  {(split) => (
+                                    <li class="txn-split-row">
+                                      <div class="txn-split-row-main">
+                                        <span class="txn-split-cat">
+                                          {split.category?.name || "—"}
+                                        </span>
+                                        <span class="txn-split-amt tabular">
+                                          {formatCurrency(split.amount)}
+                                        </span>
+                                      </div>
+                                      <Show when={split.notes || split.merchant?.name}>
+                                        <div class="txn-split-row-sub">
+                                          <Show when={split.notes}>
+                                            {(notes) => (
+                                              <span class="txn-split-note">{notes()}</span>
+                                            )}
+                                          </Show>
+                                          <Show
+                                            when={
+                                              split.merchant?.name &&
+                                              split.merchant.name !== d().merchant?.name
+                                            }
+                                          >
+                                            <span class="meta-label">{split.merchant?.name}</span>
+                                          </Show>
+                                        </div>
+                                      </Show>
+                                    </li>
+                                  )}
+                                </For>
+                              </ul>
+                            </div>
+                          </Show>
+
                           <dl class="txn-detail-grid">
                             <div class="txn-detail-item">
                               <dt>Merchant</dt>
@@ -776,46 +822,12 @@ export function TransactionsView() {
                             </div>
                           </dl>
 
-                          <div class="txn-splits">
-                            <h4>Splits</h4>
-                            <Show
-                              when={(d().splits?.length ?? 0) > 0}
-                              fallback={<p class="empty-state">Not split.</p>}
-                            >
-                              <SplitBar
-                                segments={detailSplitSegments()}
-                                label="Transaction split allocation"
-                              />
-                              <ScrollRegion label="Transaction splits table">
-                                <table class="txn-table">
-                                  <thead>
-                                    <tr>
-                                      <th scope="col">Category</th>
-                                      <th scope="col">Merchant</th>
-                                      <th scope="col">Notes</th>
-                                      <th scope="col" class="num">
-                                        Amount
-                                      </th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    <For each={d().splits ?? []}>
-                                      {(split) => (
-                                        <tr>
-                                          <td>{split.category?.name || "—"}</td>
-                                          <td>{split.merchant?.name || "—"}</td>
-                                          <td>{split.notes || "—"}</td>
-                                          <td class="num tabular">
-                                            {formatCurrency(split.amount)}
-                                          </td>
-                                        </tr>
-                                      )}
-                                    </For>
-                                  </tbody>
-                                </table>
-                              </ScrollRegion>
-                            </Show>
-                          </div>
+                          <Show when={(d().splits?.length ?? 0) === 0}>
+                            <div class="txn-splits">
+                              <h4>Splits</h4>
+                              <p class="empty-state">Not split.</p>
+                            </div>
+                          </Show>
                         </>
                       )}
                     </Show>

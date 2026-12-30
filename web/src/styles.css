@@ -289,6 +289,11 @@ code {
   border-right: 1px solid var(--rail-border);
 }
 
+.app-rail:focus-visible {
+  outline: 2px solid var(--rail-accent);
+  outline-offset: -2px;
+}
+
 .rail-brand {
   display: flex;
   flex-direction: column;
@@ -343,6 +348,11 @@ code {
   flex-direction: column;
   gap: 1rem;
   flex: 1 1 auto;
+}
+
+.app-nav:focus-visible {
+  outline: 2px solid var(--rail-accent);
+  outline-offset: -2px;
 }
 
 .nav-group {
@@ -439,7 +449,8 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 1.85rem;
+  min-width: 2rem;
+  min-height: 2rem;
   gap: 0.22rem;
   padding: 0.28rem 0.26rem;
   border: 0;
@@ -1078,6 +1089,25 @@ code {
   contain: layout style;
 }
 
+.table-wrap.scroll-region-can-right {
+  box-shadow:
+    var(--shadow-sheet),
+    inset -14px 0 12px -12px oklch(20% 0.02 260 / 0.22);
+}
+
+.table-wrap.scroll-region-can-left {
+  box-shadow:
+    var(--shadow-sheet),
+    inset 14px 0 12px -12px oklch(20% 0.02 260 / 0.22);
+}
+
+.table-wrap.scroll-region-can-left.scroll-region-can-right {
+  box-shadow:
+    var(--shadow-sheet),
+    inset 14px 0 12px -12px oklch(20% 0.02 260 / 0.22),
+    inset -14px 0 12px -12px oklch(20% 0.02 260 / 0.22);
+}
+
 .table-wrap:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1478,9 +1508,10 @@ code {
 .split-legend-item {
   display: inline-flex;
   align-items: center;
-  min-height: 1.85rem;
+  min-height: 2rem;
+  min-width: 2rem;
   gap: 0.38rem;
-  padding: 0.22rem 0.56rem;
+  padding: 0.24rem 0.58rem;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-subtle);
@@ -1725,6 +1756,7 @@ code {
   font: inherit;
   font-size: var(--text-sm);
   font-weight: 560;
+  min-height: 2.25rem;
   padding: 0.52rem 0.9rem;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -1787,6 +1819,11 @@ code {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-sm);
   transition: border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.input,
+.select {
+  min-height: 2.125rem;
 }
 
 .textarea {
@@ -1876,7 +1913,8 @@ code {
 .order-link {
   display: inline-flex;
   align-items: center;
-  min-height: 1.9rem;
+  min-width: 2rem;
+  min-height: 2rem;
   color: var(--accent);
   font-weight: 580;
   text-decoration: none;
@@ -1944,10 +1982,89 @@ code {
   }
 }
 
+/* Short-height desktop compaction (1280x600) — placed before < 1120px top bar */
+@media (max-height: 680px) {
+  .app-main {
+    padding-top: 0.75rem;
+    padding-bottom: 1.75rem;
+  }
+
+  .runs-table th,
+  .runs-table td {
+    padding: 0.46rem 0.62rem;
+  }
+
+  .filter-bar {
+    padding: 0.58rem 0.8rem;
+    gap: 0.45rem 0.6rem;
+  }
+
+  .tab {
+    padding: 0.4rem 0.75rem;
+    min-height: 2.0625rem;
+  }
+}
+
+@media (min-width: 1120px) and (max-height: 680px) {
+  .app-rail {
+    gap: 0.72rem;
+    padding: 0.85rem 0.75rem 0.7rem;
+  }
+
+  .app-nav {
+    gap: 0.65rem;
+  }
+
+  .nav-link {
+    min-height: 2rem;
+    padding: 0.32rem 0.6rem;
+  }
+
+  .rail-footer {
+    padding-top: 0.55rem;
+    gap: 0.4rem;
+  }
+}
+
+/* Guarantee 0px vertical rail overflow at 1280x600 even with Clear token rendered */
+@media (min-width: 1120px) and (max-height: 640px) {
+  .app-rail {
+    gap: 0.5rem;
+    padding: 0.65rem 0.72rem 0.6rem;
+  }
+
+  .brand-caption,
+  .rail-kbd-hint {
+    display: none;
+  }
+
+  .app-nav {
+    gap: 0.45rem;
+  }
+
+  .nav-group {
+    gap: 0.14rem;
+  }
+
+  .rail-footer {
+    padding-top: 0.45rem;
+    gap: 0.35rem;
+  }
+}
+
 /* Compact obsidian top masthead shell (< 1120px: 1024x768, 960x640, mobile) */
 @media (max-width: 1119.98px) {
   html {
     scroll-padding-top: 4rem;
+  }
+
+  section,
+  h2,
+  h3,
+  .card,
+  .sync-staged-panel,
+  .page-masthead {
+    scroll-margin-top: 4rem;
   }
 
   .app-shell {
@@ -1962,8 +2079,8 @@ code {
     height: 3.25rem;
     flex-direction: row;
     align-items: center;
-    gap: 0.5rem;
-    padding: 0 0.75rem;
+    gap: 0.4rem;
+    padding: 0 0.65rem;
     overflow: visible;
     border-right: 0;
     border-bottom: 1px solid var(--rail-border);
@@ -1978,6 +2095,7 @@ code {
 
   .brand-link {
     gap: 0.38rem;
+    min-height: 2.25rem;
   }
 
   .brand-title {
@@ -1998,7 +2116,7 @@ code {
     min-width: 0;
     flex-direction: row;
     align-items: center;
-    gap: 0.125rem;
+    gap: 0.1rem;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -2016,8 +2134,8 @@ code {
   }
 
   .nav-group + .nav-group {
-    margin-left: 0.25rem;
-    padding-left: 0.35rem;
+    margin-left: 0.18rem;
+    padding-left: 0.24rem;
     border-left: 1px solid var(--rail-border);
   }
 
@@ -2030,12 +2148,12 @@ code {
   .nav-group-list {
     flex-direction: row;
     align-items: center;
-    gap: 0.125rem;
+    gap: 0.1rem;
   }
 
   .nav-link {
     min-height: 2.25rem;
-    padding: 0.28rem 0.45rem;
+    padding: 0.28rem 0.42rem;
     font-size: 0.8125rem;
     border-radius: var(--radius-sm);
   }
@@ -2046,7 +2164,7 @@ code {
     border-top: 0;
     flex-direction: row;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.35rem;
     flex-shrink: 0;
   }
 
@@ -2063,16 +2181,34 @@ code {
   }
 
   .theme-btn {
-    min-width: 2rem;
-    min-height: 2rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
     padding: 0.28rem 0.34rem;
   }
 
   .rail-clear-token {
     width: auto;
-    min-height: 1.9rem;
+    min-height: 2.25rem;
     padding: 0.24rem 0.5rem;
     font-size: var(--text-xs);
+  }
+
+  .btn-primary,
+  .btn-secondary,
+  .btn-danger,
+  .btn-ghost-danger,
+  .segmented-tab,
+  .tab,
+  .input,
+  .select,
+  .split-legend-item,
+  .order-link {
+    min-height: 2.25rem;
+  }
+
+  .telemetry-cell-link,
+  .telemetry-cell-btn {
+    padding: 0.72rem 0.85rem;
   }
 
   .app-main {
@@ -2081,47 +2217,6 @@ code {
 
   .page-masthead h2 {
     font-size: var(--text-xl);
-  }
-}
-
-@media (max-height: 680px) {
-  .app-rail {
-    gap: 0.72rem;
-    padding: 0.85rem 0.75rem 0.7rem;
-  }
-
-  .app-nav {
-    gap: 0.65rem;
-  }
-
-  .nav-link {
-    min-height: 2rem;
-    padding: 0.32rem 0.6rem;
-  }
-
-  .rail-footer {
-    padding-top: 0.55rem;
-    gap: 0.4rem;
-  }
-
-  .app-main {
-    padding-top: 0.75rem;
-    padding-bottom: 1.75rem;
-  }
-
-  .runs-table th,
-  .runs-table td {
-    padding: 0.46rem 0.62rem;
-  }
-
-  .filter-bar {
-    padding: 0.58rem 0.8rem;
-    gap: 0.45rem 0.6rem;
-  }
-
-  .tab {
-    padding: 0.4rem 0.75rem;
-    min-height: 2rem;
   }
 }
 
