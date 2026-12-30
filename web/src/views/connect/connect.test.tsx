@@ -4195,4 +4195,77 @@ describe("ConnectView", () => {
     expect(container.textContent).not.toContain("CLI-only providers");
     expect(container.textContent).not.toContain("No additional CLI-only providers.");
   });
+
+  it("keeps provider refresh 503 feedback visible when no CLI-only providers exist and marks expired OAuth with primary Reconnect", async () => {
+    let providerCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      mockDefaultFetch((url, init) => {
+        if (url === "/api/providers") {
+          providerCalls += 1;
+          if (providerCalls === 1) {
+            return Promise.resolve(
+              jsonResponse({
+                providers: sampleProviders.providers.filter((p) => p.provider === "walmart"),
+                count: 1,
+              }),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse(
+              { code: "service_unavailable", message: "provider registry unavailable" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url === "/api/auth/status") {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              credentials: [
+                {
+                  ...sampleAuthStatus.credentials[0],
+                  expired: true,
+                },
+              ],
+            }),
+          );
+        }
+        if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse({
+              flow_id: "monarch-done-1",
+              target: "monarch",
+              state: "completed",
+              message: "Connected.",
+              connection: { target: "monarch", storage_backend: "keyring" },
+            }),
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("OpenRouter");
+    });
+
+    // Expired OAuth credential renders Expired pill + primary Reconnect CTA + no inline Connected badge.
+    const orCard = findCard(container, "OpenRouter");
+    expect(orCard.querySelector(".badge-pill")?.textContent).toBe("Expired");
+    expect(orCard.querySelector(".badge-inline")).toBeNull();
+    expect(findButton(orCard, "Reconnect OpenRouter")?.classList.contains("btn-primary")).toBe(
+      true,
+    );
+
+    // Complete a connection when provider refresh returns 503 -> CLI-only subsection reveals refresh alert.
+    findButton(findCard(container, "Monarch Money"), "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Could not refresh providers");
+    });
+  });
 });

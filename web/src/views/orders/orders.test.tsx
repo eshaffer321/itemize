@@ -2501,13 +2501,38 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     expect(ledgersPanel?.hidden).toBe(false);
     expect(ledgersPanel?.textContent).toContain("Visa •••• 4242");
 
-    // ArrowRight moves to Attempts tab.
+    // Focus Payment ledgers tab and verify ArrowRight -> Attempts (focus + selection + tabindex).
+    ledgersTab?.focus();
     ledgersTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
     flush();
+    expect(document.activeElement).toBe(attemptsTab);
     expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(attemptsTab?.getAttribute("tabindex")).toBe("0");
+    expect(ledgersTab?.getAttribute("tabindex")).toBe("-1");
     expect(attemptsPanel?.hidden).toBe(false);
     expect(ledgersPanel?.hidden).toBe(true);
     expect(attemptsPanel?.textContent).toContain("temporary timeout");
+
+    // ArrowRight wraps from Attempts -> Monarch transactions; ArrowLeft wraps back -> Attempts; Home/End jump to ends.
+    attemptsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(txnsTab);
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+
+    txnsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(attemptsTab);
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+
+    attemptsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(txnsTab);
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+
+    txnsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(attemptsTab);
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
 
     // Undo snapshots render as compact stacked cards inside the right rail (no 8-col table clipping).
     expect(container.querySelectorAll(".undo-snapshot-list .undo-snapshot-item")).toHaveLength(1);

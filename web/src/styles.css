@@ -888,15 +888,21 @@ code {
   letter-spacing: -0.025em;
 }
 
-.count-warn {
+.count-warn,
+.telemetry-cell dd.count-warn,
+.telemetry-value.count-warn {
   color: var(--warn-text);
 }
 
-.count-fail {
+.count-fail,
+.telemetry-cell dd.count-fail,
+.telemetry-value.count-fail {
   color: var(--fail-text);
 }
 
-.count-ok {
+.count-ok,
+.telemetry-cell dd.count-ok,
+.telemetry-value.count-ok {
   color: var(--ok-text);
 }
 

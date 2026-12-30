@@ -1908,12 +1908,31 @@ describe("UnmatchedView", () => {
     }
   });
 
-  it("filters unmatched queue when clicking hairline segmented queue bar items", async () => {
+  it("filters unmatched queue when clicking interactive queue bar items, keeps Pending read-only, and rolls back on failure", async () => {
     const requestedUrls: string[] = [];
+    const staleOnlyResponse: UnmatchedListResponse = {
+      ...sampleOpenResponse,
+      stale_only: true,
+      orders: sampleOpenResponse.orders.filter((o) => o.stale),
+    };
+    let failDismissedOnce = true;
+
     vi.stubGlobal(
       "fetch",
       vi.fn((url: string) => {
         requestedUrls.push(url);
+        if (url === "/api/unmatched?stale=true") {
+          return Promise.resolve(jsonResponse(staleOnlyResponse));
+        }
+        if (url === "/api/unmatched?state=dismissed") {
+          if (failDismissedOnce) {
+            failDismissedOnce = false;
+            return Promise.resolve(
+              jsonResponse({ code: "internal_error", message: "db busy" }, 500, "Server Error"),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleDismissedResponse));
+        }
         return Promise.resolve(jsonResponse(sampleOpenResponse));
       }),
     );
@@ -1922,31 +1941,50 @@ describe("UnmatchedView", () => {
     await vi.waitFor(() => {
       flush();
       expect(container.textContent).toContain("Unmatched Orders");
+      expect(container.textContent).toContain("AMZ-WIFE-2");
     });
 
+    // 4 interactive filter buttons (Open, Stale >5d, Dismissed, Resolved) + 1 non-interactive Pending cell.
     const segments = Array.from(
-      container.querySelectorAll<HTMLButtonElement>(".unmatched-summary .unmatched-pill"),
+      container.querySelectorAll<HTMLButtonElement>(".unmatched-summary button.unmatched-pill"),
     );
-    expect(segments).toHaveLength(5);
+    expect(segments).toHaveLength(4);
+    expect(
+      container.querySelector(".unmatched-summary .unmatched-pill-static")?.textContent,
+    ).toContain("Pending <=5d");
     expect(segments[0]?.getAttribute("aria-pressed")).toBe("true");
 
-    // Clicking "Stale >5d" requests stale=true and marks Stale active.
-    segments[2]?.click();
+    // Clicking "Stale >5d" requests stale=true, updates rows, and marks Stale active.
+    segments[1]?.click();
     flush();
     await vi.waitFor(() => {
       flush();
       expect(requestedUrls).toContain("/api/unmatched?stale=true");
-      expect(segments[2]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[1]?.getAttribute("aria-pressed")).toBe("true");
       expect(segments[0]?.getAttribute("aria-pressed")).toBe("false");
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+      expect(container.textContent).not.toContain("AMZ-WIFE-2");
     });
 
-    // Clicking "Dismissed" requests state=dismissed.
-    segments[3]?.click();
+    // Rejected "Dismissed" segment rolls back active selection to Stale and shows an alert.
+    segments[2]?.click();
     flush();
     await vi.waitFor(() => {
       flush();
-      expect(requestedUrls).toContain("/api/unmatched?state=dismissed");
-      expect(segments[3]?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("db busy");
+      expect(segments[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[2]?.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    // Retrying "Dismissed" succeeds, clears the error banner, and renders dismissed rows.
+    segments[2]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(segments[2]?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).toContain("CST-DISM-1");
+      expect(container.textContent).not.toContain("homedepot-refund:WN123456");
     });
   });
 });

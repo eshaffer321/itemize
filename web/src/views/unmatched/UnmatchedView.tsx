@@ -514,7 +514,7 @@ export function UnmatchedView() {
     }
   }
 
-  function handleQueueSegment(segment: "open" | "pending" | "stale" | "dismissed" | "resolved") {
+  function handleQueueSegment(segment: "open" | "stale" | "dismissed" | "resolved") {
     if (submitting()) {
       return;
     }
@@ -712,16 +712,13 @@ export function UnmatchedView() {
                   {data().summary.open}
                 </span>
               </button>
-              <button
-                type="button"
+              <div
                 class={[
-                  "telemetry-cell-btn",
+                  "telemetry-cell",
                   "unmatched-pill",
+                  "unmatched-pill-static",
                   { "unmatched-pill-warn": data().summary.pending > 0 },
                 ]}
-                aria-pressed="false"
-                disabled={submitting()}
-                onClick={() => handleQueueSegment("pending")}
               >
                 <span class="telemetry-label unmatched-seg-label">Pending &lt;=5d</span>
                 <span
@@ -734,7 +731,7 @@ export function UnmatchedView() {
                 >
                   {data().summary.pending}
                 </span>
-              </button>
+              </div>
               <button
                 type="button"
                 class={[

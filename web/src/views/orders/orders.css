@@ -819,6 +819,10 @@
     min-height: 2rem;
   }
 
+  .orders-filter-bar .search-input-wrap .input {
+    padding-right: 2.1rem;
+  }
+
   .orders-filter-bar .btn-primary,
   .orders-filter-bar .btn-secondary {
     padding: 0.34rem 0.72rem;

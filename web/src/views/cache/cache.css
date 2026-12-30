@@ -265,6 +265,10 @@
     min-height: 2rem;
   }
 
+  .cache-controls-panel .search-input-wrap .input {
+    padding-right: 2.1rem;
+  }
+
   .cache-controls-panel .btn-primary,
   .cache-controls-panel .btn-secondary,
   .cache-controls-panel .btn-danger {

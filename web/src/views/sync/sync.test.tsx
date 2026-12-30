@@ -3946,5 +3946,55 @@ describe("SyncView", () => {
     expect(prefilledDetails?.open).toBe(true);
     expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("biz");
     expect((document.body.querySelector("#sync-max-orders") as HTMLInputElement).value).toBe("5");
+
+    // Validation failure on an advanced field reopens a closed disclosure; fixing it succeeds cleanly.
+    let startCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        startSync: async () => {
+          startCalls += 1;
+          return jsonResponse(
+            { job_id: "job-fixed-1", provider: "costco", status: "running" },
+            202,
+            "Accepted",
+          );
+        },
+        getJob: async () => jsonResponse(singleCompletedJob),
+      }),
+    );
+
+    const maxInput = document.body.querySelector<HTMLInputElement>("#sync-max-orders");
+    if (maxInput) {
+      maxInput.value = "abc";
+      maxInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (prefilledDetails) {
+      prefilledDetails.open = false;
+      prefilledDetails.dispatchEvent(new Event("toggle"));
+    }
+    flush();
+    expect(prefilledDetails?.open).toBe(false);
+
+    const submitBtn = document.body.querySelector<HTMLButtonElement>('form button[type="submit"]');
+    submitBtn?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(prefilledDetails?.open).toBe(true);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("Max orders");
+    });
+    expect(startCalls).toBe(0);
+
+    if (maxInput) {
+      maxInput.value = "5";
+      maxInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    submitBtn?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(startCalls).toBe(1);
+      expect(document.body.querySelector('form [role="alert"]')).toBeNull();
+    });
   });
 });

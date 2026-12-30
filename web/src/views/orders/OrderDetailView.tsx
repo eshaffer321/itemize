@@ -986,7 +986,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                       onClick={() => setAuditTab("ledgers")}
                       onKeyDown={(e) => handleAuditTabKeyDown(e, 1)}
                     >
-                      Payment ledgers ({ledgerData()?.ledgers.length ?? 0})
+                      <Loading fallback={<>Payment ledgers</>}>
+                        Payment ledgers ({ledgerData()?.ledgers.length ?? 0})
+                      </Loading>
                     </button>
                     <button
                       ref={(el) => {

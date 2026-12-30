@@ -373,6 +373,10 @@
     min-height: 2rem;
   }
 
+  .txn-panel .filter-bar .search-input-wrap .input {
+    padding-right: 2.1rem;
+  }
+
   .txn-panel .filter-bar .btn-primary {
     padding: 0.32rem 0.72rem;
     min-height: 2rem;

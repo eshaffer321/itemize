@@ -1031,10 +1031,11 @@ describe("OwnersView", () => {
     expect(costcoSave.classList.contains("btn-secondary")).toBe(true);
 
     // Reverting Walmart back to its saved value restores quiet secondary disabled state.
-    select.value = "alex@example.com";
+    select.value = "Alex";
     select.dispatchEvent(new Event("change", { bubbles: true }));
     flush();
 
+    expect(select.value).toBe("Alex");
     expect(walmartSave.disabled).toBe(true);
     expect(walmartSave.classList.contains("btn-secondary")).toBe(true);
     expect(walmartRow.classList.contains("owner-row-dirty")).toBe(false);

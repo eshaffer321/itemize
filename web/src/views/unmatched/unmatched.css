@@ -345,6 +345,10 @@
     min-height: 2rem;
   }
 
+  .unmatched-filters .search-input-wrap .input {
+    padding-right: 2.1rem;
+  }
+
   .unmatched-row {
     padding: 0.75rem 0.95rem;
     gap: 0.38rem;
