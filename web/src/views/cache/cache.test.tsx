@@ -7,11 +7,15 @@ import { navigate } from "../../router";
 import {
   type CacheListResponse,
   type CacheSuggestRulesResponse,
+  ErrCodeConflict,
+  ErrCodeForbidden,
   ErrCodeMonarchAuthFailed,
   ErrCodeNotFound,
   ErrCodeServiceUnavailable,
   ErrCodeUnauthorized,
+  ErrCodeValidation,
   type LearnResponse,
+  type RulesListResponse,
 } from "../../types.generated";
 import { formatSuggestedRulesYaml, yamlDoubleQuote } from "./yaml";
 
@@ -139,6 +143,31 @@ const sampleSuggestions: CacheSuggestRulesResponse = {
         "Berry Sparkling Water",
         "Plain Sparkling Water",
       ],
+    },
+  ],
+};
+
+const sampleActiveRules: RulesListResponse = {
+  valid: true,
+  counts: {
+    total: 2,
+    exact: 1,
+    contains: 0,
+    regex: 1,
+  },
+  rules: [
+    {
+      index: 1,
+      match_type: "exact",
+      pattern: "rotisserie chicken",
+      category: "Groceries",
+    },
+    {
+      index: 2,
+      match_type: "regex",
+      pattern: "(?i)cat\\s+litter",
+      provider: "costco",
+      category: "Pets",
     },
   ],
 };
@@ -360,6 +389,9 @@ describe("CacheView", () => {
       if (method === "DELETE" && url === "/api/cache?key=2%25%20milk%201%2F2%20gal") {
         deleted = true;
         return jsonResponse({ deleted: 1, key: "2% milk 1/2 gal" });
+      }
+      if (method === "GET" && url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
       }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCount += 1;
@@ -687,6 +719,9 @@ describe("CacheView", () => {
       if (method === "GET" && url === "/api/cache?limit=200") {
         cacheListCalls += 1;
         return jsonResponse(sampleCacheList);
+      }
+      if (method === "GET" && url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
       }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCalls += 1;
@@ -1041,6 +1076,9 @@ describe("CacheView", () => {
       if (url === "/api/cache?limit=200") {
         return jsonResponse(sampleCacheList);
       }
+      if (url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
+      }
       if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCall += 1;
         suggestSignals.push(init?.signal ?? undefined);
@@ -1196,6 +1234,9 @@ describe("CacheView", () => {
         cacheListCalls += 1;
         return jsonResponse(sampleCacheList);
       }
+      if (method === "GET" && url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
+      }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCalls += 1;
         return jsonResponse(sampleSuggestions);
@@ -1308,6 +1349,9 @@ describe("CacheView", () => {
                 },
           ),
         );
+      }
+      if (method === "GET" && url === "/api/rules") {
+        return Promise.resolve(jsonResponse(sampleActiveRules));
       }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCalls += 1;
@@ -1509,6 +1553,9 @@ describe("CacheView", () => {
       if (method === "DELETE" && url === "/api/cache?key=2%25%20milk%201%2F2%20gal") {
         return jsonResponse({ deleted: 1, key: "2% milk 1/2 gal" });
       }
+      if (method === "GET" && url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
+      }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCalls += 1;
         if (suggestCalls === 3) {
@@ -1608,6 +1655,9 @@ describe("CacheView", () => {
       const url = String(input);
       if (url === "/api/cache?limit=200") {
         return jsonResponse(sampleCacheList);
+      }
+      if (url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
       }
       if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         return jsonResponse(sampleSuggestions);
@@ -1726,6 +1776,9 @@ describe("CacheView", () => {
               : entry,
           ),
         });
+      }
+      if (method === "GET" && url === "/api/rules") {
+        return jsonResponse(sampleActiveRules);
       }
       if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
         suggestCalls += 1;
@@ -2003,6 +2056,9 @@ describe("CacheView", () => {
         if (url === "/api/cache?limit=200") {
           return jsonResponse(sampleCacheList);
         }
+        if (url === "/api/rules") {
+          return jsonResponse(sampleActiveRules);
+        }
         if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
           return jsonResponse(sampleSuggestions);
         }
@@ -2030,6 +2086,11 @@ describe("CacheView", () => {
     );
     expect(rulesRegion?.getAttribute("tabindex")).toBe("0");
 
+    const activeRulesRegion = container.querySelector<HTMLElement>(
+      'section.table-wrap[aria-label="Active categorization rules table"]',
+    );
+    expect(activeRulesRegion?.getAttribute("tabindex")).toBe("0");
+
     const yamlRegion = container.querySelector<HTMLElement>(
       'section.cache-yaml-pre[aria-label="Suggested config.yaml rules"]',
     );
@@ -2048,6 +2109,9 @@ describe("CacheView", () => {
         const url = String(input);
         if (url === "/api/cache?limit=200") {
           return jsonResponse(sampleCacheList);
+        }
+        if (url === "/api/rules") {
+          return jsonResponse(sampleActiveRules);
         }
         if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
           return jsonResponse(sampleSuggestions);
@@ -2095,6 +2159,340 @@ describe("CacheView", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("lazy-loads active rules on Rules tab open, accepts a rule with in-flight disable, and refreshes both tables", async () => {
+    let rulesCalls = 0;
+    let suggestCalls = 0;
+    let accepted = false;
+    let acceptBody: unknown;
+    const acceptDeferred = createDeferred<Response>();
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return Promise.resolve(jsonResponse(sampleCacheList));
+      }
+      if (method === "GET" && url === "/api/rules") {
+        rulesCalls += 1;
+        if (!accepted) {
+          return Promise.resolve(jsonResponse(sampleActiveRules));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            valid: true,
+            counts: { total: 3, exact: 1, contains: 1, regex: 1 },
+            rules: [
+              ...sampleActiveRules.rules,
+              {
+                index: 3,
+                match_type: "contains",
+                pattern: "sparkling water",
+                category: "Beverages",
+              },
+            ],
+          } satisfies RulesListResponse),
+        );
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        if (!accepted) {
+          return Promise.resolve(jsonResponse(sampleSuggestions));
+        }
+        return Promise.resolve(
+          jsonResponse({
+            count: 1,
+            min_hits: 2,
+            limit: 25,
+            suggestions: sampleSuggestions.suggestions.slice(0, 1),
+          } satisfies CacheSuggestRulesResponse),
+        );
+      }
+      if (method === "POST" && url === "/api/rules") {
+        acceptBody = JSON.parse(String(init?.body ?? "{}"));
+        return acceptDeferred.promise;
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+    // Never fetch /api/rules eagerly on initial /cache mount.
+    expect(rulesCalls).toBe(0);
+    expect(suggestCalls).toBe(0);
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(rulesCalls).toBe(1);
+      expect(suggestCalls).toBe(1);
+      expect(container.textContent).toContain("rotisserie chicken");
+      expect(container.textContent).toContain("Total: 2");
+      expect(container.textContent).toContain("Exact: 1");
+      expect(container.textContent).toContain("Regex: 1");
+    });
+
+    const acceptBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Accept rule sparkling water"]',
+    );
+    expect(acceptBtn).not.toBeNull();
+    acceptBtn?.click();
+    flush();
+
+    // Button disables while in flight and switches label to "Adding…".
+    expect(acceptBtn?.disabled).toBe(true);
+    expect(acceptBtn?.textContent?.trim()).toBe("Adding…");
+    expect(acceptBody).toEqual({
+      contains: "sparkling water",
+      category: "Beverages",
+    });
+
+    accepted = true;
+    acceptDeferred.resolve(
+      jsonResponse(
+        {
+          rule: {
+            index: 3,
+            match_type: "contains",
+            pattern: "sparkling water",
+            category: "Beverages",
+          },
+          counts: { total: 3, exact: 1, contains: 1, regex: 1 },
+        },
+        201,
+        "Created",
+      ),
+    );
+
+    await vi.waitFor(() => {
+      expect(rulesCalls).toBe(2);
+      expect(suggestCalls).toBe(2);
+      expect(container.textContent).toContain(
+        'Added contains rule "sparkling water" → Beverages (#3).',
+      );
+      expect(container.textContent).toContain("Total: 3");
+      expect(container.textContent).toContain("Contains: 1");
+    });
+    // Accepted suggestion dropped out of Suggested rules table while remaining in Active rules.
+    const suggestedTable = container.querySelector(
+      'section[aria-label="Suggested rules table"] tbody',
+    );
+    expect(suggestedTable?.textContent).not.toContain("sparkling water");
+    const activeTable = container.querySelector(
+      'section[aria-label="Active categorization rules table"] tbody',
+    );
+    expect(activeTable?.textContent).toContain("sparkling water");
+  });
+
+  it("handles 409 conflict refresh, 422 validation error, invalid active config diagnostics, 403 loopback notice with Copy YAML, and 401 token prompt", async () => {
+    setStoredToken("rules-local-token");
+    let rulesMode: "invalid_config" | "ok" | "403" | "401" = "invalid_config";
+    let postMode: "409" | "422" | "403" | "401" = "409";
+    let rulesCalls = 0;
+    let suggestCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return jsonResponse(sampleCacheList);
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        return jsonResponse(sampleSuggestions);
+      }
+      if (method === "GET" && url === "/api/rules") {
+        rulesCalls += 1;
+        if (rulesMode === "invalid_config") {
+          return jsonResponse({
+            valid: false,
+            error: "rule 1: invalid regex",
+            counts: { total: 1, exact: 0, contains: 0, regex: 1 },
+            rules: [{ index: 1, match_type: "regex", pattern: "[bad", category: "Pets" }],
+          } satisfies RulesListResponse);
+        }
+        if (rulesMode === "403") {
+          return jsonResponse(
+            {
+              code: ErrCodeForbidden,
+              message: "auth endpoints are only available on loopback binds",
+            },
+            403,
+          );
+        }
+        if (rulesMode === "401") {
+          return jsonResponse({ code: ErrCodeUnauthorized, message: "unauthorized" }, 401);
+        }
+        return jsonResponse(sampleActiveRules);
+      }
+      if (method === "POST" && url === "/api/rules") {
+        if (postMode === "409") {
+          return jsonResponse({ code: ErrCodeConflict, message: "rule already exists" }, 409);
+        }
+        if (postMode === "422") {
+          return jsonResponse(
+            { code: ErrCodeValidation, message: "YAML key categorizer.rules is not a list" },
+            422,
+          );
+        }
+        if (postMode === "403") {
+          return jsonResponse(
+            {
+              code: ErrCodeForbidden,
+              message: "auth endpoints are only available on loopback binds",
+            },
+            403,
+          );
+        }
+        return jsonResponse({ code: ErrCodeUnauthorized, message: "unauthorized" }, 401);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const writeText = vi.fn(async () => undefined);
+    setClipboardMock({ writeText });
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    openTab(container, "Rule Suggestions");
+    // 1. Invalid active config syntax surfaces diagnostic banner cleanly (200 with valid=false).
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "rule 1: invalid regex",
+      );
+    });
+
+    // 2. 409 Conflict shows inline notice and refreshes active rules + suggestions.
+    rulesMode = "ok";
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain(
+        "Rule already exists in active rules; refreshing suggestions.",
+      );
+      expect(rulesCalls).toBe(2);
+      expect(suggestCalls).toBe(2);
+    });
+
+    // 3. 422 Validation Error renders alert without losing suggestions.
+    postMode = "422";
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "YAML key categorizer.rules is not a list",
+      );
+    });
+
+    // 4. 403 Forbidden (non-loopback bind) preserves token, disables Accept buttons,
+    // shows loopback-only notice, and keeps Copy YAML working.
+    rulesMode = "403";
+    postMode = "403";
+    findButton(container, "Refresh suggestions")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("only available on loopback binds");
+    });
+    expect(getStoredToken()).toBe("rules-local-token");
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+        ?.disabled,
+    ).toBe(true);
+    const copyBtn = findButton(container, "Copy YAML");
+    expect(copyBtn?.disabled).toBe(false);
+    copyBtn?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Copied YAML snippet to clipboard.");
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    // 5. 401 Unauthorized on GET /api/rules propagates to TokenPrompt and clears token.
+    rulesMode = "401";
+    findButton(container, "Refresh suggestions")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("handles 503 unavailable and 500 error on GET /api/rules, plus 401 on POST /api/rules", async () => {
+    setStoredToken("rules-post-401-token");
+    let rulesMode: "503" | "500" | "ok" = "503";
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return jsonResponse(sampleCacheList);
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        return jsonResponse(sampleSuggestions);
+      }
+      if (method === "GET" && url === "/api/rules") {
+        if (rulesMode === "503") {
+          return jsonResponse(
+            { code: ErrCodeServiceUnavailable, message: "rules service is not configured" },
+            503,
+          );
+        }
+        if (rulesMode === "500") {
+          return jsonResponse({ code: "internal_error", message: "rules read boom" }, 500);
+        }
+        return jsonResponse({
+          valid: true,
+          counts: { total: 0, exact: 0, contains: 0, regex: 0 },
+          rules: [],
+        } satisfies RulesListResponse);
+      }
+      if (method === "POST" && url === "/api/rules") {
+        return jsonResponse({ code: ErrCodeUnauthorized, message: "unauthorized" }, 401);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain(
+        "Active rules unavailable: rules service is not configured",
+      );
+    });
+
+    rulesMode = "500";
+    findButton(container, "Refresh suggestions")?.click();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("rules read boom");
+    });
+    expect(container.textContent).not.toContain("Active rules unavailable:");
+
+    rulesMode = "ok";
+    findButton(container, "Refresh suggestions")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("No categorization rules configured in config.yaml");
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    // POST /api/rules 401 propagates to TokenPrompt and clears token.
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
   });
 });
 

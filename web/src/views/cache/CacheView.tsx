@@ -9,20 +9,27 @@ import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
 import { formatTimestamp } from "../../format";
 import { onEscapeKey } from "../../keyboard";
 import {
+  type AcceptRuleRequest,
   type CacheEntryResponse,
   type CacheListResponse,
   type CacheSuggestRulesResponse,
   type CategoryItemResponse,
+  ErrCodeForbidden,
   ErrCodeMonarchAuthFailed,
   type LearnRequest,
   type LearnResponse,
+  type RuleMatchType,
+  type RulesListResponse,
+  type SuggestedRuleResponse,
 } from "../../types.generated";
 import {
+  acceptRule,
   clearCache,
   deleteCacheKey,
   deleteCachePattern,
   listCache,
   listEligibleCategories,
+  listRules,
   runLearn,
   suggestRules,
   upsertCacheOverride,
@@ -119,6 +126,26 @@ function formatExamplesCell(examples: readonly string[]): string {
   return examples.length > 3 ? `${shown} (+${examples.length - 3} more)` : shown;
 }
 
+function suggestionRowKey(rule: SuggestedRuleResponse): string {
+  const matchType = rule.contains ? "contains" : "exact";
+  const pattern = rule.contains ?? rule.exact ?? "";
+  return `${matchType}:${pattern}:${rule.category}`;
+}
+
+function ruleMatchTone(matchType: RuleMatchType | string): "ok" | "muted" | "warn" {
+  switch (matchType) {
+    case "exact":
+      return "ok";
+    case "contains":
+      return "muted";
+    default:
+      return "warn";
+  }
+}
+
+const RULES_LOOPBACK_NOTICE =
+  "Active categorization rules and one-click accept are only available on loopback binds. Use Copy YAML below to update config.yaml manually.";
+
 export function CacheView() {
   const [activeTab, setActiveTab] = createSignal<CacheTabId>("explorer");
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
@@ -165,19 +192,32 @@ export function CacheView() {
   const [learnApplied, setLearnApplied] = createSignal<LearnResponse | null>(null);
   const [learnApplyMaybePartial, setLearnApplyMaybePartial] = createSignal(false);
 
-  // Rule Suggestions state
+  // Rule Suggestions & Active Rules state
   const [minHitsDraft, setMinHitsDraft] = createSignal(String(DEFAULT_SUGGEST_MIN_HITS));
   const [suggestLimitDraft, setSuggestLimitDraft] = createSignal(String(DEFAULT_SUGGEST_LIMIT));
+  const [appliedSuggestMinHits, setAppliedSuggestMinHits] = createSignal(DEFAULT_SUGGEST_MIN_HITS);
+  const [appliedSuggestLimit, setAppliedSuggestLimit] = createSignal(DEFAULT_SUGGEST_LIMIT);
   const [suggestData, setSuggestData] = createSignal<CacheSuggestRulesResponse | null>(null);
   const [suggestLoading, setSuggestLoading] = createSignal(false);
   const [suggestError, setSuggestError] = createSignal<string | null>(null);
   const [suggestUnavailable, setSuggestUnavailable] = createSignal<string | null>(null);
   const [copyStatus, setCopyStatus] = createSignal<{ ok: boolean; message: string } | null>(null);
   const [copiedFeedback, setCopiedFeedback] = createSignal(false);
+  const [rulesData, setRulesData] = createSignal<RulesListResponse | null>(null);
+  const [rulesLoading, setRulesLoading] = createSignal(false);
+  const [rulesError, setRulesError] = createSignal<string | null>(null);
+  const [rulesForbidden, setRulesForbidden] = createSignal<string | null>(null);
+  const [rulesUnavailable, setRulesUnavailable] = createSignal<string | null>(null);
+  const [acceptingRuleKey, setAcceptingRuleKey] = createSignal<string | null>(null);
+  const [acceptNotice, setAcceptNotice] = createSignal<{ ok: boolean; message: string } | null>(
+    null,
+  );
+  const [acceptError, setAcceptError] = createSignal<string | null>(null);
 
   let disposed = false;
   let cacheDirty = false;
   let suggestDirty = true;
+  let rulesDirty = true;
   let listSeq = 0;
   let listController: AbortController | undefined;
   let categoriesSeq = 0;
@@ -187,6 +227,8 @@ export function CacheView() {
   let suggestSeq = 0;
   let suggestController: AbortController | undefined;
   let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+  let rulesSeq = 0;
+  let rulesController: AbortController | undefined;
   const tabRefs = new Map<CacheTabId, HTMLButtonElement>();
 
   function clearCopyFeedbackTimer() {
@@ -406,6 +448,8 @@ export function CacheView() {
     const controller = new AbortController();
     suggestController = controller;
     const seq = ++suggestSeq;
+    setAppliedSuggestMinHits(minHits);
+    setAppliedSuggestLimit(limit);
     setSuggestLoading(true);
     setSuggestError(null);
     setSuggestUnavailable(null);
@@ -436,6 +480,109 @@ export function CacheView() {
     } finally {
       if (!disposed && seq === suggestSeq) {
         setSuggestLoading(false);
+      }
+    }
+  }
+
+  async function fetchActiveRules() {
+    rulesController?.abort();
+    const controller = new AbortController();
+    rulesController = controller;
+    const seq = ++rulesSeq;
+    setRulesLoading(true);
+    setRulesError(null);
+    setRulesForbidden(null);
+    setRulesUnavailable(null);
+    try {
+      const res = await listRules(controller.signal);
+      if (disposed || seq !== rulesSeq) {
+        return;
+      }
+      rulesDirty = false;
+      setRulesData(res);
+    } catch (err) {
+      if (disposed || seq !== rulesSeq || isAbortError(err)) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 403 || err.code === ErrCodeForbidden)) {
+        rulesDirty = false;
+        setRulesData(null);
+        setRulesForbidden(RULES_LOOPBACK_NOTICE);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setRulesData(null);
+        setRulesUnavailable(err.message);
+        return;
+      }
+      setRulesError(formatErrorMessage(err));
+    } finally {
+      if (!disposed && seq === rulesSeq) {
+        setRulesLoading(false);
+      }
+    }
+  }
+
+  async function handleAcceptRule(rule: SuggestedRuleResponse) {
+    if (acceptingRuleKey() !== null || rulesForbidden() !== null) {
+      return;
+    }
+    const req: AcceptRuleRequest = rule.contains
+      ? { contains: rule.contains, category: rule.category }
+      : { exact: rule.exact ?? "", category: rule.category };
+    if (!req.contains && !req.exact) {
+      return;
+    }
+
+    const rowKey = suggestionRowKey(rule);
+    setAcceptingRuleKey(rowKey);
+    setAcceptError(null);
+    setAcceptNotice(null);
+    try {
+      const res = await acceptRule(req);
+      if (disposed) {
+        return;
+      }
+      setAcceptNotice({
+        ok: true,
+        message: `Added ${res.rule.match_type} rule "${res.rule.pattern}" → ${res.rule.category} (#${res.rule.index}).`,
+      });
+      void fetchActiveRules();
+      void fetchSuggestions(appliedSuggestMinHits(), appliedSuggestLimit());
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        setAcceptNotice({
+          ok: false,
+          message: "Rule already exists in active rules; refreshing suggestions.",
+        });
+        void fetchActiveRules();
+        void fetchSuggestions(appliedSuggestMinHits(), appliedSuggestLimit());
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 403 || err.code === ErrCodeForbidden)) {
+        setRulesData(null);
+        setRulesForbidden(RULES_LOOPBACK_NOTICE);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setRulesUnavailable(err.message);
+        return;
+      }
+      setAcceptError(formatErrorMessage(err));
+    } finally {
+      if (!disposed) {
+        setAcceptingRuleKey(null);
       }
     }
   }
@@ -517,6 +664,7 @@ export function CacheView() {
       // Aborting an in-flight apply on unmount cannot roll back proposals already committed.
       learnController?.abort();
       suggestController?.abort();
+      rulesController?.abort();
       clearCopyFeedbackTimer();
       offEscape();
     };
@@ -527,13 +675,18 @@ export function CacheView() {
     if (tab === "explorer" && cacheDirty) {
       void fetchCache(appliedQuery(), appliedLimit(), appliedSource(), appliedNeedsReview());
     }
-    if (tab === "rules" && suggestDirty && !suggestLoading()) {
-      const parsed = parseSuggestDrafts();
-      if (parsed.ok) {
-        void fetchSuggestions(parsed.minHits, parsed.limit);
-      } else {
-        setSuggestUnavailable(null);
-        setSuggestError(parsed.error);
+    if (tab === "rules") {
+      if (suggestDirty && !suggestLoading()) {
+        const parsed = parseSuggestDrafts();
+        if (parsed.ok) {
+          void fetchSuggestions(parsed.minHits, parsed.limit);
+        } else {
+          setSuggestUnavailable(null);
+          setSuggestError(parsed.error);
+        }
+      }
+      if (rulesDirty && !rulesLoading()) {
+        void fetchActiveRules();
       }
     }
   }
@@ -862,6 +1015,7 @@ export function CacheView() {
       return;
     }
     void fetchSuggestions(parsed.minHits, parsed.limit);
+    void fetchActiveRules();
   }
 
   async function handleCopyYaml() {
@@ -1638,6 +1792,22 @@ export function CacheView() {
             </button>
           </form>
 
+          <Show when={acceptNotice()}>
+            {(notice) => (
+              <p role="status" class={notice().ok ? "cache-status-ok" : "notice-banner"}>
+                {notice().message}
+              </p>
+            )}
+          </Show>
+
+          <Show when={acceptError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                {msg()}
+              </p>
+            )}
+          </Show>
+
           <Show when={suggestUnavailable()}>
             {(msg) => (
               <p role="status" class="notice-banner">
@@ -1685,66 +1855,195 @@ export function CacheView() {
                         </th>
                         <th scope="col">Sources</th>
                         <th scope="col">Examples</th>
+                        <th scope="col">Action</th>
                       </tr>
                     </thead>
                     <tbody>
                       <For each={data().suggestions}>
-                        {(rule) => (
-                          <tr>
-                            <td>
-                              <StatusBadge tone={rule.contains ? "muted" : "ok"}>
-                                {rule.contains ? "contains" : "exact"}
-                              </StatusBadge>
-                            </td>
-                            <td>
-                              <code class="cache-mono">{rule.contains ?? rule.exact ?? ""}</code>
-                            </td>
-                            <td>{rule.category}</td>
-                            <td class="num tabular">{rule.total_hits}</td>
-                            <td class="num tabular">{rule.match_count}</td>
-                            <td>{rule.sources.join(", ") || "—"}</td>
-                            <td>{formatExamplesCell(rule.examples)}</td>
-                          </tr>
-                        )}
+                        {(rule) => {
+                          const rowKey = suggestionRowKey(rule);
+                          const patternLabel = rule.contains ?? rule.exact ?? "";
+                          const isAccepting = () => acceptingRuleKey() === rowKey;
+                          return (
+                            <tr>
+                              <td>
+                                <StatusBadge tone={rule.contains ? "muted" : "ok"}>
+                                  {rule.contains ? "contains" : "exact"}
+                                </StatusBadge>
+                              </td>
+                              <td>
+                                <code class="cache-mono">{patternLabel}</code>
+                              </td>
+                              <td>{rule.category}</td>
+                              <td class="num tabular">{rule.total_hits}</td>
+                              <td class="num tabular">{rule.match_count}</td>
+                              <td>{rule.sources.join(", ") || "—"}</td>
+                              <td>{formatExamplesCell(rule.examples)}</td>
+                              <td class="cache-actions-cell">
+                                <button
+                                  type="button"
+                                  class="btn-secondary cache-btn-compact"
+                                  disabled={
+                                    acceptingRuleKey() !== null || rulesForbidden() !== null
+                                  }
+                                  aria-label={`Accept rule ${patternLabel}`}
+                                  onClick={() => void handleAcceptRule(rule)}
+                                >
+                                  {isAccepting() ? "Adding…" : "Accept rule"}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        }}
                       </For>
                     </tbody>
                   </table>
                 </ScrollRegion>
-
-                <div class="card cache-yaml-card">
-                  <div class="cache-yaml-head">
-                    <h3>
-                      <code>config.yaml</code> snippet
-                    </h3>
-                    <button
-                      type="button"
-                      class={[
-                        "btn-secondary",
-                        "cache-copy-btn",
-                        { "cache-copy-btn-copied": copiedFeedback() },
-                      ]}
-                      aria-label="Copy YAML"
-                      onClick={() => void handleCopyYaml()}
-                    >
-                      <Show when={copiedFeedback()} fallback="Copy YAML">
-                        <StatusIcon tone="ok" class="cache-copy-icon" />
-                        <span>Copied!</span>
-                      </Show>
-                    </button>
-                  </div>
-                  <Show when={copyStatus()}>
-                    {(status) => (
-                      <p role="status" class={status().ok ? "cache-status-ok" : "notice-banner"}>
-                        {status().message}
-                      </p>
-                    )}
-                  </Show>
-                  <ScrollRegion as="pre" class="cache-yaml-pre" label="Suggested config.yaml rules">
-                    <code>{yamlSnippet()}</code>
-                  </ScrollRegion>
-                </div>
               </Show>
             )}
+          </Show>
+
+          <div class="card cache-rules-card">
+            <div class="cache-rules-head">
+              <h3>Active rules</h3>
+              <Show when={rulesData()}>
+                {(data) => (
+                  <div class="cache-rules-counts">
+                    <StatusBadge tone="muted" class="tabular">
+                      Total: {data().counts.total}
+                    </StatusBadge>
+                    <StatusBadge tone="ok" class="tabular">
+                      Exact: {data().counts.exact}
+                    </StatusBadge>
+                    <StatusBadge tone="muted" class="tabular">
+                      Contains: {data().counts.contains}
+                    </StatusBadge>
+                    <StatusBadge tone="warn" class="tabular">
+                      Regex: {data().counts.regex}
+                    </StatusBadge>
+                  </div>
+                )}
+              </Show>
+            </div>
+
+            <Show when={rulesForbidden()}>
+              {(msg) => (
+                <p role="status" class="notice-banner">
+                  {msg()}
+                </p>
+              )}
+            </Show>
+
+            <Show when={rulesUnavailable()}>
+              {(msg) => (
+                <p role="status" class="notice-banner">
+                  Active rules unavailable: {msg()}
+                </p>
+              )}
+            </Show>
+
+            <Show when={rulesError()}>
+              {(msg) => (
+                <p role="alert" class="error-banner">
+                  {msg()}
+                </p>
+              )}
+            </Show>
+
+            <Show when={rulesLoading() && !rulesData()}>
+              <LoadingSkeleton label="Loading active rules…" rows={3} />
+            </Show>
+
+            <Show when={rulesData()}>
+              {(data) => (
+                <>
+                  <Show when={!data().valid}>
+                    <p role="alert" class="error-banner">
+                      Invalid categorization rules in <code>config.yaml</code>:{" "}
+                      {data().error || "check rule syntax"}
+                    </p>
+                  </Show>
+                  <Show
+                    when={data().rules.length > 0}
+                    fallback={
+                      <p class="empty-state">
+                        No categorization rules configured in <code>config.yaml</code> yet.
+                      </p>
+                    }
+                  >
+                    <ScrollRegion label="Active categorization rules table">
+                      <table class="runs-table">
+                        <thead>
+                          <tr>
+                            <th scope="col" class="num">
+                              #
+                            </th>
+                            <th scope="col">Type</th>
+                            <th scope="col">Pattern</th>
+                            <th scope="col">Provider</th>
+                            <th scope="col">Category</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <For each={data().rules}>
+                            {(rule) => (
+                              <tr>
+                                <td class="num tabular">{rule.index}</td>
+                                <td>
+                                  <StatusBadge tone={ruleMatchTone(rule.match_type)}>
+                                    {rule.match_type || "invalid"}
+                                  </StatusBadge>
+                                </td>
+                                <td>
+                                  <code class="cache-mono">{rule.pattern || "—"}</code>
+                                </td>
+                                <td>{rule.provider || "All"}</td>
+                                <td>{rule.category || "—"}</td>
+                              </tr>
+                            )}
+                          </For>
+                        </tbody>
+                      </table>
+                    </ScrollRegion>
+                  </Show>
+                </>
+              )}
+            </Show>
+          </div>
+
+          <Show when={(suggestData()?.suggestions.length ?? 0) > 0}>
+            <div class="card cache-yaml-card">
+              <div class="cache-yaml-head">
+                <h3>
+                  <code>config.yaml</code> snippet
+                </h3>
+                <button
+                  type="button"
+                  class={[
+                    "btn-secondary",
+                    "cache-copy-btn",
+                    { "cache-copy-btn-copied": copiedFeedback() },
+                  ]}
+                  aria-label="Copy YAML"
+                  onClick={() => void handleCopyYaml()}
+                >
+                  <Show when={copiedFeedback()} fallback="Copy YAML">
+                    <StatusIcon tone="ok" class="cache-copy-icon" />
+                    <span>Copied!</span>
+                  </Show>
+                </button>
+              </div>
+              <Show when={copyStatus()}>
+                {(status) => (
+                  <p role="status" class={status().ok ? "cache-status-ok" : "notice-banner"}>
+                    {status().message}
+                  </p>
+                )}
+              </Show>
+              <ScrollRegion as="pre" class="cache-yaml-pre" label="Suggested config.yaml rules">
+                <code>{yamlSnippet()}</code>
+              </ScrollRegion>
+            </div>
           </Show>
         </section>
       </Show>
