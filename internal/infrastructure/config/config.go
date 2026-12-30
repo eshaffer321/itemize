@@ -45,6 +45,7 @@ type Config struct {
 	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse or had non-fatal warnings
 	LoadError      error               `yaml:"-"` // Populated when config.yaml existed on disk but failed to read or parse
 	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
+	ConfigPath     string              `yaml:"-"` // Resolved path of the loaded config YAML file (empty when env-only)
 	baseOwners     *Config             // Pre-overlay config snapshot captured before MergeOwnersFromFile in LoadOrEnv
 }
 
@@ -355,6 +356,12 @@ func loadRaw(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.FromConfigFile = true
+	cleanPath := filepath.Clean(path)
+	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
+		cfg.ConfigPath = absPath
+	} else {
+		cfg.ConfigPath = cleanPath
+	}
 
 	return &cfg, nil
 }

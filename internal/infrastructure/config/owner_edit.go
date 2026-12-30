@@ -34,7 +34,25 @@ func cloneConfig(c *Config) *Config {
 	cp.Providers.Costco.AccountOwners = maps.Clone(c.Providers.Costco.AccountOwners)
 	cp.Providers.Amazon.AccountOwners = maps.Clone(c.Providers.Amazon.AccountOwners)
 	cp.Providers.Target.AccountOwners = maps.Clone(c.Providers.Target.AccountOwners)
+	cp.Categorizer.Rules = slices.Clone(c.Categorizer.Rules)
+	cp.Categorizer.ExcludeCategories = slices.Clone(c.Categorizer.ExcludeCategories)
+	cp.Categorizer.PromptHints = slices.Clone(c.Categorizer.PromptHints)
+	cp.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	return &cp
+}
+
+// Clone returns an isolated copy of c with slices and owner maps deep-copied
+// so concurrent readers and snapshot publishers never share mutable collections.
+func (c *Config) Clone() *Config {
+	return cloneConfig(c)
+}
+
+// WithCategorizerRules returns an isolated copy of c with Categorizer.Rules
+// replaced by a defensive copy of rules.
+func (c *Config) WithCategorizerRules(rules []CategorizationRule) *Config {
+	cp := cloneConfig(c)
+	cp.Categorizer.Rules = slices.Clone(rules)
+	return cp
 }
 
 // CloneBaseOwners returns an isolated copy of c suitable for read-only target

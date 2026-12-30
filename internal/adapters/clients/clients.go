@@ -279,20 +279,7 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 
 // CompileCategorizerRules validates and compiles config-level categorization rules.
 func CompileCategorizerRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, error) {
-	if len(cfgRules) == 0 {
-		return nil, nil
-	}
-	specs := make([]categorizer.RuleSpec, len(cfgRules))
-	for i, r := range cfgRules {
-		specs[i] = categorizer.RuleSpec{
-			Exact:    r.Exact,
-			Contains: r.Contains,
-			Regex:    r.Regex,
-			Provider: r.Provider,
-			Category: r.Category,
-		}
-	}
-	return categorizer.CompileRules(specs)
+	return config.CompileCategorizerRules(cfgRules)
 }
 
 // EligibleCategories filters Monarch categories down to active, non-excluded
