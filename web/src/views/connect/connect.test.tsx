@@ -709,7 +709,7 @@ describe("ConnectView", () => {
 
     // javascript: auth_url is strictly rejected and never rendered as an anchor.
     const openRouterCard = findCard(container, "OpenRouter");
-    findButton(openRouterCard, "Connect OpenRouter")?.click();
+    findButton(openRouterCard, "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(openRouterCard.querySelector("a")).toBeNull();
@@ -1419,7 +1419,7 @@ describe("ConnectView", () => {
       costcoSelect.dispatchEvent(new Event("change", { bubbles: true }));
       flush();
     }
-    findButton(costcoCard, "Connect")?.click();
+    findButton(costcoCard, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(costcoStartBody).toBe(JSON.stringify({ account: "default" }));
@@ -1594,7 +1594,7 @@ describe("ConnectView", () => {
     findButton(walmartCard, "Disconnect")?.click();
     flush();
     expect(findButton(walmartCard, "Confirm disconnect")).toBeDefined();
-    findButton(walmartCard, "Connect")?.click();
+    findButton(walmartCard, "Reconnect")?.click();
     flush();
     expect(walmartCard.querySelector(".inline-confirm")).toBeNull();
     expect(findButton(walmartCard, "Disconnect")?.disabled).toBe(true);
@@ -1610,7 +1610,7 @@ describe("ConnectView", () => {
       expect(walmartCard.textContent).toContain("Failed");
       expect(walmartCard.textContent).toContain("invalid login");
       expect(findButton(walmartCard, "Cancel")).toBeUndefined();
-      expect(findButton(walmartCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(walmartCard, "Reconnect")?.disabled).toBe(false);
     });
 
     const costcoCard = findCard(container, "Costco");
@@ -1684,7 +1684,7 @@ describe("ConnectView", () => {
       customInput.dispatchEvent(new Event("input", { bubbles: true }));
       flush();
 
-      findButton(costcoCard, "Connect")?.click();
+      findButton(costcoCard, "Reconnect")?.click();
       flush();
       expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain(
         "Enter an account name or choose Default account.",
@@ -1792,7 +1792,7 @@ describe("ConnectView", () => {
     });
 
     const refreshedWalmart = findCard(container, "Walmart");
-    findButton(refreshedWalmart, "Connect")?.click();
+    findButton(refreshedWalmart, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(followupConnectBody).toBe(JSON.stringify({}));
@@ -1885,7 +1885,7 @@ describe("ConnectView", () => {
     flush();
     findButton(walmartCard, "Confirm disconnect")?.click();
     flush();
-    expect(findButton(walmartCard, "Connect")?.disabled).toBe(true);
+    expect(findButton(walmartCard, "Reconnect")?.disabled).toBe(true);
     expect(walmartCard.querySelector("select")?.disabled).toBe(true);
     expect(findButton(walmartCard, "Confirm disconnect")?.disabled).toBe(true);
     expect(findButton(walmartCard, "Keep connected")?.disabled).toBe(true);
@@ -1895,13 +1895,13 @@ describe("ConnectView", () => {
     flush();
     findButton(costcoCard, "Confirm disconnect")?.click();
     flush();
-    expect(findButton(costcoCard, "Connect")?.disabled).toBe(true);
+    expect(findButton(costcoCard, "Reconnect")?.disabled).toBe(true);
     expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(true);
     expect(costcoCard.querySelector("select")?.disabled).toBe(true);
     expect(findButton(costcoCard, "Confirm disconnect")?.disabled).toBe(true);
     // Walmart's Disconnect button re-renders when confirm moves to Costco, and stays disabled.
     expect(findButton(walmartCard, "Disconnect")?.disabled).toBe(true);
-    expect(findButton(walmartCard, "Connect")?.disabled).toBe(true);
+    expect(findButton(walmartCard, "Reconnect")?.disabled).toBe(true);
     expect(walmartCard.querySelector("select")?.disabled).toBe(true);
 
     // Resolving Costco unlocks Costco without unlocking Walmart.
@@ -1913,7 +1913,7 @@ describe("ConnectView", () => {
       const updatedWalmart = findCard(container, "Walmart");
       expect(findButton(updatedCostco, "Connect")?.disabled).toBe(false);
       expect(findButton(updatedCostco, "Submit paste")?.disabled).toBe(false);
-      expect(findButton(updatedWalmart, "Connect")?.disabled).toBe(true);
+      expect(findButton(updatedWalmart, "Reconnect")?.disabled).toBe(true);
       expect(findButton(updatedWalmart, "Disconnect")?.disabled).toBe(true);
     });
 
@@ -1938,11 +1938,11 @@ describe("ConnectView", () => {
       expect(findButton(credRow, "Confirm disconnect")).toBeDefined();
     });
 
-    // While DELETE /api/auth/openrouter is in flight, OAuth Connect OpenRouter stays disabled.
+    // While DELETE /api/auth/openrouter is in flight, OAuth Reconnect OpenRouter stays disabled.
     const openRouterCard = findCard(container, "OpenRouter");
     findButton(credRow, "Confirm disconnect")?.click();
     flush();
-    expect(findButton(openRouterCard, "Connect OpenRouter")?.disabled).toBe(true);
+    expect(findButton(openRouterCard, "Reconnect OpenRouter")?.disabled).toBe(true);
     expect(findButton(credRow, "Confirm disconnect")?.disabled).toBe(true);
 
     authDone = true;
@@ -2378,14 +2378,14 @@ describe("ConnectView", () => {
       flush();
       expect(disconnectCalls).toBe(2);
       expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
-      expect(findButton(findCard(container, "OpenRouter"), "Connect OpenRouter")?.disabled).toBe(
+      expect(findButton(findCard(container, "OpenRouter"), "Reconnect OpenRouter")?.disabled).toBe(
         false,
       );
     });
 
     // 6. pollAuthOnce 401 -> propagates to TokenPrompt and clears token.
     const routerCard = findCard(container, "OpenRouter");
-    findButton(routerCard, "Connect OpenRouter")?.click();
+    findButton(routerCard, "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(findButton(routerCard, "Cancel")).toBeDefined();
@@ -2412,7 +2412,7 @@ describe("ConnectView", () => {
       flush();
       expect(container2.textContent).toContain("OpenRouter");
     });
-    findButton(findCard(container2, "OpenRouter"), "Connect OpenRouter")?.click();
+    findButton(findCard(container2, "OpenRouter"), "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(findButton(findCard(container2, "OpenRouter"), "Cancel")).toBeDefined();
@@ -2592,7 +2592,7 @@ describe("ConnectView", () => {
 
     // (a) handleCancelConnect 500 stops polling and unlocks controls; 403 preserves token.
     const costcoCard = findCard(container, "Costco");
-    findButton(costcoCard, "Connect")?.click();
+    findButton(costcoCard, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(findButton(costcoCard, "Cancel")).toBeDefined();
@@ -2604,7 +2604,7 @@ describe("ConnectView", () => {
       expect(costcoCard.querySelector('[role="alert"]')?.textContent).toContain("cancel failed");
       expect(findButton(costcoCard, "Retry status")).toBeDefined();
       expect(findButton(costcoCard, "Dismiss")).toBeDefined();
-      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(costcoCard, "Reconnect")?.disabled).toBe(false);
       expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(false);
     });
     await vi.advanceTimersByTimeAsync(2000);
@@ -2624,7 +2624,7 @@ describe("ConnectView", () => {
     flush();
 
     // (b1) handleDisconnectTarget 500 on live flow stops polling and unlocks controls.
-    findButton(costcoCard, "Connect")?.click();
+    findButton(costcoCard, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(costcoStartCalls).toBe(2);
@@ -2641,13 +2641,13 @@ describe("ConnectView", () => {
       );
       expect(findButton(costcoCard, "Retry status")).toBeDefined();
       expect(findButton(costcoCard, "Dismiss")).toBeDefined();
-      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(costcoCard, "Reconnect")?.disabled).toBe(false);
     });
     await vi.advanceTimersByTimeAsync(2000);
     expect(costcoPollCalls).toBe(0);
 
-    // (c1) Clicking Connect after poll-stopped non-terminal flow when start returns 429 keeps Retry status/Dismiss.
-    findButton(costcoCard, "Connect")?.click();
+    // (c1) Clicking Reconnect after poll-stopped non-terminal flow when start returns 429 keeps Retry status/Dismiss.
+    findButton(costcoCard, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(costcoStartCalls).toBe(3);
@@ -2656,13 +2656,13 @@ describe("ConnectView", () => {
       );
       expect(findButton(costcoCard, "Retry status")).toBeDefined();
       expect(findButton(costcoCard, "Dismiss")).toBeDefined();
-      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(costcoCard, "Reconnect")?.disabled).toBe(false);
       expect(findButton(costcoCard, "Submit paste")?.disabled).toBe(false);
     });
 
     // (b2) handleDisconnectTarget 409 Conflict on live flow restarts poll immediately and completes.
     const walmartCard = findCard(container, "Walmart");
-    findButton(walmartCard, "Connect")?.click();
+    findButton(walmartCard, "Reconnect")?.click();
     await vi.waitFor(() => {
       flush();
       expect(findButton(walmartCard, "Cancel")).toBeDefined();
@@ -2680,7 +2680,7 @@ describe("ConnectView", () => {
 
     // (b3) handleDisconnectAuth 409 Conflict on live OAuth flow restarts poll immediately and completes.
     const openRouterCard = findCard(container, "OpenRouter");
-    findButton(openRouterCard, "Connect OpenRouter")?.click();
+    findButton(openRouterCard, "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(findButton(openRouterCard, "Cancel")).toBeDefined();
@@ -2701,7 +2701,7 @@ describe("ConnectView", () => {
 
     // (b4) handleDisconnectAuth 500 on live OAuth flow stops polling and exposes Retry status/Dismiss.
     const orCard2 = findCard(container, "OpenRouter");
-    findButton(orCard2, "Connect OpenRouter")?.click();
+    findButton(orCard2, "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(authStartCalls).toBe(2);
@@ -2719,20 +2719,20 @@ describe("ConnectView", () => {
       expect(container.textContent).toContain("oauth delete failed");
       expect(findButton(orCard2, "Retry status")).toBeDefined();
       expect(findButton(orCard2, "Dismiss")).toBeDefined();
-      expect(findButton(orCard2, "Connect OpenRouter")?.disabled).toBe(false);
+      expect(findButton(orCard2, "Reconnect OpenRouter")?.disabled).toBe(false);
     });
     await vi.advanceTimersByTimeAsync(2000);
     expect(authPollCalls).toBe(1);
 
-    // (c2) Clicking Connect OpenRouter after poll-stopped flow when start fails keeps Retry status/Dismiss.
-    findButton(orCard2, "Connect OpenRouter")?.click();
+    // (c2) Clicking Reconnect OpenRouter after poll-stopped flow when start fails keeps Retry status/Dismiss.
+    findButton(orCard2, "Reconnect OpenRouter")?.click();
     await vi.waitFor(() => {
       flush();
       expect(authStartCalls).toBe(3);
       expect(orCard2.querySelector('[role="alert"]')?.textContent).toContain("auth start failed");
       expect(findButton(orCard2, "Retry status")).toBeDefined();
       expect(findButton(orCard2, "Dismiss")).toBeDefined();
-      expect(findButton(orCard2, "Connect OpenRouter")?.disabled).toBe(false);
+      expect(findButton(orCard2, "Reconnect OpenRouter")?.disabled).toBe(false);
     });
   });
 
@@ -3838,7 +3838,7 @@ describe("ConnectView", () => {
 
     // Start OpenRouter OAuth flow -> while start is in flight, API-key submit must be disabled.
     const orCard = findCard(container, "OpenRouter");
-    findButton(orCard, "Connect OpenRouter")?.click();
+    findButton(orCard, "Reconnect OpenRouter")?.click();
     flush();
     expect(findButton(container, "Save & verify key")?.disabled).toBe(true);
 
@@ -3909,7 +3909,7 @@ describe("ConnectView", () => {
 
     // Start OpenRouter OAuth -> Save and Reset to default must disable while OAuth start is busy.
     const orCard = findCard(container, "OpenRouter");
-    findButton(orCard, "Connect OpenRouter")?.click();
+    findButton(orCard, "Reconnect OpenRouter")?.click();
     flush();
     expect(findButton(credRow ?? container, "Save")?.disabled).toBe(true);
     expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(true);
@@ -4145,6 +4145,127 @@ describe("ConnectView", () => {
       const rows = Array.from(container.querySelectorAll<HTMLElement>(".connect-cred-row"));
       const openaiRow = rows.find((r) => r.textContent?.includes("OpenAI"));
       expect(openaiRow?.textContent).toContain("Active");
+    });
+  });
+
+  it("enforces CTA hierarchy (primary Connect on disconnected, secondary Reconnect + ghost Disconnect on connected) and hides empty CLI-only section", async () => {
+    vi.stubGlobal(
+      "fetch",
+      mockDefaultFetch((url) => {
+        if (url === "/api/providers") {
+          return Promise.resolve(
+            jsonResponse({
+              providers: sampleProviders.providers.filter((p) => p.provider === "walmart"),
+            }),
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Monarch Money");
+      expect(container.textContent).toContain("Walmart");
+    });
+
+    // Disconnected target -> primary Connect CTA + pill Not connected.
+    const monarchCard = findCard(container, "Monarch Money");
+    const monarchBtn = findButton(monarchCard, "Connect");
+    expect(monarchBtn?.classList.contains("btn-primary")).toBe(true);
+    expect(monarchCard.querySelector(".badge-pill")?.textContent).toBe("Not connected");
+
+    // Connected target -> secondary Reconnect CTA + ghost-danger Disconnect + inline Connected.
+    const walmartCard = findCard(container, "Walmart");
+    const walmartReconnect = findButton(walmartCard, "Reconnect");
+    const walmartDisconnect = findButton(walmartCard, "Disconnect");
+    expect(walmartReconnect?.classList.contains("btn-secondary")).toBe(true);
+    expect(walmartReconnect?.classList.contains("btn-primary")).toBe(false);
+    expect(walmartDisconnect?.classList.contains("btn-ghost-danger")).toBe(true);
+    expect(walmartCard.querySelector(".badge-inline")?.textContent).toBe("Connected");
+
+    // OAuth CTA hierarchy: disconnected ChatGPT -> primary; connected OpenRouter -> secondary Reconnect.
+    const chatgptBtn = findButton(findCard(container, "ChatGPT"), "Connect ChatGPT");
+    expect(chatgptBtn?.classList.contains("btn-primary")).toBe(true);
+    const openRouterBtn = findButton(findCard(container, "OpenRouter"), "Reconnect OpenRouter");
+    expect(openRouterBtn?.classList.contains("btn-secondary")).toBe(true);
+
+    // Empty CLI-only providers subsection is completely omitted (no filler copy).
+    expect(container.textContent).not.toContain("CLI-only providers");
+    expect(container.textContent).not.toContain("No additional CLI-only providers.");
+  });
+
+  it("keeps provider refresh 503 feedback visible when no CLI-only providers exist and marks expired OAuth with primary Reconnect", async () => {
+    let providerCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      mockDefaultFetch((url, init) => {
+        if (url === "/api/providers") {
+          providerCalls += 1;
+          if (providerCalls === 1) {
+            return Promise.resolve(
+              jsonResponse({
+                providers: sampleProviders.providers.filter((p) => p.provider === "walmart"),
+                count: 1,
+              }),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse(
+              { code: "service_unavailable", message: "provider registry unavailable" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url === "/api/auth/status") {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              credentials: [
+                {
+                  ...sampleAuthStatus.credentials[0],
+                  expired: true,
+                },
+              ],
+            }),
+          );
+        }
+        if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse({
+              flow_id: "monarch-done-1",
+              target: "monarch",
+              state: "completed",
+              message: "Connected.",
+              connection: { target: "monarch", storage_backend: "keyring" },
+            }),
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("OpenRouter");
+    });
+
+    // Expired OAuth credential renders Expired pill + primary Reconnect CTA + no inline Connected badge.
+    const orCard = findCard(container, "OpenRouter");
+    expect(orCard.querySelector(".badge-pill")?.textContent).toBe("Expired");
+    expect(orCard.querySelector(".badge-inline")).toBeNull();
+    expect(findButton(orCard, "Reconnect OpenRouter")?.classList.contains("btn-primary")).toBe(
+      true,
+    );
+
+    // Complete a connection when provider refresh returns 503 -> CLI-only subsection reveals refresh alert.
+    findButton(findCard(container, "Monarch Money"), "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Could not refresh providers");
     });
   });
 });

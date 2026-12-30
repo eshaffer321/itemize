@@ -1091,5 +1091,19 @@ describe("App Health view", () => {
       expect(region.getAttribute("tabindex")).toBe("0");
       expect(region.getAttribute("aria-label")?.trim().length).toBeGreaterThan(0);
     }
+
+    // Health masthead, 4-item Subsystems strip, and clickable Attention drill-down links.
+    expect(container.querySelector(".page-masthead h2")?.textContent).toBe("System Health");
+    expect(container.querySelectorAll(".health-subsystems-strip .telemetry-cell")).toHaveLength(4);
+    const attentionLinks = Array.from(
+      container.querySelectorAll<HTMLAnchorElement>(".health-attention-strip a"),
+    ).map((a) => a.getAttribute("href"));
+    expect(attentionLinks).toEqual([
+      "/orders?status=pending",
+      "/orders?status=provisional",
+      "/orders?status=failed",
+      "/unmatched",
+      "/unmatched",
+    ]);
   });
 });

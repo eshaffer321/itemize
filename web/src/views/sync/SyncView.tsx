@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { ChevronRightIcon } from "../../components/Icons";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
 import { ScrollRegion } from "../../components/ScrollRegion";
@@ -75,6 +76,29 @@ function isAbortError(err: unknown): boolean {
   return (
     (err instanceof DOMException && err.name === "AbortError") ||
     (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function isProposalReady(status: string | undefined): boolean {
+  return status === "ready" || status === "staged";
+}
+
+function isProposalRenderable(
+  proposal: StagedProposalResponse | undefined,
+  hasApplyError: boolean,
+): boolean {
+  if (!proposal) {
+    return false;
+  }
+  if (hasApplyError) {
+    return true;
+  }
+  return (
+    isProposalReady(proposal.status) ||
+    proposal.status === "applying" ||
+    proposal.status === "applied" ||
+    proposal.status === "expired" ||
+    proposal.status === "failed"
   );
 }
 
@@ -544,7 +568,7 @@ function OrderReportCard(props: {
                                 </Show>
                                 <Show when={stagedOverride()}>
                                   {(ov) => (
-                                    <StatusBadge tone="ok">
+                                    <StatusBadge tone="ok" variant="pill">
                                       override → {ov().category_name}
                                     </StatusBadge>
                                   )}
@@ -1000,6 +1024,14 @@ export function SyncView() {
   const [maxOrders, setMaxOrders] = createSignal(prefill.maxOrders ?? "");
   const [force, setForce] = createSignal(false);
   const [noCache, setNoCache] = createSignal(false);
+  const initialAdvancedOpen = Boolean(prefill.account || prefill.orderId || prefill.maxOrders);
+  const [advancedOpen, setAdvancedOpen] = createSignal(initialAdvancedOpen);
+  let advancedOpenSnapshot = initialAdvancedOpen;
+
+  function setAdvancedDisclosure(open: boolean) {
+    advancedOpenSnapshot = open;
+    setAdvancedOpen(open);
+  }
 
   const [launching, setLaunching] = createSignal(false);
   const [launchError, setLaunchError] = createSignal<string | null>(null);
@@ -1640,7 +1672,7 @@ export function SyncView() {
     }
     const jobId = job.job_id;
     return {
-      canStage: job.staged_proposal?.status === "ready",
+      canStage: isProposalReady(job.staged_proposal?.status),
       isApplying: () => applyingJobId() === jobId,
       categories: eligibleCategories,
       categoryMap: eligibleCategoryMap,
@@ -1937,6 +1969,7 @@ export function SyncView() {
 
     const maxOrdersParsed = parseIntField(maxOrders(), 0, 1000, "Max orders");
     if (typeof maxOrdersParsed === "string") {
+      setAdvancedDisclosure(true);
       setValidationError(maxOrdersParsed);
       return;
     }
@@ -1946,6 +1979,7 @@ export function SyncView() {
       const provider = effectiveProvider();
       const trimmedOrderId = orderId().trim();
       if (provider === "walmart" && trimmedOrderId !== "") {
+        setAdvancedDisclosure(true);
         setValidationError("Order ID is not supported for the walmart provider.");
         return;
       }
@@ -2071,18 +2105,52 @@ export function SyncView() {
     return data.offset + data.runs.length < data.total_count;
   };
 
+  const advancedActiveCount = createMemo(() => {
+    let count = 0;
+    if (mode() === "single" && account().trim() !== "") {
+      count += 1;
+    }
+    if (mode() === "single" && orderId().trim() !== "") {
+      count += 1;
+    }
+    if (maxOrders().trim() !== "") {
+      count += 1;
+    }
+    if (force()) {
+      count += 1;
+    }
+    if (noCache()) {
+      count += 1;
+    }
+    if (mode() === "multi" && failFast()) {
+      count += 1;
+    }
+    return count;
+  });
+
+  const showActiveJobsSection = createMemo(
+    () => activeJobs().length > 0 || Boolean(jobsError()) || Boolean(pollError()),
+  );
+
   return (
     <div class="sync-stack">
       {authGuard()}
 
-      <section class="sync-section" aria-labelledby="sync-launcher-heading">
-        <div class="section-head">
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Reconcile</p>
           <h2 id="sync-launcher-heading">Launch sync</h2>
-          <div class="tabs" role="tablist" aria-label="Sync mode">
+          <p class="page-subtitle">
+            Preview retailer categorizations safely with dry-run, or write reconciled splits to
+            Monarch.
+          </p>
+        </div>
+        <div class="page-masthead-actions">
+          <div class="segmented-control" role="tablist" aria-label="Sync mode">
             <button
               type="button"
               role="tab"
-              class="tab"
+              class="segmented-tab"
               aria-selected={mode() === "single" ? "true" : "false"}
               onClick={() => {
                 setMode("single");
@@ -2097,7 +2165,7 @@ export function SyncView() {
             <button
               type="button"
               role="tab"
-              class="tab"
+              class="segmented-tab"
               aria-selected={mode() === "multi" ? "true" : "false"}
               onClick={() => {
                 setMode("multi");
@@ -2111,7 +2179,9 @@ export function SyncView() {
             </button>
           </div>
         </div>
+      </header>
 
+      <section class="sync-section" aria-labelledby="sync-launcher-heading">
         <Show when={providersUnavailable()}>
           {(msg) => (
             <p role="status" class="notice-banner">
@@ -2140,167 +2210,153 @@ export function SyncView() {
           <Show
             when={mode() === "single"}
             fallback={
-              <Show
-                when={providerTargets().length > 0}
-                fallback={
-                  <div class="sync-field-grid">
-                    <div class="field">
-                      <label for="sync-multi-providers">Include targets (optional)</label>
-                      <input
-                        id="sync-multi-providers"
-                        class="input"
-                        type="text"
-                        placeholder="e.g. costco, amazon:wife"
-                        value={multiProvidersRaw()}
-                        onInput={(e) => {
-                          setMultiProvidersRaw(e.currentTarget.value);
-                          setLiveConfirmed(false);
-                        }}
-                      />
-                      <p class="sync-field-hint">Comma-separated; leave empty for all enabled.</p>
+              <>
+                <Show
+                  when={providerTargets().length > 0}
+                  fallback={
+                    <div class="sync-field-grid">
+                      <div class="field">
+                        <label for="sync-multi-providers">Include targets (optional)</label>
+                        <input
+                          id="sync-multi-providers"
+                          class="input"
+                          type="text"
+                          placeholder="e.g. costco, amazon:wife"
+                          value={multiProvidersRaw()}
+                          onInput={(e) => {
+                            setMultiProvidersRaw(e.currentTarget.value);
+                            setLiveConfirmed(false);
+                          }}
+                        />
+                        <p class="sync-field-hint">Comma-separated; leave empty for all enabled.</p>
+                      </div>
+                      <div class="field">
+                        <label for="sync-multi-exclude">Exclude targets (optional)</label>
+                        <input
+                          id="sync-multi-exclude"
+                          class="input"
+                          type="text"
+                          placeholder="e.g. walmart"
+                          value={multiExcludeRaw()}
+                          onInput={(e) => {
+                            setMultiExcludeRaw(e.currentTarget.value);
+                            setLiveConfirmed(false);
+                          }}
+                        />
+                      </div>
                     </div>
-                    <div class="field">
-                      <label for="sync-multi-exclude">Exclude targets (optional)</label>
-                      <input
-                        id="sync-multi-exclude"
-                        class="input"
-                        type="text"
-                        placeholder="e.g. walmart"
-                        value={multiExcludeRaw()}
-                        onInput={(e) => {
-                          setMultiExcludeRaw(e.currentTarget.value);
-                          setLiveConfirmed(false);
-                        }}
-                      />
+                  }
+                >
+                  <fieldset class="sync-fieldset">
+                    <legend>Include targets (leave unchecked for all runnable)</legend>
+                    <div class="sync-target-grid">
+                      <For each={providerTargets()}>
+                        {(target) => (
+                          <label class="sync-target-option">
+                            <input
+                              type="checkbox"
+                              checked={selectedMultiTargets().includes(target.target)}
+                              onChange={(e) =>
+                                toggleTargetSelection(
+                                  target.target,
+                                  e.currentTarget.checked,
+                                  setSelectedMultiTargets,
+                                )
+                              }
+                            />
+                            <ProviderMark provider={target.provider} size="sm" />
+                            <span>{target.display_name}</span>
+                            <StatusBadge
+                              tone={badgeClassToTone(providerStatusClass(target.status))}
+                            >
+                              {target.status}
+                            </StatusBadge>
+                          </label>
+                        )}
+                      </For>
                     </div>
+                  </fieldset>
+                  <fieldset class="sync-fieldset">
+                    <legend>Exclude targets (optional)</legend>
+                    <div class="sync-target-grid">
+                      <For each={providerTargets()}>
+                        {(target) => (
+                          <label class="sync-target-option">
+                            <input
+                              type="checkbox"
+                              checked={excludedMultiTargets().includes(target.target)}
+                              onChange={(e) =>
+                                toggleTargetSelection(
+                                  target.target,
+                                  e.currentTarget.checked,
+                                  setExcludedMultiTargets,
+                                )
+                              }
+                            />
+                            <ProviderMark provider={target.provider} size="sm" />
+                            <span>{target.display_name}</span>
+                            <span class="meta-label">({target.target})</span>
+                          </label>
+                        )}
+                      </For>
+                    </div>
+                  </fieldset>
+                </Show>
+
+                <div class="sync-primary-row">
+                  <div class="field sync-lookback-field">
+                    <label for="sync-lookback-days">Lookback days</label>
+                    <input
+                      id="sync-lookback-days"
+                      class="input tabular"
+                      type="text"
+                      inputmode="numeric"
+                      placeholder="Provider default"
+                      value={lookbackDays()}
+                      onInput={(e) => {
+                        setLookbackDays(e.currentTarget.value);
+                        setLiveConfirmed(false);
+                        setValidationError(null);
+                      }}
+                    />
                   </div>
-                }
-              >
-                <fieldset class="sync-fieldset">
-                  <legend>Include targets (leave unchecked for all runnable)</legend>
-                  <div class="sync-target-grid">
-                    <For each={providerTargets()}>
-                      {(target) => (
-                        <label class="sync-target-option">
-                          <input
-                            type="checkbox"
-                            checked={selectedMultiTargets().includes(target.target)}
-                            onChange={(e) =>
-                              toggleTargetSelection(
-                                target.target,
-                                e.currentTarget.checked,
-                                setSelectedMultiTargets,
-                              )
-                            }
-                          />
-                          <ProviderMark provider={target.provider} size="sm" />
-                          <span>{target.display_name}</span>
-                          <StatusBadge tone={badgeClassToTone(providerStatusClass(target.status))}>
-                            {target.status}
-                          </StatusBadge>
-                        </label>
-                      )}
-                    </For>
-                  </div>
-                </fieldset>
-                <fieldset class="sync-fieldset">
-                  <legend>Exclude targets (optional)</legend>
-                  <div class="sync-target-grid">
-                    <For each={providerTargets()}>
-                      {(target) => (
-                        <label class="sync-target-option">
-                          <input
-                            type="checkbox"
-                            checked={excludedMultiTargets().includes(target.target)}
-                            onChange={(e) =>
-                              toggleTargetSelection(
-                                target.target,
-                                e.currentTarget.checked,
-                                setExcludedMultiTargets,
-                              )
-                            }
-                          />
-                          <ProviderMark provider={target.provider} size="sm" />
-                          <span>{target.display_name}</span>
-                          <span class="meta-label">({target.target})</span>
-                        </label>
-                      )}
-                    </For>
-                  </div>
-                </fieldset>
-              </Show>
+                </div>
+              </>
             }
           >
-            <div class="sync-field-grid">
-              <div class="field">
+            <div class="sync-primary-row">
+              <div class="field sync-provider-field">
                 <label for="sync-provider">Provider</label>
-                <select
-                  id="sync-provider"
-                  class="select"
-                  value={effectiveProvider()}
-                  onChange={(e) => handleProviderChange(e.currentTarget.value)}
-                >
-                  <For each={providerNames()}>{(name) => <option value={name}>{name}</option>}</For>
-                </select>
+                <div class="sync-provider-select-wrap">
+                  <ProviderMark provider={effectiveProvider()} size="sm" />
+                  <select
+                    id="sync-provider"
+                    class="select"
+                    value={effectiveProvider()}
+                    onChange={(e) => handleProviderChange(e.currentTarget.value)}
+                  >
+                    <For each={providerNames()}>
+                      {(name) => <option value={name}>{name}</option>}
+                    </For>
+                  </select>
+                </div>
               </div>
 
-              <Show when={selectedProviderSupportsAccounts()}>
-                <div class="field">
-                  <label for="sync-account">Account (optional)</label>
-                  <input
-                    id="sync-account"
-                    class="input"
-                    type="text"
-                    list="sync-account-options"
-                    placeholder="Default account"
-                    value={account()}
-                    onInput={(e) => {
-                      setAccount(e.currentTarget.value);
-                      setLiveConfirmed(false);
-                    }}
-                  />
-                  <datalist id="sync-account-options">
-                    <For each={discoveredAccounts()}>{(acct) => <option value={acct} />}</For>
-                  </datalist>
-                  <Show when={discoveredAccounts().length > 0}>
-                    <p class="sync-field-hint">Available: {discoveredAccounts().join(", ")}</p>
-                  </Show>
-                </div>
-              </Show>
-
-              <div class="field">
-                <label for="sync-order-id">Order ID (optional)</label>
+              <div class="field sync-lookback-field">
+                <label for="sync-lookback-days">Lookback days</label>
                 <input
-                  id="sync-order-id"
-                  class="input"
+                  id="sync-lookback-days"
+                  class="input tabular"
                   type="text"
-                  disabled={isWalmart()}
-                  placeholder={isWalmart() ? "Unavailable for walmart" : "Sync a single order"}
-                  value={orderId()}
+                  inputmode="numeric"
+                  placeholder="14 (default)"
+                  value={lookbackDays()}
                   onInput={(e) => {
-                    setOrderId(e.currentTarget.value);
+                    setLookbackDays(e.currentTarget.value);
                     setLiveConfirmed(false);
                     setValidationError(null);
                   }}
                 />
-                <Show when={isWalmart()}>
-                  <p class="sync-field-hint sync-field-hint-warn">
-                    Order ID is not supported for the walmart provider.
-                  </p>
-                  <Show when={orderId().trim() !== ""}>
-                    <button
-                      type="button"
-                      class="btn-secondary"
-                      onClick={() => {
-                        setOrderId("");
-                        setLiveConfirmed(false);
-                        setValidationError(null);
-                      }}
-                    >
-                      Clear Order ID
-                    </button>
-                  </Show>
-                </Show>
               </div>
             </div>
 
@@ -2335,43 +2391,7 @@ export function SyncView() {
             </Show>
           </Show>
 
-          <div class="sync-field-grid">
-            <div class="field">
-              <label for="sync-lookback-days">Lookback days</label>
-              <input
-                id="sync-lookback-days"
-                class="input tabular"
-                type="text"
-                inputmode="numeric"
-                placeholder={mode() === "single" ? "14 (default)" : "Provider default"}
-                value={lookbackDays()}
-                onInput={(e) => {
-                  setLookbackDays(e.currentTarget.value);
-                  setLiveConfirmed(false);
-                  setValidationError(null);
-                }}
-              />
-            </div>
-
-            <div class="field">
-              <label for="sync-max-orders">Max orders</label>
-              <input
-                id="sync-max-orders"
-                class="input tabular"
-                type="text"
-                inputmode="numeric"
-                placeholder={mode() === "single" ? "0 (all)" : "Provider default"}
-                value={maxOrders()}
-                onInput={(e) => {
-                  setMaxOrders(e.currentTarget.value);
-                  setLiveConfirmed(false);
-                  setValidationError(null);
-                }}
-              />
-            </div>
-          </div>
-
-          <div class="sync-checkbox-row">
+          <div class={["sync-mode-banner", { "sync-mode-banner-live": !dryRun() }]}>
             <label class="sync-checkbox-label">
               <input
                 id="sync-dry-run"
@@ -2381,48 +2401,158 @@ export function SyncView() {
               />
               <span>Dry run (no Monarch writes)</span>
             </label>
-
-            <label class="sync-checkbox-label">
-              <input
-                id="sync-force"
-                type="checkbox"
-                checked={force()}
-                onChange={(e) => {
-                  setForce(e.currentTarget.checked);
-                  setLiveConfirmed(false);
-                }}
-              />
-              <span>Force reprocess</span>
-            </label>
-
-            <label class="sync-checkbox-label">
-              <input
-                id="sync-no-cache"
-                type="checkbox"
-                checked={noCache()}
-                onChange={(e) => {
-                  setNoCache(e.currentTarget.checked);
-                  setLiveConfirmed(false);
-                }}
-              />
-              <span>No cache</span>
-            </label>
-
-            <Show when={mode() === "multi"}>
-              <label class="sync-checkbox-label">
-                <input
-                  id="sync-fail-fast"
-                  type="checkbox"
-                  checked={failFast()}
-                  onChange={(e) => {
-                    setFailFast(e.currentTarget.checked);
-                    setLiveConfirmed(false);
-                  }}
-                />
-                <span>Fail fast</span>
-              </label>
+            <Show when={dryRun()}>
+              <span class="sync-mode-hint">Dry-run preview · No Monarch writes</span>
             </Show>
           </div>
+
+          <details
+            class="sync-advanced"
+            open={advancedOpen()}
+            onToggle={(e) => {
+              const isOpen = e.currentTarget.open;
+              if (isOpen !== advancedOpenSnapshot) {
+                setAdvancedDisclosure(isOpen);
+              }
+            }}
+          >
+            <summary class="sync-advanced-summary">
+              <ChevronRightIcon class="sync-advanced-chevron" />
+              <span>Advanced options</span>
+              <Show when={advancedActiveCount() > 0}>
+                <StatusBadge tone="muted" variant="pill" showIcon={false}>
+                  {advancedActiveCount()} active
+                </StatusBadge>
+              </Show>
+              <span class="sync-advanced-caption">
+                Account, order ID, max orders, force &amp; cache flags
+              </span>
+            </summary>
+            <div class="sync-advanced-body">
+              <div class="sync-field-grid">
+                <Show when={mode() === "single" && selectedProviderSupportsAccounts()}>
+                  <div class="field">
+                    <label for="sync-account">Account (optional)</label>
+                    <input
+                      id="sync-account"
+                      class="input"
+                      type="text"
+                      list="sync-account-options"
+                      placeholder="Default account"
+                      value={account()}
+                      onInput={(e) => {
+                        setAccount(e.currentTarget.value);
+                        setLiveConfirmed(false);
+                      }}
+                    />
+                    <datalist id="sync-account-options">
+                      <For each={discoveredAccounts()}>{(acct) => <option value={acct} />}</For>
+                    </datalist>
+                    <Show when={discoveredAccounts().length > 0}>
+                      <p class="sync-field-hint">Available: {discoveredAccounts().join(", ")}</p>
+                    </Show>
+                  </div>
+                </Show>
+
+                <Show when={mode() === "single"}>
+                  <div class="field">
+                    <label for="sync-order-id">Order ID (optional)</label>
+                    <input
+                      id="sync-order-id"
+                      class="input"
+                      type="text"
+                      disabled={isWalmart()}
+                      placeholder={isWalmart() ? "Unavailable for walmart" : "Sync a single order"}
+                      value={orderId()}
+                      onInput={(e) => {
+                        setOrderId(e.currentTarget.value);
+                        setLiveConfirmed(false);
+                        setValidationError(null);
+                      }}
+                    />
+                    <Show when={isWalmart()}>
+                      <p class="sync-field-hint sync-field-hint-warn">
+                        Order ID is not supported for the walmart provider.
+                      </p>
+                      <Show when={orderId().trim() !== ""}>
+                        <button
+                          type="button"
+                          class="btn-secondary"
+                          onClick={() => {
+                            setOrderId("");
+                            setLiveConfirmed(false);
+                            setValidationError(null);
+                          }}
+                        >
+                          Clear Order ID
+                        </button>
+                      </Show>
+                    </Show>
+                  </div>
+                </Show>
+
+                <div class="field">
+                  <label for="sync-max-orders">Max orders</label>
+                  <input
+                    id="sync-max-orders"
+                    class="input tabular"
+                    type="text"
+                    inputmode="numeric"
+                    placeholder={mode() === "single" ? "0 (all)" : "Provider default"}
+                    value={maxOrders()}
+                    onInput={(e) => {
+                      setMaxOrders(e.currentTarget.value);
+                      setLiveConfirmed(false);
+                      setValidationError(null);
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div class="sync-checkbox-row">
+                <label class="sync-checkbox-label">
+                  <input
+                    id="sync-force"
+                    type="checkbox"
+                    checked={force()}
+                    onChange={(e) => {
+                      setForce(e.currentTarget.checked);
+                      setLiveConfirmed(false);
+                    }}
+                  />
+                  <span>Force reprocess</span>
+                </label>
+
+                <label class="sync-checkbox-label">
+                  <input
+                    id="sync-no-cache"
+                    type="checkbox"
+                    checked={noCache()}
+                    onChange={(e) => {
+                      setNoCache(e.currentTarget.checked);
+                      setLiveConfirmed(false);
+                    }}
+                  />
+                  <span>No cache</span>
+                </label>
+
+                <Show when={mode() === "multi"}>
+                  <label class="sync-checkbox-label">
+                    <input
+                      id="sync-fail-fast"
+                      type="checkbox"
+                      checked={failFast()}
+                      onChange={(e) => {
+                        setFailFast(e.currentTarget.checked);
+                        setLiveConfirmed(false);
+                      }}
+                    />
+                    <span>Fail fast</span>
+                  </label>
+                </Show>
+              </div>
+            </div>
+          </details>
 
           <Show when={!dryRun()}>
             <section class="inline-confirm" aria-label="Live sync confirmation">
@@ -2500,115 +2630,116 @@ export function SyncView() {
         </form>
       </section>
 
-      <section class="sync-section" aria-labelledby="active-jobs-heading">
-        <div class="section-head">
-          <h2 id="active-jobs-heading">Active jobs</h2>
-          <Show when={activeJobs().length > 0}>
-            <span class="meta-label tabular">{activeJobs().length} running</span>
-          </Show>
-        </div>
-
-        <Show when={jobsError()}>
-          {(msg) => (
-            <p role="alert" class="error-banner">
-              Could not load jobs: {msg()}
-            </p>
-          )}
-        </Show>
-
-        <Show when={pollError()}>
-          {(msg) => (
-            <p role="alert" class="error-banner">
-              Polling error: {msg()}
-            </p>
-          )}
-        </Show>
-
-        <Show
-          when={activeJobs().length > 0}
-          fallback={<p class="empty-state">No active sync jobs.</p>}
-        >
-          <div class="sync-job-list">
-            <For each={activeJobs()}>
-              {(job) => (
-                <article class="card sync-job-card">
-                  <div class="sync-job-header">
-                    <div class="sync-job-title">
-                      <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
-                        {job.status}
-                      </StatusBadge>
-                      <ProviderMark provider={job.provider} size="sm" />
-                      <span>{formatTargetLabel(job.provider, job.account)}</span>
-                      <Show when={job.dry_run}>
-                        <StatusBadge tone="muted">dry-run</StatusBadge>
-                      </Show>
-                      <Show when={!job.dry_run}>
-                        <StatusBadge tone="warn">live</StatusBadge>
-                      </Show>
-                      <span class="sync-job-id">{job.job_id}</span>
-                    </div>
-                    <button
-                      type="button"
-                      class="btn-danger"
-                      disabled={Boolean(cancellingJobIds()[job.job_id])}
-                      aria-busy={cancellingJobIds()[job.job_id] ? "true" : "false"}
-                      onClick={() => void handleCancelJob(job.job_id)}
-                    >
-                      {cancellingJobIds()[job.job_id] ? "Cancelling…" : "Cancel"}
-                    </button>
-                  </div>
-
-                  <div class="sync-progress-row tabular">
-                    <span>
-                      Phase: <strong>{job.progress.current_phase}</strong>
-                    </span>
-                    <Show when={job.progress.current_target}>
-                      {(target) => <span>Target: {target()}</span>}
-                    </Show>
-                    <Show when={(job.progress.targets_total ?? 0) > 0}>
-                      <span>
-                        Targets: {job.progress.targets_completed ?? 0}/{job.progress.targets_total}
-                      </span>
-                    </Show>
-                    <span>
-                      Orders: {job.progress.processed_orders} processed ·{" "}
-                      {job.progress.skipped_orders} skipped · {job.progress.errored_orders} errored
-                      <Show when={job.progress.total_orders > 0}>
-                        {` / ${job.progress.total_orders}`}
-                      </Show>
-                    </span>
-                  </div>
-
-                  <Show when={job.progress.total_orders > 0}>
-                    <progress
-                      class="sync-progress-bar"
-                      aria-label={`Progress for ${job.job_id}`}
-                      max={job.progress.total_orders}
-                      value={
-                        job.progress.processed_orders +
-                        job.progress.skipped_orders +
-                        job.progress.errored_orders
-                      }
-                    />
-                  </Show>
-
-                  <Show when={cancelErrors()[job.job_id]}>
-                    {(msg) => (
-                      <p role="alert" class="error-banner">
-                        {msg()}
-                      </p>
-                    )}
-                  </Show>
-                </article>
-              )}
-            </For>
+      <Show when={showActiveJobsSection()}>
+        <section class="sync-section" aria-labelledby="active-jobs-heading">
+          <div class="section-head">
+            <h3 id="active-jobs-heading">Active jobs</h3>
+            <Show when={activeJobs().length > 0}>
+              <span class="meta-label tabular">{activeJobs().length} running</span>
+            </Show>
           </div>
-        </Show>
-      </section>
+
+          <Show when={jobsError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                Could not load jobs: {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={pollError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                Polling error: {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={activeJobs().length > 0}>
+            <div class="sync-job-list">
+              <For each={activeJobs()}>
+                {(job) => (
+                  <article class="card sync-job-card">
+                    <div class="sync-job-header">
+                      <div class="sync-job-title">
+                        <StatusBadge tone={badgeClassToTone(jobStatusClass(job.status))}>
+                          {job.status}
+                        </StatusBadge>
+                        <ProviderMark provider={job.provider} size="sm" />
+                        <span>{formatTargetLabel(job.provider, job.account)}</span>
+                        <Show when={job.dry_run}>
+                          <StatusBadge tone="muted">dry-run</StatusBadge>
+                        </Show>
+                        <Show when={!job.dry_run}>
+                          <StatusBadge tone="warn">live</StatusBadge>
+                        </Show>
+                        <span class="sync-job-id">{job.job_id}</span>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn-danger"
+                        disabled={Boolean(cancellingJobIds()[job.job_id])}
+                        aria-busy={cancellingJobIds()[job.job_id] ? "true" : "false"}
+                        onClick={() => void handleCancelJob(job.job_id)}
+                      >
+                        {cancellingJobIds()[job.job_id] ? "Cancelling…" : "Cancel"}
+                      </button>
+                    </div>
+
+                    <div class="sync-progress-row tabular">
+                      <span>
+                        Phase: <strong>{job.progress.current_phase}</strong>
+                      </span>
+                      <Show when={job.progress.current_target}>
+                        {(target) => <span>Target: {target()}</span>}
+                      </Show>
+                      <Show when={(job.progress.targets_total ?? 0) > 0}>
+                        <span>
+                          Targets: {job.progress.targets_completed ?? 0}/
+                          {job.progress.targets_total}
+                        </span>
+                      </Show>
+                      <span>
+                        Orders: {job.progress.processed_orders} processed ·{" "}
+                        {job.progress.skipped_orders} skipped · {job.progress.errored_orders}{" "}
+                        errored
+                        <Show when={job.progress.total_orders > 0}>
+                          {` / ${job.progress.total_orders}`}
+                        </Show>
+                      </span>
+                    </div>
+
+                    <Show when={job.progress.total_orders > 0}>
+                      <progress
+                        class="sync-progress-bar"
+                        aria-label={`Progress for ${job.job_id}`}
+                        max={job.progress.total_orders}
+                        value={
+                          job.progress.processed_orders +
+                          job.progress.skipped_orders +
+                          job.progress.errored_orders
+                        }
+                      />
+                    </Show>
+
+                    <Show when={cancelErrors()[job.job_id]}>
+                      {(msg) => (
+                        <p role="alert" class="error-banner">
+                          {msg()}
+                        </p>
+                      )}
+                    </Show>
+                  </article>
+                )}
+              </For>
+            </div>
+          </Show>
+        </section>
+      </Show>
 
       <section class="sync-section" aria-labelledby="job-reports-heading">
         <div class="section-head">
-          <h2 id="job-reports-heading">Job reports</h2>
+          <h3 id="job-reports-heading">Job reports</h3>
         </div>
 
         <Show
@@ -2709,7 +2840,16 @@ export function SyncView() {
                   )}
                 </Show>
 
-                <Show when={job().staged_proposal}>
+                <Show
+                  when={
+                    isProposalRenderable(
+                      job().staged_proposal,
+                      applyError()?.jobId === job().job_id,
+                    )
+                      ? job().staged_proposal
+                      : undefined
+                  }
+                >
                   {(proposal) => {
                     const pendingCount = () =>
                       Object.keys(stagedOverridesByJob()[job().job_id] ?? {}).length;
@@ -2727,16 +2867,18 @@ export function SyncView() {
                           )}
                         </Show>
 
-                        <Show when={proposal().status === "ready"}>
+                        <Show when={isProposalReady(proposal().status)}>
                           <div class="sync-staged-head">
                             <div class="sync-staged-meta">
-                              <StatusBadge tone="ok">Ready to apply</StatusBadge>
+                              <StatusBadge tone="ok" variant="pill">
+                                Ready to apply
+                              </StatusBadge>
                               <span class="tabular">
                                 {proposal().applicable_orders} applicable{" "}
                                 {proposal().applicable_orders === 1 ? "order" : "orders"}
                               </span>
                               <Show when={pendingCount() > 0}>
-                                <StatusBadge tone="warn" class="tabular">
+                                <StatusBadge tone="warn" variant="pill" class="tabular">
                                   {pendingCount()} {pendingCount() === 1 ? "override" : "overrides"}{" "}
                                   staged
                                 </StatusBadge>
@@ -2899,7 +3041,7 @@ export function SyncView() {
 
       <section class="sync-section" aria-labelledby="run-history-heading">
         <div class="section-head">
-          <h2 id="run-history-heading">Run history</h2>
+          <h3 id="run-history-heading">Run history</h3>
         </div>
 
         <div class="filter-bar">

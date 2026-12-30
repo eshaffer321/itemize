@@ -173,6 +173,17 @@ export function HealthView() {
     return report ? groupChecks(report.checks) : [];
   });
 
+  const allClear = createMemo(() => {
+    const c = status().counts;
+    return (
+      c.pending === 0 &&
+      c.provisional === 0 &&
+      c.failed === 0 &&
+      c.unmatched_open === 0 &&
+      c.unmatched_stale === 0
+    );
+  });
+
   async function handleRunLiveCheck() {
     if (liveChecking()) {
       return;
@@ -210,112 +221,138 @@ export function HealthView() {
     <div class="health-stack">
       {authGuard()}
 
-      <div class="health-overview-grid">
-        <section class="health-overview-card" aria-labelledby="subsystems-heading">
-          <div class="section-head">
-            <h2 id="subsystems-heading">Subsystems</h2>
-          </div>
-          <dl class="readiness-grid">
-            <div class="readiness-item">
-              <dt>Storage</dt>
-              <dd>
-                <StatusBadge tone={status().subsystems.storage_ok ? "ok" : "fail"}>
-                  {status().subsystems.storage_ok ? "Ready" : "Unavailable"}
-                </StatusBadge>
-              </dd>
-            </div>
-            <div class="readiness-item">
-              <dt class="readiness-label">
-                <ProviderMark provider="monarch" size="sm" />
-                <span>Monarch</span>
-              </dt>
-              <dd>
-                <StatusBadge tone={status().subsystems.monarch_configured ? "ok" : "warn"}>
-                  {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
-                </StatusBadge>
-              </dd>
-            </div>
-            <div class="readiness-item">
-              <dt>LLM</dt>
-              <dd>
-                <StatusBadge tone={status().subsystems.llm_configured ? "ok" : "warn"}>
-                  {status().subsystems.llm_configured ? "Configured" : "Not configured"}
-                </StatusBadge>
-              </dd>
-            </div>
-            <div class="readiness-item">
-              <dt>Sync</dt>
-              <dd>
-                <StatusBadge tone={status().subsystems.sync_available ? "ok" : "muted"}>
-                  {status().subsystems.sync_available ? "Available" : "Unavailable"}
-                </StatusBadge>
-              </dd>
-            </div>
-          </dl>
-        </section>
-
-        <section class="health-overview-card" aria-labelledby="attention-heading">
-          <div class="section-head">
-            <h2 id="attention-heading">Attention</h2>
-            <span class="meta-label">{formatWindow(status())}</span>
-          </div>
-          <dl class="counts-grid">
-            <div class="count-item">
-              <dt>Pending</dt>
-              <dd class={["count-value", { "count-warn": status().counts.pending > 0 }]}>
-                {status().counts.pending}
-              </dd>
-            </div>
-            <div class="count-item">
-              <dt>Provisional</dt>
-              <dd class={["count-value", { "count-warn": status().counts.provisional > 0 }]}>
-                {status().counts.provisional}
-              </dd>
-            </div>
-            <div class="count-item">
-              <dt>Failed</dt>
-              <dd class={["count-value", { "count-fail": status().counts.failed > 0 }]}>
-                {status().counts.failed}
-              </dd>
-            </div>
-            <div class="count-item">
-              <dt>Unmatched open</dt>
-              <dd class={["count-value", { "count-warn": status().counts.unmatched_open > 0 }]}>
-                {status().counts.unmatched_open}
-              </dd>
-            </div>
-            <div class="count-item">
-              <dt>Unmatched stale</dt>
-              <dd class={["count-value", { "count-fail": status().counts.unmatched_stale > 0 }]}>
-                {status().counts.unmatched_stale}
-              </dd>
-            </div>
-          </dl>
-          <Show
-            when={
-              status().counts.pending === 0 &&
-              status().counts.provisional === 0 &&
-              status().counts.failed === 0 &&
-              status().counts.unmatched_open === 0 &&
-              status().counts.unmatched_stale === 0
-            }
+      <header class="page-masthead">
+        <div class="page-masthead-copy">
+          <p class="page-kicker">Reconcile</p>
+          <h2>System Health</h2>
+          <p class="page-subtitle">
+            Local subsystem readiness, queue counts, and offline diagnostics.
+          </p>
+        </div>
+        <div class="page-masthead-actions">
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={liveChecking()}
+            aria-busy={liveChecking() ? "true" : "false"}
+            onClick={handleRunLiveCheck}
           >
-            <div class="health-all-clear">
-              <img
-                class="health-all-clear-art"
-                src={spotLedgerBalanced}
-                alt=""
-                width={88}
-                height={55}
-                decoding="async"
-              />
-              <p class="health-all-clear-text">
-                Ledger balanced — zero pending, failed, or unmatched orders.
-              </p>
-            </div>
-          </Show>
-        </section>
-      </div>
+            {liveChecking() ? "Running live check…" : "Run live check"}
+          </button>
+        </div>
+      </header>
+
+      <section class="health-band" aria-labelledby="subsystems-heading">
+        <div class="health-band-head">
+          <h3 id="subsystems-heading">Subsystems</h3>
+        </div>
+        <dl class="telemetry-strip health-subsystems-strip">
+          <div class="telemetry-cell">
+            <dt>Storage</dt>
+            <dd>
+              <StatusBadge
+                tone={status().subsystems.storage_ok ? "ok" : "fail"}
+                variant={status().subsystems.storage_ok ? "inline" : "pill"}
+              >
+                {status().subsystems.storage_ok ? "Ready" : "Unavailable"}
+              </StatusBadge>
+            </dd>
+          </div>
+          <div class="telemetry-cell">
+            <dt class="readiness-label">
+              <ProviderMark provider="monarch" size="sm" />
+              <span>Monarch</span>
+            </dt>
+            <dd>
+              <StatusBadge
+                tone={status().subsystems.monarch_configured ? "ok" : "warn"}
+                variant={status().subsystems.monarch_configured ? "inline" : "pill"}
+              >
+                {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
+              </StatusBadge>
+            </dd>
+          </div>
+          <div class="telemetry-cell">
+            <dt>LLM</dt>
+            <dd>
+              <StatusBadge
+                tone={status().subsystems.llm_configured ? "ok" : "warn"}
+                variant={status().subsystems.llm_configured ? "inline" : "pill"}
+              >
+                {status().subsystems.llm_configured ? "Configured" : "Not configured"}
+              </StatusBadge>
+            </dd>
+          </div>
+          <div class="telemetry-cell">
+            <dt>Sync</dt>
+            <dd>
+              <StatusBadge
+                tone={status().subsystems.sync_available ? "ok" : "muted"}
+                variant={status().subsystems.sync_available ? "inline" : "pill"}
+              >
+                {status().subsystems.sync_available ? "Available" : "Unavailable"}
+              </StatusBadge>
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="health-band" aria-labelledby="attention-heading">
+        <div class="health-band-head">
+          <h3 id="attention-heading">Attention</h3>
+          <span class="meta-label">{formatWindow(status())}</span>
+        </div>
+        <nav class="telemetry-strip health-attention-strip" aria-label="Attention queue counts">
+          <Link href="/orders?status=pending" class="telemetry-cell-link">
+            <span class="telemetry-label">Pending</span>
+            <span class={["telemetry-value", { "count-warn": status().counts.pending > 0 }]}>
+              {status().counts.pending}
+            </span>
+          </Link>
+          <Link href="/orders?status=provisional" class="telemetry-cell-link">
+            <span class="telemetry-label">Provisional</span>
+            <span class={["telemetry-value", { "count-warn": status().counts.provisional > 0 }]}>
+              {status().counts.provisional}
+            </span>
+          </Link>
+          <Link href="/orders?status=failed" class="telemetry-cell-link">
+            <span class="telemetry-label">Failed</span>
+            <span class={["telemetry-value", { "count-fail": status().counts.failed > 0 }]}>
+              {status().counts.failed}
+            </span>
+          </Link>
+          <Link href="/unmatched" class="telemetry-cell-link">
+            <span class="telemetry-label">Unmatched open</span>
+            <span class={["telemetry-value", { "count-warn": status().counts.unmatched_open > 0 }]}>
+              {status().counts.unmatched_open}
+            </span>
+          </Link>
+          <Link href="/unmatched" class="telemetry-cell-link">
+            <span class="telemetry-label">Unmatched stale</span>
+            <span
+              class={["telemetry-value", { "count-fail": status().counts.unmatched_stale > 0 }]}
+            >
+              {status().counts.unmatched_stale}
+            </span>
+          </Link>
+        </nav>
+
+        <Show when={allClear()}>
+          <div class="health-all-clear">
+            <img
+              class="health-all-clear-art"
+              src={spotLedgerBalanced}
+              alt=""
+              width={88}
+              height={55}
+              decoding="async"
+            />
+            <p class="health-all-clear-text">
+              Ledger balanced — zero pending, failed, or unmatched orders.
+            </p>
+          </div>
+        </Show>
+      </section>
 
       <Show when={attentionOrders().length > 0}>
         <section class="health-section" aria-label="Orders needing attention">
@@ -366,11 +403,14 @@ export function HealthView() {
       <section class="health-section" aria-labelledby="diagnostics-heading">
         <div class="section-head">
           <div class="section-title-group">
-            <h2 id="diagnostics-heading">Diagnostics</h2>
+            <h3 id="diagnostics-heading">Diagnostics</h3>
             <Show when={doctorReport()}>
               {(report) => (
                 <div class="doctor-meta">
-                  <StatusBadge tone={report().healthy ? "ok" : "fail"}>
+                  <StatusBadge
+                    tone={report().healthy ? "ok" : "fail"}
+                    variant={report().healthy ? "inline" : "pill"}
+                  >
                     {report().healthy ? "Healthy" : "Issues detected"}
                   </StatusBadge>
                   <span class="meta-label">
@@ -384,15 +424,6 @@ export function HealthView() {
               )}
             </Show>
           </div>
-          <button
-            type="button"
-            class="btn-primary"
-            disabled={liveChecking()}
-            aria-busy={liveChecking() ? "true" : "false"}
-            onClick={handleRunLiveCheck}
-          >
-            {liveChecking() ? "Running live check…" : "Run live check"}
-          </button>
         </div>
 
         <Show when={liveError()}>
@@ -429,7 +460,7 @@ export function HealthView() {
                 <For each={groupedChecks()}>
                   {(section) => (
                     <div class="check-group">
-                      <h3 class="group-heading">{groupLabel(section.group)}</h3>
+                      <h4 class="group-heading">{groupLabel(section.group)}</h4>
                       <ul class="check-list">
                         <For each={section.checks}>
                           {(check) => (
@@ -468,7 +499,7 @@ export function HealthView() {
 
       <section class="health-section" aria-labelledby="runs-heading">
         <div class="section-head">
-          <h2 id="runs-heading">Recent runs</h2>
+          <h3 id="runs-heading">Recent runs</h3>
         </div>
         <Show
           when={status().last_runs.length > 0}
@@ -504,7 +535,9 @@ export function HealthView() {
                           <ProviderMark provider={run.provider} size="sm" />
                           <span>{run.provider}</span>
                           <Show when={run.dry_run}>
-                            <StatusBadge tone="muted">dry-run</StatusBadge>
+                            <StatusBadge tone="muted" variant="inline">
+                              dry-run
+                            </StatusBadge>
                           </Show>
                         </span>
                       </td>

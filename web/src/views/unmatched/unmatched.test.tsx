@@ -319,10 +319,10 @@ describe("UnmatchedView", () => {
       expect(container.textContent).toContain("Expected $21.49");
     });
 
-    // Verify all 5 summary pills.
+    // Verify all 5 summary queue bar segments.
     const pillPairs = Array.from(container.querySelectorAll(".unmatched-pill")).map((pill) => [
-      pill.querySelector("dt")?.textContent,
-      pill.querySelector("dd")?.textContent,
+      pill.querySelector(".unmatched-seg-label")?.textContent,
+      pill.querySelector(".unmatched-seg-value")?.textContent,
     ]);
     expect(pillPairs).toEqual([
       ["Open", "2"],
@@ -1906,5 +1906,85 @@ describe("UnmatchedView", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("filters unmatched queue when clicking interactive queue bar items, keeps Pending read-only, and rolls back on failure", async () => {
+    const requestedUrls: string[] = [];
+    const staleOnlyResponse: UnmatchedListResponse = {
+      ...sampleOpenResponse,
+      stale_only: true,
+      orders: sampleOpenResponse.orders.filter((o) => o.stale),
+    };
+    let failDismissedOnce = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/unmatched?stale=true") {
+          return Promise.resolve(jsonResponse(staleOnlyResponse));
+        }
+        if (url === "/api/unmatched?state=dismissed") {
+          if (failDismissedOnce) {
+            failDismissedOnce = false;
+            return Promise.resolve(
+              jsonResponse({ code: "internal_error", message: "db busy" }, 500, "Server Error"),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleDismissedResponse));
+        }
+        return Promise.resolve(jsonResponse(sampleOpenResponse));
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Unmatched Orders");
+      expect(container.textContent).toContain("AMZ-WIFE-2");
+    });
+
+    // 4 interactive filter buttons (Open, Stale >5d, Dismissed, Resolved) + 1 non-interactive Pending cell.
+    const segments = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".unmatched-summary button.unmatched-pill"),
+    );
+    expect(segments).toHaveLength(4);
+    expect(
+      container.querySelector(".unmatched-summary .unmatched-pill-static")?.textContent,
+    ).toContain("Pending <=5d");
+    expect(segments[0]?.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "Stale >5d" requests stale=true, updates rows, and marks Stale active.
+    segments[1]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(requestedUrls).toContain("/api/unmatched?stale=true");
+      expect(segments[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[0]?.getAttribute("aria-pressed")).toBe("false");
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+      expect(container.textContent).not.toContain("AMZ-WIFE-2");
+    });
+
+    // Rejected "Dismissed" segment rolls back active selection to Stale and shows an alert.
+    segments[2]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("db busy");
+      expect(segments[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[2]?.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    // Retrying "Dismissed" succeeds, clears the error banner, and renders dismissed rows.
+    segments[2]?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(segments[2]?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).toContain("CST-DISM-1");
+      expect(container.textContent).not.toContain("homedepot-refund:WN123456");
+    });
   });
 });

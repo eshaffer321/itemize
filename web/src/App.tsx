@@ -223,7 +223,7 @@ export function App() {
               <span class="brand-wordmark">itemize</span>
             </Link>
           </h1>
-          <span class="brand-caption">Receipt ledger</span>
+          <span class="brand-caption">Personal ledger</span>
         </div>
 
         <nav class="app-nav" aria-label="Primary">

@@ -2455,4 +2455,96 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     });
     expect(getStoredToken()).toBeNull();
   });
+
+  it("renders tabbed Audit Trail (Monarch transactions, Payment ledgers, Attempts) with keyboard navigation and stacked Undo snapshots", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#audit-tab-txns")).not.toBeNull();
+      expect(container.querySelector(".undo-snapshot-list")).not.toBeNull();
+    });
+
+    const txnsTab = container.querySelector<HTMLButtonElement>("#audit-tab-txns");
+    const ledgersTab = container.querySelector<HTMLButtonElement>("#audit-tab-ledgers");
+    const attemptsTab = container.querySelector<HTMLButtonElement>("#audit-tab-attempts");
+    const txnsPanel = container.querySelector<HTMLElement>("#audit-panel-txns");
+    const ledgersPanel = container.querySelector<HTMLElement>("#audit-panel-ledgers");
+    const attemptsPanel = container.querySelector<HTMLElement>("#audit-panel-attempts");
+
+    // Initially Monarch transactions tab is active; ledgers and attempts panels are hidden.
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(txnsPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.hidden).toBe(true);
+    expect(attemptsPanel?.hidden).toBe(true);
+
+    // Click Payment ledgers tab -> reveals ledgers panel, hides transactions panel.
+    ledgersTab?.click();
+    flush();
+    expect(ledgersTab?.getAttribute("aria-selected")).toBe("true");
+    expect(txnsPanel?.hidden).toBe(true);
+    expect(ledgersPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.textContent).toContain("Visa •••• 4242");
+
+    // Focus Payment ledgers tab and verify ArrowRight -> Attempts (focus + selection + tabindex).
+    ledgersTab?.focus();
+    ledgersTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(attemptsTab);
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(attemptsTab?.getAttribute("tabindex")).toBe("0");
+    expect(ledgersTab?.getAttribute("tabindex")).toBe("-1");
+    expect(attemptsPanel?.hidden).toBe(false);
+    expect(ledgersPanel?.hidden).toBe(true);
+    expect(attemptsPanel?.textContent).toContain("temporary timeout");
+
+    // ArrowRight wraps from Attempts -> Monarch transactions; ArrowLeft wraps back -> Attempts; Home/End jump to ends.
+    attemptsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(txnsTab);
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+
+    txnsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(attemptsTab);
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+
+    attemptsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(txnsTab);
+    expect(txnsTab?.getAttribute("aria-selected")).toBe("true");
+
+    txnsTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    flush();
+    expect(document.activeElement).toBe(attemptsTab);
+    expect(attemptsTab?.getAttribute("aria-selected")).toBe("true");
+
+    // Undo snapshots render as compact stacked cards inside the right rail (no 8-col table clipping).
+    expect(container.querySelectorAll(".undo-snapshot-list .undo-snapshot-item")).toHaveLength(1);
+    expect(container.querySelector(".undo-workbench table")).toBeNull();
+
+    // Items table merges SKU cleanly inside the Item cell (no separate SKU column).
+    const itemHeaders = Array.from(container.querySelectorAll(".order-items-table thead th")).map(
+      (th) => th.textContent?.trim(),
+    );
+    expect(itemHeaders).not.toContain("SKU");
+    expect(container.querySelector(".order-item-cell .order-item-sku")?.textContent).toBe(
+      "HD-9988",
+    );
+  });
 });

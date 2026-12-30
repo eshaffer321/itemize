@@ -776,7 +776,7 @@ describe("SyncView", () => {
     await vi.advanceTimersByTimeAsync(1000);
     await vi.waitFor(() => {
       expect(pollCount).toBe(2);
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
       expect(document.body.textContent).toContain("ORD-100");
     });
 
@@ -893,7 +893,7 @@ describe("SyncView", () => {
 
     findButton("Cancel").click();
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
       expect(document.body.textContent).toContain("cancelled");
       expect(document.body.querySelector('[role="alert"]')).toBeNull();
     });
@@ -1328,7 +1328,7 @@ describe("SyncView", () => {
     await waitForLauncher();
 
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
       expect(document.body.textContent).toContain("ORD-100");
     });
 
@@ -1449,7 +1449,7 @@ describe("SyncView", () => {
       expect(document.body.textContent).toContain(
         "Polling error: Job job-transient is no longer available.",
       );
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector(".sync-job-list")).toBeNull();
     });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -1972,7 +1972,7 @@ describe("SyncView", () => {
     findButton("Run dry-run sync").click();
     await vi.waitFor(() => {
       expect(activeCall).toBe(2);
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
       expect(document.body.textContent).toContain("ORD-100");
     });
 
@@ -1984,9 +1984,8 @@ describe("SyncView", () => {
     await vi.advanceTimersByTimeAsync(1000);
     flush();
 
-    const activeSection = document.body.querySelector("#active-jobs-heading")?.closest("section");
-    expect(activeSection?.textContent).toContain("No active sync jobs.");
-    expect(activeSection?.textContent).not.toContain("job-race");
+    expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
+    expect(document.body.querySelector(".sync-job-list")).toBeNull();
     expect(getCalls).toBe(1);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -2385,7 +2384,7 @@ describe("SyncView", () => {
     await vi.advanceTimersByTimeAsync(1000);
     await vi.waitFor(() => {
       expect(pollCount).toBe(2);
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
     });
 
     expect(walmartSignal?.aborted).toBe(false);
@@ -2756,7 +2755,7 @@ describe("SyncView", () => {
     // Trigger refreshJobs() via 409 sync_conflict; job is now terminal.
     findButton("Run dry-run sync").click();
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("No active sync jobs.");
+      expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
       expect(document.body.textContent).not.toContain("Polling error: transient blip");
       expect(document.body.textContent).toContain("#300");
       expect(runsCall).toBe(2);
@@ -3865,6 +3864,137 @@ describe("SyncView", () => {
     await vi.waitFor(() => {
       expect(document.body.querySelector('[role="alert"]')).toBeNull();
       expect(document.body.textContent).toContain("Applied to Monarch");
+    });
+  });
+
+  it("suppresses empty staged proposal panels for unknown statuses, supports staged status, hides empty Active jobs, and auto-opens Advanced disclosure on prefill", async () => {
+    const unknownProposalJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-unknown-status",
+      staged_proposal: {
+        status: "not_applicable",
+        proposal_hash: "sha256-none",
+        staged_at: "2026-12-26T12:00:10Z",
+        expires_at: "2026-12-26T12:30:00Z",
+        applicable_orders: 0,
+      },
+    };
+    const stagedProposalJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "dry-staged-status",
+      staged_proposal: {
+        status: "staged",
+        proposal_hash: "sha256-staged",
+        staged_at: "2026-12-26T12:00:10Z",
+        expires_at: "2026-12-26T12:30:00Z",
+        applicable_orders: 2,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        allJobs: async () =>
+          jsonResponse({ jobs: [unknownProposalJob, stagedProposalJob], count: 2 }),
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    // Zero active jobs -> Active jobs section is hidden.
+    expect(document.body.querySelector("#active-jobs-heading")).toBeNull();
+
+    // No advanced URL prefills -> <details class="sync-advanced"> starts closed.
+    const advDetails = document.body.querySelector<HTMLDetailsElement>("details.sync-advanced");
+    expect(advDetails).not.toBeNull();
+    expect(advDetails?.open).toBe(false);
+
+    // Unknown proposal status must NOT render an empty .sync-staged-panel container.
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("dry-unknown-status");
+    });
+    expect(document.body.querySelector(".sync-staged-panel")).toBeNull();
+
+    // Switching to the "staged" job renders the ready proposal action panel cleanly.
+    const jobTabs = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Completed jobs"] [role="tab"]',
+      ),
+    );
+    expect(jobTabs.length).toBe(2);
+    jobTabs[1]?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      const panel = document.body.querySelector(".sync-staged-panel");
+      expect(panel).not.toBeNull();
+      expect(panel?.textContent).toContain("Ready to apply");
+      expect(panel?.textContent).toContain("2 applicable orders");
+    });
+
+    // Remount with URL query params prefilling an advanced field -> disclosure auto-opens.
+    dispose?.();
+    dispose = undefined;
+    document.body.replaceChildren();
+
+    mountAt("/sync?provider=costco&account=biz&max_orders=5");
+    await waitForLauncher();
+
+    const prefilledDetails =
+      document.body.querySelector<HTMLDetailsElement>("details.sync-advanced");
+    expect(prefilledDetails?.open).toBe(true);
+    expect((document.body.querySelector("#sync-account") as HTMLInputElement).value).toBe("biz");
+    expect((document.body.querySelector("#sync-max-orders") as HTMLInputElement).value).toBe("5");
+
+    // Validation failure on an advanced field reopens a closed disclosure; fixing it succeeds cleanly.
+    let startCalls = 0;
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        startSync: async () => {
+          startCalls += 1;
+          return jsonResponse(
+            { job_id: "job-fixed-1", provider: "costco", status: "running" },
+            202,
+            "Accepted",
+          );
+        },
+        getJob: async () => jsonResponse(singleCompletedJob),
+      }),
+    );
+
+    const maxInput = document.body.querySelector<HTMLInputElement>("#sync-max-orders");
+    if (maxInput) {
+      maxInput.value = "abc";
+      maxInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (prefilledDetails) {
+      prefilledDetails.open = false;
+      prefilledDetails.dispatchEvent(new Event("toggle"));
+    }
+    flush();
+    expect(prefilledDetails?.open).toBe(false);
+
+    const submitBtn = document.body.querySelector<HTMLButtonElement>('form button[type="submit"]');
+    submitBtn?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(prefilledDetails?.open).toBe(true);
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("Max orders");
+    });
+    expect(startCalls).toBe(0);
+
+    if (maxInput) {
+      maxInput.value = "5";
+      maxInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    submitBtn?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(startCalls).toBe(1);
+      expect(document.body.querySelector('form [role="alert"]')).toBeNull();
     });
   });
 });

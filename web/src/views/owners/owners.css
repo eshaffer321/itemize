@@ -1,20 +1,37 @@
 .owners-stack {
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
+  gap: 1.35rem;
 }
 
-.owners-header-copy {
+.owners-household-strip {
+  padding: 0.85rem 1.15rem;
+}
+
+.owners-household-meta {
   display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.4rem;
 }
 
-.owners-header-copy h2 {
-  margin: 0;
-  font-size: var(--text-xl);
-  font-weight: 680;
-  letter-spacing: -0.02em;
+.household-members {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.6rem;
+}
+
+.household-member-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.56rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: var(--text-xs);
+  font-weight: 560;
 }
 
 .owners-table {
@@ -26,7 +43,7 @@
 
 .owners-table th,
 .owners-table td {
-  padding: 0.65rem 0.85rem;
+  padding: 0.62rem 0.85rem;
   text-align: left;
   vertical-align: middle;
   border-bottom: 1px solid var(--border);
@@ -40,12 +57,16 @@
   background: var(--surface-subtle);
 }
 
+.owners-table tbody tr.owner-row-dirty td {
+  background: var(--accent-tint);
+}
+
 .owners-table th {
   background: var(--surface-subtle);
   font-size: var(--text-xs);
-  font-weight: 650;
+  font-weight: 640;
   text-transform: uppercase;
-  letter-spacing: 0.055em;
+  letter-spacing: 0.06em;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -111,18 +132,15 @@
   flex: 1 1 9.5rem;
 }
 
-.household-members {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.4rem;
+.owner-save-idle {
+  opacity: 0.72;
 }
 
 .owners-notice-success {
   margin: 0;
   padding: 0.65rem 0.85rem;
   border: 1px solid var(--ok-border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   background: var(--ok-bg);
   color: var(--ok-text);
   font-size: var(--text-sm);
@@ -132,7 +150,7 @@
   margin: 0;
   padding: 0.65rem 0.85rem;
   border: 1px solid var(--warn-border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-sm);
   background: var(--warn-bg);
   color: var(--warn-text);
   font-size: var(--text-sm);
