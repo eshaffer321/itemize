@@ -132,6 +132,7 @@ export function Link(props: LinkProps) {
       class={props.class}
       aria-current={props["aria-current"]}
       onClick={handleClick}
+      onPointerDown={handlePrefetch}
       onPointerEnter={handlePrefetch}
       onFocus={handlePrefetch}
     >

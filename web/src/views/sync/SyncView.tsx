@@ -34,7 +34,7 @@ import {
   type SyncRunListResponse,
 } from "../../types.generated";
 import { listEligibleCategories, upsertCacheOverride } from "../cache/api";
-import { ordersNeedsReviewHref, ordersRunHref } from "../orders/api";
+import { ordersNeedsReviewHref, ordersRunHref } from "../orders/links";
 import {
   applySyncProposal,
   cancelSyncJob,
@@ -333,6 +333,8 @@ interface StagedOverrideEntry {
   category_id: string;
   category_name: string;
 }
+
+const EMPTY_OVERRIDES: Record<string, StagedOverrideEntry> = {};
 
 interface DryRunOverrideContext {
   canStage: boolean;
@@ -1709,7 +1711,7 @@ export function SyncView() {
       categories: eligibleCategories,
       categoryMap: eligibleCategoryMap,
       categoriesLoading,
-      overrides: () => stagedOverridesByJob()[jobId] ?? {},
+      overrides: () => stagedOverridesByJob()[jobId] ?? EMPTY_OVERRIDES,
       savingCacheKey,
       onEnsureCategories: () => {
         void ensureEligibleCategories();
@@ -1747,6 +1749,11 @@ export function SyncView() {
         handleSaveDryRunCacheOverride(key, itemName, categoryId, categoryName),
     };
   }
+
+  const selectedJobOverrideCtx = createMemo(() => {
+    const job = selectedJob();
+    return job ? makeDryRunOverrideCtx(job) : undefined;
+  });
 
   async function handleSaveDryRunCacheOverride(
     key: string,
@@ -3105,7 +3112,7 @@ export function SyncView() {
                   {(res) => (
                     <SingleResultReport
                       result={res()}
-                      overrideCtx={makeDryRunOverrideCtx(job())}
+                      overrideCtx={selectedJobOverrideCtx()}
                       targetProvider={job().provider}
                       targetAccount={job().account}
                     />
@@ -3114,7 +3121,7 @@ export function SyncView() {
 
                 <Show when={job().multi_result}>
                   {(res) => (
-                    <MultiResultReport result={res()} overrideCtx={makeDryRunOverrideCtx(job())} />
+                    <MultiResultReport result={res()} overrideCtx={selectedJobOverrideCtx()} />
                   )}
                 </Show>
               </article>

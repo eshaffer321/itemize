@@ -212,6 +212,44 @@ describe("SplitBar", () => {
     expect(rects[1]?.classList.contains("split-seg-active")).toBe(false);
     expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(false);
   });
+
+  it("avoids null-hover flicker when moving pointer directly between sibling segments", () => {
+    const segments: SplitBarSegment[] = [
+      { label: "Groceries", amount: 70 },
+      { label: "Pets", amount: 30 },
+    ];
+    const container = document.createElement("div");
+    document.body.append(container);
+    dispose = render(() => <SplitBar segments={segments} label="Adjacent hover" />, container);
+    flush();
+
+    const rects = Array.from(container.querySelectorAll<SVGRectElement>("svg rect"));
+    rects[0]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    flush();
+    expect(rects[0]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[1]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    // Moving straight into sibling rect keeps hover state intact until sibling mouseenter fires.
+    rects[0]?.dispatchEvent(
+      new MouseEvent("mouseleave", { bubbles: true, relatedTarget: rects[1] }),
+    );
+    flush();
+    expect(rects[0]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[1]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    rects[1]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    flush();
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    // Moving outside the SplitBar clears hover immediately.
+    rects[1]?.dispatchEvent(
+      new MouseEvent("mouseleave", { bubbles: true, relatedTarget: document.body }),
+    );
+    flush();
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(false);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(false);
+  });
 });
 
 describe("ConfidencePill", () => {
