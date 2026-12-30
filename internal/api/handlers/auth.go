@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -20,18 +24,29 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
 
+const apiKeyValidationTimeout = 15 * time.Second
+
 var authURLWithQueryPattern = regexp.MustCompile(`https?://[^\s"'<>)\]}]+\?[^\s"'<>)\]}]*`)
+
+type recordValidationError struct {
+	fixHint string
+	err     error
+}
+
+func (e *recordValidationError) Error() string { return e.err.Error() }
+func (e *recordValidationError) Unwrap() error { return e.err }
 
 // AuthDeps supplies injectable I/O dependencies for AuthHandler.
 // Nil fields default to oauth.OpenBrowser, localprobe.Discover,
-// localprobe.ProbeEndpoint, clients.ResolveBackendWithStore, and
-// auth.DefaultFlowTimeout.
+// localprobe.ProbeEndpoint, clients.ResolveBackendWithStore,
+// clients.ResolveRecordBackend + HealthCheck, and auth.DefaultFlowTimeout.
 type AuthDeps struct {
 	OpenBrowser             func(ctx context.Context, targetURL string) error
 	DiscoverLocal           func(ctx context.Context, opts localprobe.Options) []localprobe.Server
 	ProbeLocal              func(ctx context.Context, spec localprobe.EndpointSpec, opts localprobe.Options) localprobe.Server
 	ProbeOllamaCapabilities func(ctx context.Context, baseURL, model string, opts localprobe.Options) ([]string, bool)
 	ResolveBackend          func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error)
+	ValidateRecord          func(ctx context.Context, rec credentials.Record) error
 	FlowTimeout             time.Duration
 }
 
@@ -67,6 +82,9 @@ func NewAuthHandler(authService *authsvc.Service, appConfig *config.Config, logg
 	}
 	if deps.ResolveBackend == nil {
 		deps.ResolveBackend = clients.ResolveBackendWithStore
+	}
+	if deps.ValidateRecord == nil {
+		deps.ValidateRecord = defaultValidateRecord(logger)
 	}
 	if deps.FlowTimeout <= 0 {
 		deps.FlowTimeout = authsvc.DefaultFlowTimeout
@@ -302,7 +320,7 @@ func (h *AuthHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(rawProvider))
-	if !isDisconnectableAIProvider(provider) {
+	if !authsvc.IsSupportedAIProvider(provider) {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported auth provider"))
 		return
 	}
@@ -452,6 +470,228 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SaveAPIKey handles POST /api/auth/api-key.
+func (h *AuthHandler) SaveAPIKey(w http.ResponseWriter, r *http.Request) {
+	var req dto.SaveAPIKeyRequest
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, false, &req) {
+		return
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	trimmedKey := strings.TrimSpace(req.APIKey)
+
+	var validateErr error
+	cred, err := h.authService.SaveAPIKey(r.Context(), req.Provider, req.APIKey, req.Model, func(ctx context.Context, rec credentials.Record) error {
+		valCtx, valCancel := context.WithTimeout(ctx, apiKeyValidationTimeout)
+		defer valCancel()
+		if vErr := h.deps.ValidateRecord(valCtx, rec); vErr != nil {
+			validateErr = vErr
+			return vErr
+		}
+		return nil
+	})
+
+	if validateErr != nil {
+		msg := sanitizeAuthErrorWithSecret(validateErr, trimmedKey)
+		if isUpstreamConnectivityError(validateErr) {
+			h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(fmt.Sprintf("could not reach %s to verify API key: %s", provider, msg)))
+			return
+		}
+		hint := validationFixHint(provider, validateErr)
+		if hint != "" && !strings.Contains(msg, hint) {
+			msg = fmt.Sprintf("%s (%s)", msg, hint)
+		}
+		h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(msg))
+		return
+	}
+
+	var cleanupWarning string
+	if err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrUnsupportedAPIKeyProvider):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider must be openai, anthropic, gemini, or openrouter"))
+			return
+		case errors.Is(err, authsvc.ErrInvalidInput):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(sanitizeAuthErrorWithSecret(err, trimmedKey)))
+			return
+		case errors.Is(err, authsvc.ErrFlowNotCancellable):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
+			return
+		case credentials.IsFallbackCleanupError(err):
+			h.logger.Warn("saved API key credential with fallback cleanup warning", "provider", provider)
+			cleanupWarning = sanitizeAuthErrorWithSecret(err, trimmedKey)
+		default:
+			h.logger.Error("failed to save API key credential", "provider", provider, "error", sanitizeAuthErrorWithSecret(err, trimmedKey))
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+			return
+		}
+	}
+
+	effective := h.buildEffectiveBackend()
+	if cleanupWarning != "" {
+		effective.Warnings = append(effective.Warnings, cleanupWarning)
+	}
+	shadowWarning := h.buildShadowWarning(credentials.Record{
+		Provider: cred.Provider,
+		Kind:     cred.Kind,
+		Model:    cred.Model,
+	}, cred.Model)
+
+	h.WriteJSON(w, http.StatusOK, dto.SaveAPIKeyResponse{
+		Credential:       cred,
+		EffectiveBackend: effective,
+		ShadowWarning:    shadowWarning,
+	})
+}
+
+// SetActive handles PUT /api/auth/active.
+func (h *AuthHandler) SetActive(w http.ResponseWriter, r *http.Request) {
+	var req dto.SetActiveAuthRequest
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, false, &req) {
+		return
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	cred, localBaseURL, err := h.authService.SwitchActive(r.Context(), req.Provider, req.Model)
+
+	var cleanupWarning string
+	if err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrUnsupportedProvider), errors.Is(err, credentials.ErrNonAIProvider):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported auth provider"))
+			return
+		case errors.Is(err, authsvc.ErrInvalidInput):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(sanitizeAuthError(err)))
+			return
+		case errors.Is(err, credentials.ErrNotFound):
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("credential"))
+			return
+		case errors.Is(err, authsvc.ErrFlowNotCancellable):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
+			return
+		case errors.Is(err, credentials.ErrCredentialExpired):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential has expired; re-authenticate first", provider)))
+			return
+		case errors.Is(err, credentials.ErrCredentialMissingSecret):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential has no secret; re-authenticate first", provider)))
+			return
+		case errors.Is(err, credentials.ErrLocalModelRequired):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential requires a non-empty model name", provider)))
+			return
+		case credentials.IsFallbackCleanupError(err):
+			h.logger.Warn("switched active AI provider with fallback cleanup warning", "provider", provider)
+			cleanupWarning = sanitizeAuthError(err)
+		default:
+			h.logger.Error("failed to switch active AI provider", "provider", provider, "error", sanitizeAuthError(err))
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+			return
+		}
+	}
+
+	effective := h.buildEffectiveBackend()
+	if cleanupWarning != "" {
+		effective.Warnings = append(effective.Warnings, cleanupWarning)
+	}
+	shadowWarning := h.buildShadowWarning(credentials.Record{
+		Provider: cred.Provider,
+		Kind:     cred.Kind,
+		Model:    cred.Model,
+		BaseURL:  localBaseURL,
+	}, cred.Model)
+
+	h.WriteJSON(w, http.StatusOK, dto.SetActiveAuthResponse{
+		ActiveProvider:   cred.Provider,
+		Credential:       cred,
+		EffectiveBackend: effective,
+		ShadowWarning:    shadowWarning,
+	})
+}
+
+func defaultValidateRecord(logger *slog.Logger) func(ctx context.Context, rec credentials.Record) error {
+	return func(ctx context.Context, rec credentials.Record) error {
+		res, err := clients.ResolveRecordBackend(rec, logger)
+		if err != nil {
+			return &recordValidationError{fixHint: res.FixHint, err: err}
+		}
+		if err := res.Backend.HealthCheck(ctx); err != nil {
+			return &recordValidationError{fixHint: res.FixHint, err: err}
+		}
+		return nil
+	}
+}
+
+func isUpstreamConnectivityError(err error) bool {
+	var apiErr *llmerr.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func validationFixHint(provider string, err error) string {
+	var recErr *recordValidationError
+	if errors.As(err, &recErr) && strings.TrimSpace(recErr.fixHint) != "" {
+		return sanitizeAuthErrorString(recErr.fixHint)
+	}
+	switch provider {
+	case credentials.ProviderOpenAI:
+		return "verify your OpenAI API key at " + clients.OpenAIKeysURL
+	case credentials.ProviderAnthropic:
+		return "verify your Anthropic API key at " + clients.AnthropicKeysURL
+	case credentials.ProviderGemini:
+		return "verify your Google AI Studio API key at " + clients.GeminiKeysURL
+	case credentials.ProviderOpenRouter:
+		return "verify your OpenRouter key or run 'itemize auth login openrouter'"
+	default:
+		return ""
+	}
+}
+
+func (h *AuthHandler) buildShadowWarning(saved credentials.Record, expectedModel string) string {
+	shadow := clients.InspectRecordShadow(h.appConfig, h.authService.Store(), saved, expectedModel, nil)
+	if !shadow.Shadowed {
+		return ""
+	}
+
+	var b strings.Builder
+	switch {
+	case shadow.ResolveErr != nil:
+		fmt.Fprintf(&b, "Active configuration overrides saved %s (%s)", saved.Provider, sanitizeAuthError(shadow.ResolveErr))
+	case shadow.EffectiveProvider != "":
+		isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
+		if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" &&
+			shadow.EffectiveProvider == saved.Provider &&
+			strings.TrimSpace(shadow.EffectiveModel) == strings.TrimSpace(expectedModel) {
+			fmt.Fprintf(&b, "Saved %s endpoint (%s) is shadowed by %s [source: %s]",
+				saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), httpsec.FormatEndpoint(shadow.EffectiveEndpoint), shadow.EffectiveSource)
+		} else if shadow.EffectiveModel != "" {
+			fmt.Fprintf(&b, "Saved %s is currently shadowed by %s (%s) [source: %s]",
+				saved.Provider, shadow.EffectiveProvider, shadow.EffectiveModel, shadow.EffectiveSource)
+		} else {
+			fmt.Fprintf(&b, "Saved %s is currently shadowed by %s [source: %s]",
+				saved.Provider, shadow.EffectiveProvider, shadow.EffectiveSource)
+		}
+	default:
+		fmt.Fprintf(&b, "Saved %s is currently shadowed by active configuration", saved.Provider)
+	}
+
+	if len(shadow.EnvVars) > 0 {
+		fmt.Fprintf(&b, "; unset %s", strings.Join(shadow.EnvVars, " "))
+	}
+	if len(shadow.YAMLKeys) > 0 {
+		fmt.Fprintf(&b, "; update or remove in config.yaml: %s", strings.Join(shadow.YAMLKeys, ", "))
+	}
+	return sanitizeAuthErrorString(b.String())
+}
+
 func mapFlowStatus(state string) string {
 	switch state {
 	case "pending", "committing":
@@ -490,26 +730,19 @@ func (h *AuthHandler) buildEffectiveBackend() dto.EffectiveBackendResponse {
 	return out
 }
 
-func isDisconnectableAIProvider(provider string) bool {
-	switch provider {
-	case credentials.ProviderChatGPT,
-		credentials.ProviderOpenRouter,
-		credentials.ProviderOllama,
-		credentials.ProviderLMStudio,
-		credentials.ProviderOpenAI,
-		credentials.ProviderAnthropic,
-		credentials.ProviderGemini:
-		return true
-	default:
-		return false
-	}
-}
-
 func sanitizeAuthError(err error) string {
 	if err == nil {
 		return ""
 	}
 	return sanitizeAuthErrorString(httpsec.SanitizeTransportError(err).Error())
+}
+
+func sanitizeAuthErrorWithSecret(err error, secret string) string {
+	out := sanitizeAuthError(err)
+	if secret != "" {
+		out = strings.ReplaceAll(out, secret, "[redacted]")
+	}
+	return out
 }
 
 func sanitizeAuthErrorString(s string) string {
