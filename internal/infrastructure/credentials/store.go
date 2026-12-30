@@ -925,7 +925,6 @@ func (s *fallbackStore) activateUnchangedKeyringRecordLocked(
 		}
 	}
 	if idxErr != nil {
-		releaseLocks()
 		if s.file != nil && s.goos != osWindows {
 			activeMeta := fileActiveMeta{
 				Provider:          key,
@@ -935,11 +934,12 @@ func (s *fallbackStore) activateUnchangedKeyringRecordLocked(
 				SupersedesKeyring: krActiveUnreadable,
 			}
 			rec.ObservedFileWriteID = ""
-			if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, idxErr); fbErr != nil {
+			if fbErr := s.writeActiveRecordToFileWithFileLockLocked(ctx, rec, activeMeta, idxErr, fileAlreadyLocked, releaseLocks); fbErr != nil {
 				return Record{}, fbErr
 			}
 			return rec, nil
 		}
+		releaseLocks()
 		return Record{}, idxErr
 	}
 
@@ -950,7 +950,6 @@ func (s *fallbackStore) activateUnchangedKeyringRecordLocked(
 				return Record{}, fmt.Errorf("activate credential for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, actErr, idxRBErr)
 			}
 		}
-		releaseLocks()
 		if s.file != nil && s.goos != osWindows {
 			activeMeta := fileActiveMeta{
 				Provider:          key,
@@ -960,11 +959,12 @@ func (s *fallbackStore) activateUnchangedKeyringRecordLocked(
 				SupersedesKeyring: krActiveUnreadable,
 			}
 			rec.ObservedFileWriteID = ""
-			if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, actErr); fbErr != nil {
+			if fbErr := s.writeActiveRecordToFileWithFileLockLocked(ctx, rec, activeMeta, actErr, fileAlreadyLocked, releaseLocks); fbErr != nil {
 				return Record{}, fbErr
 			}
 			return rec, nil
 		}
+		releaseLocks()
 		return Record{}, actErr
 	}
 
@@ -1015,10 +1015,9 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	}
 
 	if setErr := s.keyring.Set(ServiceName, providerKeyringUser(key), string(encoded)); setErr != nil {
-		releaseLocks()
 		rec.ObservedFileWriteID = ""
 		activeMeta.SupersedesKeyring = krActiveUnreadable
-		if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, setErr); fbErr != nil {
+		if fbErr := s.writeActiveRecordToFileWithFileLockLocked(ctx, rec, activeMeta, setErr, fileAlreadyLocked, releaseLocks); fbErr != nil {
 			return Record{}, fbErr
 		}
 		return rec, nil
@@ -1036,13 +1035,13 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	}
 	if idxErr != nil {
 		rbErr := s.rollbackKeyringRecordLocked(key, string(encoded), prevRaw, prevGetErr)
-		releaseLocks()
 		if rbErr != nil {
+			releaseLocks()
 			return Record{}, fmt.Errorf("update credential index for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, idxErr, rbErr)
 		}
 		rec.ObservedFileWriteID = ""
 		activeMeta.SupersedesKeyring = krActiveUnreadable
-		if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, idxErr); fbErr != nil {
+		if fbErr := s.writeActiveRecordToFileWithFileLockLocked(ctx, rec, activeMeta, idxErr, fileAlreadyLocked, releaseLocks); fbErr != nil {
 			return Record{}, fbErr
 		}
 		return rec, nil
@@ -1058,18 +1057,19 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 				rbErrs = append(rbErrs, idxRBErr)
 			}
 		}
-		releaseLocks()
 		if len(rbErrs) > 0 {
+			releaseLocks()
 			return Record{}, fmt.Errorf("activate credential for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, actErr, errors.Join(rbErrs...))
 		}
 		if s.file != nil && s.goos != osWindows {
 			rec.ObservedFileWriteID = ""
 			activeMeta.SupersedesKeyring = krActiveUnreadable
-			if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, actErr); fbErr != nil {
+			if fbErr := s.writeActiveRecordToFileWithFileLockLocked(ctx, rec, activeMeta, actErr, fileAlreadyLocked, releaseLocks); fbErr != nil {
 				return Record{}, fbErr
 			}
 			return rec, nil
 		}
+		releaseLocks()
 		return Record{}, actErr
 	}
 
@@ -1724,6 +1724,39 @@ func (s *fallbackStore) writeActiveRecordToFileLocked(ctx context.Context, rec R
 		return fmt.Errorf("keyring unavailable (%w) and credentials file path could not be resolved", cause)
 	}
 	if err := s.file.setActiveRecordWithMeta(ctx, rec, meta); err != nil {
+		return err
+	}
+	s.usedFile = true
+	if rec.HasSecret() {
+		s.emitFallbackWarningLocked(cause)
+	}
+	return nil
+}
+
+// writeActiveRecordToFileWithFileLockLocked falls back to the file store while
+// keeping s.file.lockExclusive() held when fileAlreadyLocked is true, so no
+// concurrent FileStore writer can slip in between reading the record and saving
+// the fallback copy. It always calls releaseLocks before returning.
+func (s *fallbackStore) writeActiveRecordToFileWithFileLockLocked(
+	ctx context.Context,
+	rec Record,
+	meta fileActiveMeta,
+	cause error,
+	fileAlreadyLocked bool,
+	releaseLocks func(),
+) error {
+	if !fileAlreadyLocked {
+		releaseLocks()
+		return s.writeActiveRecordToFileLocked(ctx, rec, meta, cause)
+	}
+	defer releaseLocks()
+	if s.goos == osWindows {
+		return fmt.Errorf("%w: keyring error: %v", ErrWindowsFileFallbackUnsupported, cause)
+	}
+	if s.file == nil {
+		return fmt.Errorf("keyring unavailable (%w) and credentials file path could not be resolved", cause)
+	}
+	if err := s.file.setActiveRecordWithMetaUnlocked(ctx, rec, meta); err != nil {
 		return err
 	}
 	s.usedFile = true

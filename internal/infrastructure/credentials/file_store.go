@@ -468,13 +468,50 @@ func (f *FileStore) activateExistingWithMeta(
 }
 
 func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, meta fileActiveMeta) error {
+	rec, meta, err := f.prepareActiveRecordWrite(rec, meta)
+	if err != nil {
+		return err
+	}
+	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		applyActiveRecordToPayload(payload, rec, meta)
+		return nil
+	})
+}
+
+// setActiveRecordWithMetaUnlocked persists rec and meta while the caller already
+// holds f.lockExclusive(), avoiding a lock-release window during keyring-to-file fallback.
+func (f *FileStore) setActiveRecordWithMetaUnlocked(ctx context.Context, rec Record, meta fileActiveMeta) error {
+	if f.goos == osWindows {
+		return ErrWindowsFileFallbackUnsupported
+	}
+	if strings.TrimSpace(f.path) == "" {
+		return errors.New("credentials file path cannot be empty")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	rec, meta, err := f.prepareActiveRecordWrite(rec, meta)
+	if err != nil {
+		return err
+	}
+	payload, err := f.loadOrEmptyLocked()
+	if err != nil {
+		return err
+	}
+	applyActiveRecordToPayload(&payload, rec, meta)
+	return f.saveLocked(payload)
+}
+
+func (f *FileStore) prepareActiveRecordWrite(rec Record, meta fileActiveMeta) (Record, fileActiveMeta, error) {
 	key := normalizeProvider(rec.Provider)
 	if key == "" {
-		return errors.New("provider cannot be empty")
+		return Record{}, fileActiveMeta{}, errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
 	if IsNonAIRecord(rec) {
-		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+		return Record{}, fileActiveMeta{}, fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 	}
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
@@ -482,31 +519,37 @@ func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, met
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = meta.UpdatedAt
 	}
+	return rec, meta, nil
+}
 
-	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
-		if payload.Records == nil {
-			payload.Records = make(map[string]Record)
-		}
-		if cur, ok := payload.Records[key]; ok && rec.WriteSeq <= cur.WriteSeq {
+func applyActiveRecordToPayload(payload *fileCredentialsPayload, rec Record, meta fileActiveMeta) {
+	key := rec.Provider
+	if payload.Records == nil {
+		payload.Records = make(map[string]Record)
+	}
+	if cur, ok := payload.Records[key]; ok {
+		if rec.WriteSeq <= cur.WriteSeq {
 			rec.WriteSeq = cur.WriteSeq + 1
 		}
-		if tomb, ok := payload.Tombstones[key]; ok {
-			if rec.WriteSeq <= tomb.WriteSeq {
-				rec.WriteSeq = tomb.WriteSeq + 1
-			}
-			delete(payload.Tombstones, key)
+		if cur.SupersedesKeyring {
+			rec.SupersedesKeyring = true
 		}
-		if meta.Seq <= payload.ActiveSeq {
-			meta.Seq = payload.ActiveSeq + 1
+	}
+	if tomb, ok := payload.Tombstones[key]; ok {
+		if rec.WriteSeq <= tomb.WriteSeq {
+			rec.WriteSeq = tomb.WriteSeq + 1
 		}
-		payload.Records[key] = rec
-		payload.ActiveProvider = key
-		payload.ActiveUpdatedAt = meta.UpdatedAt
-		payload.ActiveSeq = meta.Seq
-		payload.ActiveWriteID = meta.WriteID
-		payload.ActiveSupersedesKeyring = meta.SupersedesKeyring
-		return nil
-	})
+		delete(payload.Tombstones, key)
+	}
+	if meta.Seq <= payload.ActiveSeq {
+		meta.Seq = payload.ActiveSeq + 1
+	}
+	payload.Records[key] = rec
+	payload.ActiveProvider = key
+	payload.ActiveUpdatedAt = meta.UpdatedAt
+	payload.ActiveSeq = meta.Seq
+	payload.ActiveWriteID = meta.WriteID
+	payload.ActiveSupersedesKeyring = payload.ActiveSupersedesKeyring || meta.SupersedesKeyring
 }
 
 var beforeFileCrossProcessLock func()

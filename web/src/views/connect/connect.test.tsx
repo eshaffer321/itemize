@@ -3877,4 +3877,53 @@ describe("ConnectView", () => {
       expect(orCard.textContent).toContain("Completed");
     });
   });
+
+  it("disables inline model editor Save and Reset buttons while provider has an in-flight OAuth start", async () => {
+    let resolveStart!: (resp: Response) => void;
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    const credRow = container.querySelector<HTMLElement>(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    findButton(credRow ?? container, "Edit model")?.click();
+    flush();
+    expect(findButton(credRow ?? container, "Save")?.disabled).toBe(false);
+    expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(false);
+
+    // Start OpenRouter OAuth -> Save and Reset to default must disable while OAuth start is busy.
+    const orCard = findCard(container, "OpenRouter");
+    findButton(orCard, "Connect OpenRouter")?.click();
+    flush();
+    expect(findButton(credRow ?? container, "Save")?.disabled).toBe(true);
+    expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(true);
+
+    resolveStart(
+      jsonResponse(
+        {
+          flow_id: "or-flow-2",
+          provider: "openrouter",
+          status: "completed",
+        },
+        202,
+        "Accepted",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(credRow ?? container, "Save")?.disabled).toBe(false);
+    });
+  });
 });

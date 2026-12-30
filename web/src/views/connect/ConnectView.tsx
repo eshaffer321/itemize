@@ -466,7 +466,8 @@ export function ConnectView() {
   let providersSeq = 0;
   let discoverSeq = 0;
   let selectLocalSeq = 0;
-  let lastAppliedSelectSeq = 0;
+  let authMutationSeq = 0;
+  let lastAppliedAuthMutationSeq = 0;
   let saveApiKeySeq = 0;
   let switchActiveSeq = 0;
 
@@ -1617,6 +1618,7 @@ export function ConnectView() {
       return;
     }
     const seq = ++selectLocalSeq;
+    const mutationSeq = ++authMutationSeq;
     setLocalFeedback(null);
     setSelectingLocalFlag(key, true);
     try {
@@ -1625,11 +1627,10 @@ export function ConnectView() {
         base_url: server.base_url,
         model,
       });
-      if (disposed || seq < lastAppliedSelectSeq) {
+      if (disposed || mutationSeq < lastAppliedAuthMutationSeq) {
         return;
       }
-      lastAppliedSelectSeq = seq;
-      applyAuthMutationResult(res.credential, res.effective_backend);
+      applyAuthMutationResult(mutationSeq, res.credential, res.effective_backend);
     } catch (err) {
       if (disposed || seq !== selectLocalSeq) {
         return;
@@ -1652,10 +1653,15 @@ export function ConnectView() {
   }
 
   function applyAuthMutationResult(
+    mutationSeq: number,
     cred: RedactedStatus,
     effectiveBackend: EffectiveBackendResponse,
     shadowWarning?: string,
-  ) {
+  ): boolean {
+    if (mutationSeq < lastAppliedAuthMutationSeq) {
+      return false;
+    }
+    lastAppliedAuthMutationSeq = mutationSeq;
     // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
     const warnings = effectiveBackend.warnings ?? [];
     setLocalSelectionWarnings(
@@ -1693,12 +1699,18 @@ export function ConnectView() {
       };
     });
     void refreshAuthStatus();
+    return true;
   }
 
   async function handleSaveAPIKey(e: SubmitEvent) {
     e.preventDefault();
     const provider = apiKeyProvider();
-    if (savingApiKey() || authBusy()[provider] || disconnectBusy()[`cred:${provider}`]) {
+    if (
+      savingApiKey() ||
+      switchingProvider() !== null ||
+      authBusy()[provider] ||
+      disconnectBusy()[`cred:${provider}`]
+    ) {
       return;
     }
     const trimmedKey = apiKeyInput().trim();
@@ -1708,6 +1720,7 @@ export function ConnectView() {
     }
     const trimmedModel = apiKeyModel().trim();
     const seq = ++saveApiKeySeq;
+    const mutationSeq = ++authMutationSeq;
     const startActionSeq = authActionSeq.get(provider);
     setApiKeyFeedback(null);
     setApiKeyNotice(null);
@@ -1734,8 +1747,16 @@ export function ConnectView() {
       }
       setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
       setEditingModelProvider((cur) => (cur?.toLowerCase() === provider ? null : cur));
-      applyAuthMutationResult(res.credential, res.effective_backend, res.shadow_warning);
-      setApiKeyNotice(`Saved and activated ${providerLabel(res.credential.provider)}.`);
+      if (
+        applyAuthMutationResult(
+          mutationSeq,
+          res.credential,
+          res.effective_backend,
+          res.shadow_warning,
+        )
+      ) {
+        setApiKeyNotice(`Saved and activated ${providerLabel(res.credential.provider)}.`);
+      }
     } catch (err) {
       if (disposed || seq !== saveApiKeySeq) {
         return;
@@ -1759,6 +1780,7 @@ export function ConnectView() {
 
   async function handleSwitchActive(provider: string, model?: string) {
     if (
+      savingApiKey() ||
       switchingProvider() !== null ||
       authBusy()[provider] ||
       disconnectBusy()[`cred:${provider}`]
@@ -1766,6 +1788,7 @@ export function ConnectView() {
       return;
     }
     const seq = ++switchActiveSeq;
+    const mutationSeq = ++authMutationSeq;
     setCredFeedback(null);
     setApiKeyNotice(null);
     setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
@@ -1779,7 +1802,12 @@ export function ConnectView() {
         setEditingModelProvider(null);
         setModelDraft("");
       }
-      applyAuthMutationResult(res.credential, res.effective_backend, res.shadow_warning);
+      applyAuthMutationResult(
+        mutationSeq,
+        res.credential,
+        res.effective_backend,
+        res.shadow_warning,
+      );
     } catch (err) {
       if (disposed || seq !== switchActiveSeq) {
         return;
@@ -2531,6 +2559,7 @@ export function ConnectView() {
                         class="btn-primary"
                         disabled={Boolean(
                           savingApiKey() ||
+                            switchingProvider() !== null ||
                             authBusy()[apiKeyProvider()] ||
                             disconnectBusy()[`cred:${apiKeyProvider()}`],
                         )}
@@ -2589,7 +2618,10 @@ export function ConnectView() {
                           editingModelProvider()?.toLowerCase() === cred.provider.toLowerCase();
                         const isSwitching = () => switchingProvider() !== null;
                         const isBusy = () =>
-                          Boolean(authBusy()[cred.provider]) || disconnecting() || isSwitching();
+                          Boolean(authBusy()[cred.provider]) ||
+                          disconnecting() ||
+                          isSwitching() ||
+                          savingApiKey();
                         const modelInputId = () => `cred-model-${cred.provider.toLowerCase()}`;
                         return (
                           <li class="connect-cred-row">
@@ -2676,23 +2708,19 @@ export function ConnectView() {
                                         : "Provider default"
                                     }
                                     value={modelDraft()}
-                                    disabled={isSwitching()}
+                                    disabled={isBusy()}
                                     onInput={(e) => setModelDraft(e.currentTarget.value)}
                                   />
                                 </div>
                                 <div class="connect-actions">
-                                  <button
-                                    type="submit"
-                                    class="btn-primary"
-                                    disabled={isSwitching()}
-                                  >
+                                  <button type="submit" class="btn-primary" disabled={isBusy()}>
                                     {switchingProvider() === cred.provider ? "Saving…" : "Save"}
                                   </button>
                                   <Show when={!isLocalProvider(cred)}>
                                     <button
                                       type="button"
                                       class="btn-secondary"
-                                      disabled={isSwitching()}
+                                      disabled={isBusy()}
                                       onClick={() => void handleSwitchActive(cred.provider, "")}
                                     >
                                       Reset to default

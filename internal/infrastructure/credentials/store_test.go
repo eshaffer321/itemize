@@ -2761,4 +2761,85 @@ func TestStore_ActivateExisting(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, ProviderOpenAI, active)
 	})
+
+	t.Run("keyring write failure fallback keeps file lock held so concurrent FileStore.Set tokens remain authoritative", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is not applicable on Windows")
+		}
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		lockPath := filepath.Join(t.TempDir(), "keyring.lock")
+		fs := newFileStoreWithOS(filePath, "linux")
+		fs.now = func() time.Time { return now }
+
+		s := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now },
+		})
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-v1",
+			RefreshToken: "refresh-v1",
+			ClientID:     "cid",
+			ExpiresAt:    now.Add(time.Hour),
+		}))
+
+		// Inject keyring Set failure so ActivateExisting falls back to file persistence
+		// while holding s.file.lockExclusive().
+		kr.SetSetErr(errors.New("keyring write denied"))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		beforeActivateKeyringCommit = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		t.Cleanup(func() { beforeActivateKeyringCommit = nil })
+
+		actDone := make(chan error, 1)
+		go func() {
+			_, actErr := s.ActivateExisting(ctx, ProviderChatGPT, strPtr("gpt-5-codex"))
+			actDone <- actErr
+		}()
+
+		<-entered
+		setDone := make(chan error, 1)
+		go func() {
+			setDone <- fs.Set(ctx, Record{
+				Provider:          ProviderChatGPT,
+				Kind:              KindOAuthPKCE,
+				AccessToken:       "access-v2-rotated",
+				RefreshToken:      "refresh-v2-rotated",
+				ClientID:          "cid",
+				ExpiresAt:         now.Add(2 * time.Hour),
+				WriteSeq:          5,
+				WriteID:           "file-v2",
+				SupersedesKeyring: true,
+			})
+		}()
+
+		select {
+		case err := <-setDone:
+			t.Fatalf("FileStore.Set completed while ActivateExisting held file lock during fallback (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		require.NoError(t, <-actDone)
+		require.NoError(t, <-setDone)
+
+		kr.SetSetErr(nil)
+		got, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "access-v2-rotated", got.AccessToken)
+		assert.Equal(t, "refresh-v2-rotated", got.RefreshToken)
+	})
 }
