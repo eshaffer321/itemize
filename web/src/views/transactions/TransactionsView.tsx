@@ -126,6 +126,7 @@ export function TransactionsView() {
   let disposed = false;
   let txnSeq = 0;
   let detailSeq = 0;
+  let detailController: AbortController | undefined;
   let categoriesSeq = 0;
 
   let transactionsTabRef: HTMLButtonElement | undefined;
@@ -143,6 +144,8 @@ export function TransactionsView() {
 
   function clearDetail() {
     detailSeq++;
+    detailController?.abort();
+    detailController = undefined;
     setSelectedId(null);
     setDetail(null);
     setDetailLoading(false);
@@ -210,24 +213,32 @@ export function TransactionsView() {
 
   async function loadDetail(id: string) {
     const seq = ++detailSeq;
+    detailController?.abort();
+    const controller = new AbortController();
+    detailController = controller;
     setSelectedId(id);
-    setDetail(null);
     setDetailLoading(true);
     setDetailBanner(null);
     try {
-      const res = await getTransaction(id);
-      if (disposed || seq !== detailSeq) {
+      const res = await getTransaction(id, controller.signal);
+      if (disposed || seq !== detailSeq || controller.signal.aborted) {
         return;
       }
       setDetail(res);
     } catch (err) {
-      if (disposed || seq !== detailSeq) {
+      if (
+        disposed ||
+        seq !== detailSeq ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
         return;
       }
       if (isUnauthorizedError(err)) {
         setAuthError(err);
         return;
       }
+      setDetail(null);
       setDetailBanner(classifyError(err));
     } finally {
       if (!disposed && seq === detailSeq) {
@@ -278,6 +289,8 @@ export function TransactionsView() {
     });
     return () => {
       disposed = true;
+      detailController?.abort();
+      detailController = undefined;
       offEscape();
     };
   });
@@ -653,8 +666,13 @@ export function TransactionsView() {
                   />
                   <aside
                     id="transaction-detail-panel"
-                    class="drawer txn-inspector"
+                    class={[
+                      "drawer",
+                      "txn-inspector",
+                      { "txn-inspector-loading": detailLoading() },
+                    ]}
                     aria-label="Transaction details"
+                    aria-busy={detailLoading() ? "true" : "false"}
                     // biome-ignore lint/a11y/noNoninteractiveTabindex: scrollable split inspector requires keyboard focusability (WCAG 2.1 SC 2.1.1)
                     tabindex={0}
                   >
@@ -694,7 +712,7 @@ export function TransactionsView() {
                       </div>
                     </div>
 
-                    <Show when={detailLoading()}>
+                    <Show when={detailLoading() && detail() === null}>
                       <LoadingSkeleton compact label="Loading transaction details…" rows={3} />
                     </Show>
 

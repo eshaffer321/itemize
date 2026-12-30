@@ -20,6 +20,7 @@ import brandEmblem from "./assets/brand-emblem.webp";
 import { NavIcon, ThemeIcon } from "./components/Icons";
 import { LoadingSkeleton } from "./components/LoadingSkeleton";
 import { installSearchShortcut } from "./keyboard";
+import { cancelLayoutTask, type LayoutTask, scheduleLayoutTask } from "./layoutScheduler";
 import { Link, matchRoute, pathname } from "./router";
 import { type NavGroupId, type RouteEntry, routes } from "./routes";
 import { initTheme, setThemePreference, type ThemePreference, themePreference } from "./theme";
@@ -197,25 +198,28 @@ export function App() {
     const unsubToken = subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
     const unsubSearch = installSearchShortcut();
 
-    let rafId: number | undefined;
-    const measureShellOverflow = () => {
-      rafId = undefined;
-      if (railEl) {
-        setRailScrollable(railEl.scrollHeight > railEl.clientHeight + 1);
+    let lastRailScrollable = false;
+    let lastNavScrollable = false;
+
+    const measureShellOverflow: LayoutTask = () => {
+      const nextRail = railEl ? railEl.scrollHeight > railEl.clientHeight + 1 : lastRailScrollable;
+      const nextNav = navEl ? navEl.scrollWidth > navEl.clientWidth + 1 : lastNavScrollable;
+      if (nextRail === lastRailScrollable && nextNav === lastNavScrollable) {
+        return undefined;
       }
-      if (navEl) {
-        setNavScrollable(navEl.scrollWidth > navEl.clientWidth + 1);
-      }
+      return () => {
+        if (nextRail !== lastRailScrollable) {
+          lastRailScrollable = nextRail;
+          setRailScrollable(nextRail);
+        }
+        if (nextNav !== lastNavScrollable) {
+          lastNavScrollable = nextNav;
+          setNavScrollable(nextNav);
+        }
+      };
     };
     const scheduleMeasure = () => {
-      if (rafId !== undefined) {
-        return;
-      }
-      if (typeof requestAnimationFrame === "function") {
-        rafId = requestAnimationFrame(measureShellOverflow);
-      } else {
-        measureShellOverflow();
-      }
+      scheduleLayoutTask(measureShellOverflow);
     };
 
     let ro: ResizeObserver | undefined;
@@ -236,10 +240,7 @@ export function App() {
       unsubToken();
       unsubSearch();
       ro?.disconnect();
-      if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafId);
-        rafId = undefined;
-      }
+      cancelLayoutTask(measureShellOverflow);
     };
   });
 

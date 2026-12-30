@@ -38,8 +38,14 @@ export function listTransactions(
   );
 }
 
-export function getTransaction(id: string): Promise<TransactionDetailResponse> {
-  return getJSON<TransactionDetailResponse>(`/api/transactions/${encodeURIComponent(id)}`);
+export function getTransaction(
+  id: string,
+  signal?: AbortSignal,
+): Promise<TransactionDetailResponse> {
+  return getJSON<TransactionDetailResponse>(
+    `/api/transactions/${encodeURIComponent(id)}`,
+    signal ? { signal } : undefined,
+  );
 }
 
 export function listCategories(opts?: {

@@ -32,7 +32,7 @@ import {
   orderHref,
   orderStatusClass,
 } from "./api";
-import "./orders.css";
+import "./order-detail.css";
 
 type LoadResult<T> =
   | { kind: "ok"; data: T }
@@ -170,21 +170,14 @@ function normalizeCategoryKey(raw: string | undefined): string {
   return (raw ?? "").trim().toLowerCase();
 }
 
-function itemMatchesCategory(item: ItemResponse, selectedCategory: string): boolean {
-  const target = normalizeCategoryKey(selectedCategory);
-  if (!target) {
-    return false;
-  }
-  return (
-    normalizeCategoryKey(item.category) === target ||
-    normalizeCategoryKey(item.category_id) === target
-  );
-}
-
 export function OrderDetailView(props: { params: Record<string, string> }) {
   const orderId = () => props.params.id ?? "";
   const [auditTab, setAuditTab] = createSignal<AuditTabId>("txns");
   const [selectedCategory, setSelectedCategory] = createSignal<string | null>(null);
+  const normalizedSelectedCategory = createMemo(() => {
+    const cat = selectedCategory();
+    return cat === null ? "" : normalizeCategoryKey(cat);
+  });
   const auditTabRefs = new Map<AuditTabId, HTMLButtonElement>();
 
   function toggleCategoryFilter(categoryName: string) {
@@ -812,20 +805,25 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                         <tbody>
                           <For each={o().items ?? []}>
                             {(item, idx) => {
+                              const itemCatKey = normalizeCategoryKey(item.category);
+                              const itemCatIdKey = normalizeCategoryKey(item.category_id);
                               const isEditing = createMemo(() => editingItemIdx() === idx());
-                              const isHighlighted = createMemo(() => {
-                                const cat = selectedCategory();
-                                return cat !== null && itemMatchesCategory(item, cat);
-                              });
-                              const isDimmed = createMemo(() => {
-                                const cat = selectedCategory();
-                                return cat !== null && !itemMatchesCategory(item, cat);
-                              });
+                              const rowMatchState = createMemo<"none" | "highlighted" | "dimmed">(
+                                () => {
+                                  const target = normalizedSelectedCategory();
+                                  if (!target) {
+                                    return "none";
+                                  }
+                                  return itemCatKey === target || itemCatIdKey === target
+                                    ? "highlighted"
+                                    : "dimmed";
+                                },
+                              );
                               return (
                                 <tr
                                   class={{
-                                    "order-item-row-highlighted": isHighlighted(),
-                                    "order-item-row-dimmed": isDimmed(),
+                                    "order-item-row-highlighted": rowMatchState() === "highlighted",
+                                    "order-item-row-dimmed": rowMatchState() === "dimmed",
                                   }}
                                 >
                                   <td class="order-item-cell">

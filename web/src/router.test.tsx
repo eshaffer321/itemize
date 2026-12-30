@@ -163,25 +163,27 @@ describe("Link", () => {
     expect(pathname()).toBe("/");
   });
 
-  it("triggers registered route prefetcher on pointerenter and focus for same-origin links only", () => {
+  it("triggers registered route prefetcher on pointerdown, pointerenter, and focus for same-origin links only", () => {
     const prefetched: string[] = [];
     registerRoutePrefetcher((path) => {
       prefetched.push(path);
     });
 
     const anchor = mountLink({ href: "/orders/WMT-42/?tab=items#splits" });
+    anchor.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     anchor.dispatchEvent(new Event("pointerenter", { bubbles: true }));
     anchor.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
-    expect(prefetched).toEqual(["/orders/WMT-42", "/orders/WMT-42"]);
+    expect(prefetched).toEqual(["/orders/WMT-42", "/orders/WMT-42", "/orders/WMT-42"]);
 
     dispose?.();
     dispose = undefined;
     document.body.replaceChildren();
 
     const external = mountLink({ href: "https://evil.example/orders" });
+    external.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     external.dispatchEvent(new Event("pointerenter", { bubbles: true }));
     external.dispatchEvent(new FocusEvent("focus", { bubbles: true }));
     prefetchPath("//evil.example/orders");
-    expect(prefetched).toEqual(["/orders/WMT-42", "/orders/WMT-42"]);
+    expect(prefetched).toEqual(["/orders/WMT-42", "/orders/WMT-42", "/orders/WMT-42"]);
   });
 });

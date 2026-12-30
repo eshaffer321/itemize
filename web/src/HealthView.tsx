@@ -14,7 +14,7 @@ import type {
   DoctorResponse,
   StatusResponse,
 } from "./types.generated";
-import { orderHref, orderStatusClass } from "./views/orders/api";
+import { orderHref, orderStatusClass } from "./views/orders/links";
 
 type DoctorLoadResult =
   | { kind: "ok"; report: DoctorResponse }

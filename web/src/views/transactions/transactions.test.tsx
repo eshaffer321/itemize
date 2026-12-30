@@ -1094,4 +1094,69 @@ describe("TransactionsView", () => {
     expect(container.querySelector(".txn-workspace-split")).toBeNull();
     expect(document.activeElement).toBe(rowBtn);
   });
+
+  it("keeps the inspector mounted across rapid row switches while aborting superseded detail fetches", async () => {
+    let resolveSecond!: (res: Response) => void;
+    const secondPending = new Promise<Response>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const detailSignals: Array<AbortSignal | undefined> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        if (url === "/api/transactions?days_back=30&limit=50&offset=0") {
+          return Promise.resolve(jsonResponse(page1Response));
+        }
+        if (url === "/api/transactions/txn%2F1%3Aa") {
+          detailSignals.push(init?.signal ?? undefined);
+          return Promise.resolve(jsonResponse(detailTxn1));
+        }
+        if (url === "/api/transactions/txn-2") {
+          detailSignals.push(init?.signal ?? undefined);
+          return secondPending;
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountTransactions();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Costco")).toBeDefined();
+    });
+
+    // Load first row cleanly.
+    mustFindButton(container, "Costco").click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      const drawer = mustQuery(container, "#transaction-detail-panel");
+      expect(drawer.textContent).toContain("COSTCO WHSE ORIGINAL");
+      expect(drawer.getAttribute("aria-busy")).toBe("false");
+    });
+
+    // Switching to second row keeps existing inspector DOM mounted (no skeleton flash) and marks aria-busy.
+    mustFindButton(container, "STORE REFUND").click();
+    flush();
+    const switchingDrawer = mustQuery(container, "#transaction-detail-panel");
+    expect(switchingDrawer.getAttribute("aria-busy")).toBe("true");
+    expect(switchingDrawer.classList.contains("txn-inspector-loading")).toBe(true);
+    expect(switchingDrawer.textContent).not.toContain("Loading transaction details…");
+    expect(switchingDrawer.textContent).toContain("COSTCO WHSE ORIGINAL");
+
+    // Switching back before txn-2 resolves aborts txn-2's AbortSignal cleanly.
+    mustFindButton(container, "Costco").click();
+    flush();
+    expect(detailSignals[1]?.aborted).toBe(true);
+
+    // Resolve the aborted second response; inspector remains on Costco cleanly.
+    resolveSecond(jsonResponse(detailTxn2));
+    await vi.waitFor(() => {
+      flush();
+      const drawer = mustQuery(container, "#transaction-detail-panel");
+      expect(drawer.getAttribute("aria-busy")).toBe("false");
+      expect(drawer.textContent).toContain("COSTCO WHSE ORIGINAL");
+    });
+  });
 });

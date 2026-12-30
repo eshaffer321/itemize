@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { StatusIcon } from "./Icons";
+import "./ConfidencePill.css";
 
 export type ConfidenceTier = "high" | "medium" | "low" | "unknown";
 

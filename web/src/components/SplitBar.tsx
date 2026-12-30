@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { formatCurrency } from "../format";
+import "./SplitBar.css";
 
 export interface SplitBarSegment {
   label: string;
@@ -126,6 +127,7 @@ export function SplitBar(props: {
 }) {
   const [hoveredIndex, setHoveredIndex] = createSignal<number | null>(null);
   const [uncontrolledPinnedIndex, setUncontrolledPinnedIndex] = createSignal<number | null>(null);
+  let barEl: HTMLDivElement | undefined;
 
   const computed = createMemo<DisplaySplitSegment[]>(() =>
     computeSplitSegments(props.segments).map((seg) => ({
@@ -135,17 +137,38 @@ export function SplitBar(props: {
     })),
   );
 
+  const labelIndexMap = createMemo(() => {
+    const map = new Map<string, number>();
+    for (const seg of computed()) {
+      if (!map.has(seg.label)) {
+        map.set(seg.label, seg.index);
+      }
+    }
+    return map;
+  });
+
   const pinnedIndex = createMemo<number | null>(() => {
     if (props.selectedCategory !== undefined) {
       const target = props.selectedCategory;
       if (target === null) {
         return null;
       }
-      const match = computed().find((seg) => seg.label === target);
-      return match ? match.index : null;
+      return labelIndexMap().get(target) ?? null;
     }
     return uncontrolledPinnedIndex();
   });
+
+  function handleItemMouseLeave(index: number, e: MouseEvent) {
+    const next = e.relatedTarget;
+    if (
+      next instanceof Element &&
+      barEl?.contains(next) &&
+      next.closest(".split-seg-interactive, .split-legend-item") !== null
+    ) {
+      return;
+    }
+    setHoveredIndex((cur) => (cur === index ? null : cur));
+  }
 
   const activeIndex = createMemo(() => hoveredIndex() ?? pinnedIndex());
   const hasActive = createMemo(() => activeIndex() !== null);
@@ -180,7 +203,12 @@ export function SplitBar(props: {
 
   return (
     <Show when={computed().length > 0}>
-      <div class={["split-bar", { "split-bar-compact": Boolean(props.compact) }, props.class]}>
+      <div
+        ref={(el) => {
+          barEl = el;
+        }}
+        class={["split-bar", { "split-bar-compact": Boolean(props.compact) }, props.class]}
+      >
         <svg
           class={["split-bar-svg", { "split-bar-svg-compact": Boolean(props.compact) }]}
           viewBox={`0 0 ${VIEW_WIDTH} ${barHeight()}`}
@@ -211,7 +239,7 @@ export function SplitBar(props: {
                     },
                   ]}
                   onMouseEnter={() => setHoveredIndex(seg.index)}
-                  onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                  onMouseLeave={(e) => handleItemMouseLeave(seg.index, e)}
                   onClick={() => handleTogglePin(seg.index)}
                 >
                   <title>{`${seg.label}: ${seg.formattedAmount} (${seg.formattedPercent})`}</title>
@@ -240,7 +268,7 @@ export function SplitBar(props: {
                     ]}
                     aria-pressed={isPinned() ? "true" : "false"}
                     onMouseEnter={() => setHoveredIndex(seg.index)}
-                    onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                    onMouseLeave={(e) => handleItemMouseLeave(seg.index, e)}
                     onFocus={() => setHoveredIndex(seg.index)}
                     onBlur={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
                     onClick={() => handleTogglePin(seg.index)}

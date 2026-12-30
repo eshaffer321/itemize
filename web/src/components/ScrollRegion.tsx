@@ -1,5 +1,6 @@
 import type { JSX } from "@solidjs/web";
 import { createSignal, onSettled, Show } from "solid-js";
+import { cancelLayoutTask, type LayoutTask, scheduleLayoutTask } from "../layoutScheduler";
 
 export function measureHorizontalOverflow(el: HTMLElement): {
   canScrollLeft: boolean;
@@ -13,6 +14,63 @@ export function measureHorizontalOverflow(el: HTMLElement): {
     canScrollLeft: el.scrollLeft > 1,
     canScrollRight: el.scrollLeft < maxScrollLeft - 1,
   };
+}
+
+// Shared module-level ResizeObserver so N mounted ScrollRegions reuse one
+// observer instance instead of allocating N observers. Automatically recreates
+// if globalThis.ResizeObserver is stubbed/restored across tests and disconnects
+// cleanly when the last observed target unmounts.
+let sharedObserver: ResizeObserver | undefined;
+let sharedObserverCtor: typeof ResizeObserver | undefined;
+const observedCallbacks = new Map<Element, () => void>();
+
+function acquireSharedObserver(): ResizeObserver | undefined {
+  if (typeof ResizeObserver === "undefined") {
+    return undefined;
+  }
+  if (!sharedObserver || sharedObserverCtor !== ResizeObserver) {
+    sharedObserverCtor = ResizeObserver;
+    sharedObserver = new ResizeObserver((entries) => {
+      if (entries.length === 0) {
+        // Synthetic test callbacks may pass an empty entries list.
+        for (const notify of new Set(observedCallbacks.values())) {
+          notify();
+        }
+        return;
+      }
+      const notified = new Set<() => void>();
+      for (const entry of entries) {
+        const notify = observedCallbacks.get(entry.target);
+        if (notify && !notified.has(notify)) {
+          notified.add(notify);
+          notify();
+        }
+      }
+    });
+  }
+  return sharedObserver;
+}
+
+function observeResizeTarget(target: Element, onResize: () => void): void {
+  const ro = acquireSharedObserver();
+  if (!ro) {
+    return;
+  }
+  observedCallbacks.set(target, onResize);
+  ro.observe(target);
+}
+
+function unobserveResizeTarget(target: Element): void {
+  observedCallbacks.delete(target);
+  if (!sharedObserver) {
+    return;
+  }
+  sharedObserver.unobserve(target);
+  if (observedCallbacks.size === 0) {
+    sharedObserver.disconnect();
+    sharedObserver = undefined;
+    sharedObserverCtor = undefined;
+  }
 }
 
 export function ScrollRegion(props: {
@@ -32,34 +90,36 @@ export function ScrollRegion(props: {
       return;
     }
 
-    let rafId: number | undefined;
-    const applyMeasurement = () => {
-      rafId = undefined;
+    let lastLeft = false;
+    let lastRight = false;
+
+    const measureTask: LayoutTask = () => {
       const state = measureHorizontalOverflow(el);
-      setCanScrollLeft(state.canScrollLeft);
-      setCanScrollRight(state.canScrollRight);
+      if (state.canScrollLeft === lastLeft && state.canScrollRight === lastRight) {
+        return undefined;
+      }
+      return () => {
+        if (state.canScrollLeft !== lastLeft) {
+          lastLeft = state.canScrollLeft;
+          setCanScrollLeft(state.canScrollLeft);
+        }
+        if (state.canScrollRight !== lastRight) {
+          lastRight = state.canScrollRight;
+          setCanScrollRight(state.canScrollRight);
+        }
+      };
     };
 
     const scheduleMeasure = () => {
-      if (rafId !== undefined) {
-        return;
-      }
-      if (typeof requestAnimationFrame === "function") {
-        rafId = requestAnimationFrame(applyMeasurement);
-      } else {
-        applyMeasurement();
-      }
+      scheduleLayoutTask(measureTask);
     };
 
-    let ro: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => {
-        scheduleMeasure();
-      });
-      ro.observe(el);
-      if (el.firstElementChild) {
-        ro.observe(el.firstElementChild);
-      }
+    const trackedTargets: Element[] = [el];
+    if (el.firstElementChild) {
+      trackedTargets.push(el.firstElementChild);
+    }
+    for (const target of trackedTargets) {
+      observeResizeTarget(target, scheduleMeasure);
     }
 
     el.addEventListener("scroll", scheduleMeasure, { passive: true });
@@ -67,10 +127,9 @@ export function ScrollRegion(props: {
 
     return () => {
       el.removeEventListener("scroll", scheduleMeasure);
-      ro?.disconnect();
-      if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafId);
-        rafId = undefined;
+      cancelLayoutTask(measureTask);
+      for (const target of trackedTargets) {
+        unobserveResizeTarget(target);
       }
     };
   });

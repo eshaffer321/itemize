@@ -51,6 +51,7 @@
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-sheet);
   overflow: hidden;
+  contain: layout style;
 }
 
 .cache-controls-panel .filter-bar {
@@ -283,7 +284,7 @@
   }
 }
 
-@media (max-height: 680px) {
+@media (max-width: 1119.98px), (max-height: 680px) {
   .cache-view {
     gap: 0.75rem;
   }
@@ -291,7 +292,9 @@
   .cache-panel {
     gap: 0.65rem;
   }
+}
 
+@media (max-height: 680px) {
   .cache-controls-panel .filter-bar {
     padding: 0.5rem 0.75rem;
     gap: 0.42rem 0.55rem;
@@ -321,14 +324,6 @@
 }
 
 @media (max-width: 1119.98px) {
-  .cache-view {
-    gap: 0.75rem;
-  }
-
-  .cache-panel {
-    gap: 0.65rem;
-  }
-
   .cache-controls-panel .filter-bar {
     padding: 0.55rem 0.75rem;
     gap: 0.45rem 0.55rem;
