@@ -934,6 +934,7 @@ export function UnmatchedView() {
               when={data().orders.length > 0}
               fallback={
                 <EmptyLedgerState
+                  variant="balanced"
                   title="All orders matched"
                   message="No unmatched orders match the current filters."
                 />

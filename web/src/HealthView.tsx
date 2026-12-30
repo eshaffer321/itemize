@@ -1,6 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
-import spotLedgerBalanced from "./assets/spot-ledger-balanced.webp";
+import spotBalanced from "./assets/spot-balanced.webp";
 import { EmptyLedgerState } from "./components/EmptyLedgerState";
 import { ProviderMark } from "./components/ProviderMark";
 import { ScrollRegion } from "./components/ScrollRegion";
@@ -341,7 +341,7 @@ export function HealthView() {
           <div class="health-all-clear">
             <img
               class="health-all-clear-art"
-              src={spotLedgerBalanced}
+              src={spotBalanced}
               alt=""
               width={88}
               height={55}
@@ -503,7 +503,9 @@ export function HealthView() {
         </div>
         <Show
           when={status().last_runs.length > 0}
-          fallback={<EmptyLedgerState compact message="No sync runs recorded yet." />}
+          fallback={
+            <EmptyLedgerState variant="sync" compact message="No sync runs recorded yet." />
+          }
         >
           <ScrollRegion label="Recent sync runs table">
             <table class="runs-table">

@@ -825,7 +825,13 @@ function SingleResultReport(props: {
 
       <Show
         when={props.result.order_reports.length > 0}
-        fallback={<EmptyLedgerState compact message="No order reports recorded for this target." />}
+        fallback={
+          <EmptyLedgerState
+            variant="sync"
+            compact
+            message="No order reports recorded for this target."
+          />
+        }
       >
         <div class="sync-order-list">
           <For each={props.result.order_reports}>
@@ -2744,7 +2750,13 @@ export function SyncView() {
 
         <Show
           when={recentJobs().length > 0}
-          fallback={<EmptyLedgerState compact message="No completed sync jobs in this session." />}
+          fallback={
+            <EmptyLedgerState
+              variant="sync"
+              compact
+              message="No completed sync jobs in this session."
+            />
+          }
         >
           <Show when={recentJobs().length > 1}>
             <div class="sync-job-tabs" role="tablist" aria-label="Completed jobs">
@@ -3117,7 +3129,13 @@ export function SyncView() {
             <>
               <Show
                 when={data().runs.length > 0}
-                fallback={<p class="empty-state">No sync runs match the current filters.</p>}
+                fallback={
+                  <EmptyLedgerState
+                    variant="search"
+                    compact
+                    message="No sync runs match the current filters."
+                  />
+                }
               >
                 <ScrollRegion label="Sync run history table">
                   <table class="runs-table sync-runs-table">
