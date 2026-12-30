@@ -183,17 +183,63 @@ const NAV_GROUPS = groupedNavRoutes();
 export function App() {
   const [hasToken, setHasToken] = createSignal(getStoredToken() !== null);
   const [sessionEpoch, setSessionEpoch] = createSignal(1);
+  const [railScrollable, setRailScrollable] = createSignal(false);
+  const [navScrollable, setNavScrollable] = createSignal(false);
   const matched = createMemo(() => findRoute(pathname()));
   const boundaryKey = createMemo(() => `${sessionEpoch()}:${pathname()}`);
+
+  let railEl: HTMLElement | undefined;
+  let navEl: HTMLElement | undefined;
 
   onSettled(() => {
     initTheme();
     setHasToken(getStoredToken() !== null);
     const unsubToken = subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
     const unsubSearch = installSearchShortcut();
+
+    let rafId: number | undefined;
+    const measureShellOverflow = () => {
+      rafId = undefined;
+      if (railEl) {
+        setRailScrollable(railEl.scrollHeight > railEl.clientHeight + 1);
+      }
+      if (navEl) {
+        setNavScrollable(navEl.scrollWidth > navEl.clientWidth + 1);
+      }
+    };
+    const scheduleMeasure = () => {
+      if (rafId !== undefined) {
+        return;
+      }
+      if (typeof requestAnimationFrame === "function") {
+        rafId = requestAnimationFrame(measureShellOverflow);
+      } else {
+        measureShellOverflow();
+      }
+    };
+
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => {
+        scheduleMeasure();
+      });
+      if (railEl) {
+        ro.observe(railEl);
+      }
+      if (navEl) {
+        ro.observe(navEl);
+      }
+    }
+    scheduleMeasure();
+
     return () => {
       unsubToken();
       unsubSearch();
+      ro?.disconnect();
+      if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
     };
   });
 
@@ -208,7 +254,13 @@ export function App() {
 
   return (
     <div class="app-shell">
-      <header class="app-rail">
+      <header
+        ref={(el) => {
+          railEl = el;
+        }}
+        class="app-rail"
+        tabindex={railScrollable() ? 0 : undefined}
+      >
         <div class="rail-brand">
           <h1 class="brand-title">
             <Link href="/" class="brand-link">
@@ -226,7 +278,14 @@ export function App() {
           <span class="brand-caption">Personal ledger</span>
         </div>
 
-        <nav class="app-nav" aria-label="Primary">
+        <nav
+          ref={(el) => {
+            navEl = el;
+          }}
+          class="app-nav"
+          aria-label="Primary"
+          tabindex={navScrollable() ? 0 : undefined}
+        >
           <For each={NAV_GROUPS}>
             {(group) => (
               <div class="nav-group">

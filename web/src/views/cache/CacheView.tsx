@@ -1172,7 +1172,7 @@ export function CacheView() {
                   }
                 >
                   <ScrollRegion label="Cached item categories table">
-                    <table class="runs-table">
+                    <table class="runs-table cache-explorer-table">
                       <thead>
                         <tr>
                           <th scope="col">Key / Item</th>
@@ -1265,7 +1265,7 @@ export function CacheView() {
                                   </Show>
                                 </td>
                                 <td class="num tabular">{entry.hit_count}</td>
-                                <td>{entry.model || "—"}</td>
+                                <td class="cache-model-cell">{entry.model || "—"}</td>
                                 <td class="cache-actions-cell">
                                   <div
                                     class={[
@@ -1276,15 +1276,26 @@ export function CacheView() {
                                     <Show
                                       when={isEditing()}
                                       fallback={
-                                        <button
-                                          type="button"
-                                          class="btn-secondary cache-btn-compact"
-                                          aria-label={`Edit ${entry.cache_key}`}
-                                          disabled={rowActionsDisabled()}
-                                          onClick={() => handleStartEdit(entry)}
-                                        >
-                                          Edit
-                                        </button>
+                                        <>
+                                          <button
+                                            type="button"
+                                            class="btn-secondary cache-btn-compact"
+                                            aria-label={`Edit ${entry.cache_key}`}
+                                            disabled={rowActionsDisabled()}
+                                            onClick={() => handleStartEdit(entry)}
+                                          >
+                                            Edit
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="btn-danger cache-btn-compact"
+                                            aria-label={`Delete ${entry.cache_key}`}
+                                            disabled={rowActionsDisabled()}
+                                            onClick={() => void handleDeleteKey(entry.cache_key)}
+                                          >
+                                            {isDeleting() ? "Deleting…" : "Delete"}
+                                          </button>
+                                        </>
                                       }
                                     >
                                       <button
@@ -1310,15 +1321,6 @@ export function CacheView() {
                                         Cancel
                                       </button>
                                     </Show>
-                                    <button
-                                      type="button"
-                                      class="btn-danger cache-btn-compact"
-                                      aria-label={`Delete ${entry.cache_key}`}
-                                      disabled={rowActionsDisabled()}
-                                      onClick={() => void handleDeleteKey(entry.cache_key)}
-                                    >
-                                      {isDeleting() ? "Deleting…" : "Delete"}
-                                    </button>
                                   </div>
                                 </td>
                               </tr>

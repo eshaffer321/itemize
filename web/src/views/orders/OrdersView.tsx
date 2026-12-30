@@ -730,7 +730,7 @@ export function OrdersView() {
                 }
               >
                 <ScrollRegion label="Processed orders table" busy={ordersLoading()}>
-                  <table class="runs-table">
+                  <table class="runs-table orders-list-table">
                     <thead>
                       <tr>
                         <th scope="col">Order ID</th>
@@ -770,7 +770,7 @@ export function OrdersView() {
                               </span>
                             </td>
                             <td class="tabular orders-cell-nowrap">{order.order_date}</td>
-                            <td class="tabular orders-cell-nowrap">
+                            <td class="tabular orders-processed-cell">
                               <time datetime={order.processed_at}>
                                 {formatTimestamp(order.processed_at)}
                               </time>

@@ -1312,7 +1312,7 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                                     </span>
                                   </td>
                                   <td class="num tabular">{formatCurrency(attempt.order_total)}</td>
-                                  <td class="mono orders-cell-nowrap">
+                                  <td class="mono order-txn-id-cell">
                                     {attempt.transaction_id || "—"}
                                   </td>
                                   <td>{attempt.error_message || "—"}</td>

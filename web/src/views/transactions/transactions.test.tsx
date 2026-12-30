@@ -1073,8 +1073,16 @@ describe("TransactionsView", () => {
       flush();
       expect(container.querySelector(".txn-workspace-split")).not.toBeNull();
       const drawer = mustQuery(container, "#transaction-detail-panel");
+      expect(drawer.getAttribute("tabindex")).toBe("0");
       expect(drawer.querySelectorAll('svg[role="img"] rect')).toHaveLength(2);
+      expect(drawer.querySelectorAll(".txn-splits-list .txn-split-row")).toHaveLength(2);
+      expect(drawer.querySelector(".txn-splits table")).toBeNull();
       expect(drawer.querySelectorAll("[style]")).toHaveLength(0);
+      const splitsEl = mustQuery(drawer, ".txn-splits-top");
+      const metaGrid = mustQuery(drawer, ".txn-detail-grid");
+      expect(
+        splitsEl.compareDocumentPosition(metaGrid) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).not.toBe(0);
     });
 
     // Pressing Escape dismisses the inspector and restores focus to the originating row button.
