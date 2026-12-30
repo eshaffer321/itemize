@@ -595,6 +595,8 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 				SameOrigin:     s.sameOrigin,
 			}))
 			authRouter.Get("/status", authHandler.Status)
+			authRouter.Post("/api-key", authHandler.SaveAPIKey)
+			authRouter.Put("/active", authHandler.SetActive)
 			authRouter.Get("/local/discover", authHandler.DiscoverLocal)
 			authRouter.Post("/local/select", authHandler.SelectLocal)
 			authRouter.Get("/flows/{flowId}", authHandler.FlowStatus)

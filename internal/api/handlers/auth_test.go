@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
@@ -64,6 +65,14 @@ func (s *cleanupErrCredStore) SetActiveRecord(ctx context.Context, rec credentia
 		return err
 	}
 	return s.err
+}
+
+func (s *cleanupErrCredStore) ActivateExisting(ctx context.Context, provider string, model *string) (credentials.Record, error) {
+	rec, err := s.Store.ActivateExisting(ctx, provider, model)
+	if err != nil {
+		return credentials.Record{}, err
+	}
+	return rec, s.err
 }
 
 type failingCredStore struct {
@@ -120,6 +129,8 @@ func newTestAuthHandler(t *testing.T, store credentials.Store, deps AuthDeps, lo
 	})
 	r := chi.NewRouter()
 	r.Get("/api/auth/status", h.Status)
+	r.Post("/api/auth/api-key", h.SaveAPIKey)
+	r.Put("/api/auth/active", h.SetActive)
 	r.Get("/api/auth/local/discover", h.DiscoverLocal)
 	r.Post("/api/auth/local/select", h.SelectLocal)
 	r.Get("/api/auth/flows/{flowId}", h.FlowStatus)
@@ -806,6 +817,523 @@ func TestAuthHandler_SelectLocalVerifiesOpenAICompatibleEndpoint(t *testing.T) {
 	require.Equal(t, http.StatusOK, recOllamaV1.Code)
 	recLMV1 := post(fmt.Sprintf(`{"provider":"lmstudio","base_url":%q,"model":"qwen2.5"}`, srv.URL+"/v1"))
 	require.Equal(t, http.StatusOK, recLMV1.Code)
+}
+
+func TestAuthHandler_SaveAPIKey(t *testing.T) {
+	testenv.Isolate(t)
+
+	t.Run("validates JSON, rejects invalid inputs, scrubs secrets on 422/502, and saves valid key", func(t *testing.T) {
+		var logMu sync.Mutex
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		const secretKey = "custom-raw-secret-token-xyz-987654"
+		var validateErr error
+		_, svc, r := newTestAuthHandler(t, nil, AuthDeps{
+			ValidateRecord: func(_ context.Context, rec credentials.Record) error {
+				return validateErr
+			},
+		}, logger)
+
+		post := func(body, contentType string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(body))
+			if contentType != "" {
+				req.Header.Set("Content-Type", contentType)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// 415 missing content-type, 400 unknown field, unsupported provider, blank/control-char key/model.
+		assert.Equal(t, http.StatusUnsupportedMediaType, post(`{"provider":"openai","api_key":"sk-1"}`, "").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"openai","api_key":"sk-1","extra":true}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"monarch","api_key":"sk-1"}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"chatgpt","api_key":"sk-1"}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"ollama","api_key":"sk-1"}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"openai","api_key":"   "}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"openai","api_key":"sk-1\n"}`, "application/json").Code)
+		assert.Equal(t, http.StatusBadRequest, post(`{"provider":"openai","api_key":"sk-1","model":"gpt-4o\n"}`, "application/json").Code)
+
+		// 422 on upstream 401 auth rejection: scrubs echoed secret and includes fix hint, does not save.
+		validateErr = &llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusUnauthorized,
+			Message:    "invalid key " + secretKey,
+		}
+		rec422 := post(fmt.Sprintf(`{"provider":"openai","api_key":%q}`, secretKey), "application/json")
+		require.Equal(t, http.StatusUnprocessableEntity, rec422.Code)
+		assert.NotContains(t, rec422.Body.String(), secretKey)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec422.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeValidation, apiErr.Code)
+		assert.Contains(t, apiErr.Message, clients.OpenAIKeysURL)
+		_, getErr := svc.Store().Get(t.Context(), credentials.ProviderOpenAI)
+		assert.ErrorIs(t, getErr, credentials.ErrNotFound)
+
+		// 422 on terminal 429 (insufficient_quota) — must NOT be misclassified as 502 connectivity failure.
+		validateErr = &llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusTooManyRequests,
+			Type:       "insufficient_quota",
+			Code:       "insufficient_quota",
+			Message:    "You exceeded your current quota",
+		}
+		recQuota := post(fmt.Sprintf(`{"provider":"openai","api_key":%q}`, secretKey), "application/json")
+		require.Equal(t, http.StatusUnprocessableEntity, recQuota.Code)
+		var quotaErr dto.APIError
+		require.NoError(t, json.NewDecoder(recQuota.Body).Decode(&quotaErr))
+		assert.Equal(t, dto.ErrCodeValidation, quotaErr.Code)
+
+		// 502 on upstream connectivity error and on retryable 503/429.
+		for _, connErr := range []error{
+			&url.Error{Op: "Get", URL: "https://api.openai.com/v1/models?token=" + secretKey, Err: errors.New("dial tcp: connection refused")},
+			context.DeadlineExceeded,
+			&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusServiceUnavailable, Message: "overloaded"},
+			&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Code: "rate_limit_exceeded", Message: "rate limited"},
+		} {
+			validateErr = connErr
+			rec502 := post(fmt.Sprintf(`{"provider":"openai","api_key":%q}`, secretKey), "application/json")
+			require.Equal(t, http.StatusBadGateway, rec502.Code)
+			assert.NotContains(t, rec502.Body.String(), secretKey)
+			var gwErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec502.Body).Decode(&gwErr))
+			assert.Equal(t, dto.ErrCodeBadGateway, gwErr.Code)
+		}
+
+		// Valid save persists KindAPIKey, activates provider, and keeps secret out of body & logs.
+		validateErr = nil
+		recOK := post(fmt.Sprintf(`{"provider":"openai","api_key":%q,"model":"gpt-4.1-mini"}`, secretKey), "application/json")
+		require.Equal(t, http.StatusOK, recOK.Code)
+		assert.NotContains(t, recOK.Body.String(), secretKey)
+		var saved dto.SaveAPIKeyResponse
+		require.NoError(t, json.NewDecoder(recOK.Body).Decode(&saved))
+		assert.Equal(t, credentials.ProviderOpenAI, saved.Credential.Provider)
+		assert.Equal(t, credentials.KindAPIKey, saved.Credential.Kind)
+		assert.True(t, saved.Credential.HasSecret)
+		assert.Equal(t, "gpt-4.1-mini", saved.Credential.Model)
+		assert.True(t, saved.EffectiveBackend.Configured)
+		assert.Equal(t, clients.CredentialSourceAuthStore, saved.EffectiveBackend.PrecedenceSource)
+		assert.Empty(t, saved.ShadowWarning)
+
+		logMu.Lock()
+		logged := logBuf.String()
+		logMu.Unlock()
+		assert.NotContains(t, logged, secretKey)
+	})
+
+	t.Run("surfaces shadow_warning for env/config overrides, handles 409 committing flow, and handles FallbackCleanupError", func(t *testing.T) {
+		// Env shadowing: mutation succeeds with 200, effective_backend stays env, shadow_warning explains why.
+		t.Setenv("OPENAI_API_KEY", "sk-env-shadow-1234567890")
+		_, _, rEnv := newTestAuthHandler(t, nil, AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		}, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(`{"provider":"anthropic","api_key":"sk-ant-saved-1234"}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		rEnv.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var envResp dto.SaveAPIKeyResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&envResp))
+		assert.Equal(t, credentials.ProviderAnthropic, envResp.Credential.Provider)
+		assert.Equal(t, clients.CredentialSourceEnv, envResp.EffectiveBackend.PrecedenceSource)
+		assert.Contains(t, envResp.ShadowWarning, "OPENAI_API_KEY")
+
+		// Empty saved model compared against provider default detects OPENAI_MODEL override on both save and reset.
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_MODEL", "custom-override-model")
+		_, _, rModelOverride := newTestAuthHandler(t, nil, AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		}, nil)
+		saveNoModelReq := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(`{"provider":"openai","api_key":"sk-openai-saved-1234"}`))
+		saveNoModelReq.Header.Set("Content-Type", "application/json")
+		saveNoModelRec := httptest.NewRecorder()
+		rModelOverride.ServeHTTP(saveNoModelRec, saveNoModelReq)
+		require.Equal(t, http.StatusOK, saveNoModelRec.Code)
+		var saveNoModelResp dto.SaveAPIKeyResponse
+		require.NoError(t, json.NewDecoder(saveNoModelRec.Body).Decode(&saveNoModelResp))
+		assert.Equal(t, "custom-override-model", saveNoModelResp.EffectiveBackend.Model)
+		assert.Contains(t, saveNoModelResp.ShadowWarning, "OPENAI_MODEL")
+
+		resetModelReq := httptest.NewRequest(http.MethodPut, "/api/auth/active", strings.NewReader(`{"provider":"openai","model":""}`))
+		resetModelReq.Header.Set("Content-Type", "application/json")
+		resetModelRec := httptest.NewRecorder()
+		rModelOverride.ServeHTTP(resetModelRec, resetModelReq)
+		require.Equal(t, http.StatusOK, resetModelRec.Code)
+		var resetModelResp dto.SetActiveAuthResponse
+		require.NoError(t, json.NewDecoder(resetModelRec.Body).Decode(&resetModelResp))
+		assert.Empty(t, resetModelResp.Credential.Model)
+		assert.Equal(t, "custom-override-model", resetModelResp.EffectiveBackend.Model)
+		assert.Contains(t, resetModelResp.ShadowWarning, "OPENAI_MODEL")
+
+		// Without OPENAI_MODEL override, resetting to empty model stays warning-free.
+		t.Setenv("OPENAI_MODEL", "")
+		resetCleanReq := httptest.NewRequest(http.MethodPut, "/api/auth/active", strings.NewReader(`{"provider":"openai","model":""}`))
+		resetCleanReq.Header.Set("Content-Type", "application/json")
+		resetCleanRec := httptest.NewRecorder()
+		rModelOverride.ServeHTTP(resetCleanRec, resetCleanReq)
+		require.Equal(t, http.StatusOK, resetCleanRec.Code)
+		var resetCleanResp dto.SetActiveAuthResponse
+		require.NoError(t, json.NewDecoder(resetCleanRec.Body).Decode(&resetCleanResp))
+		assert.Empty(t, resetCleanResp.ShadowWarning)
+
+		// Config.yaml shadowing (without env var).
+		t.Setenv("OPENAI_API_KEY", "")
+		credPath := filepath.Join(t.TempDir(), "cfg-shadow.json")
+		storeCfg := credentials.NewStore(credentials.StoreOptions{
+			FilePath:        credPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+		})
+		appCfg := &config.Config{FromConfigFile: true}
+		appCfg.OpenAI.APIKey = "sk-yaml-shadow-1234567890"
+		svcCfg := authsvc.NewService(storeCfg, nil)
+		hCfg := NewAuthHandler(svcCfg, appCfg, nil, AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		})
+		t.Cleanup(func() {
+			hCfg.Cancel()
+			_ = hCfg.Wait(context.Background())
+		})
+		rCfg := chi.NewRouter()
+		rCfg.Post("/api/auth/api-key", hCfg.SaveAPIKey)
+		reqCfg := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(`{"provider":"gemini","api_key":"AIzaSyValid1234567890"}`))
+		reqCfg.Header.Set("Content-Type", "application/json")
+		recCfg := httptest.NewRecorder()
+		rCfg.ServeHTTP(recCfg, reqCfg)
+		require.Equal(t, http.StatusOK, recCfg.Code)
+		var cfgResp dto.SaveAPIKeyResponse
+		require.NoError(t, json.NewDecoder(recCfg.Body).Decode(&cfgResp))
+		assert.Equal(t, clients.CredentialSourceConfig, cfgResp.EffectiveBackend.PrecedenceSource)
+		assert.Contains(t, cfgResp.ShadowWarning, "openai.api_key")
+
+		// Committing OAuth flow -> 409 conflict.
+		baseStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:        filepath.Join(t.TempDir(), "commit.json"),
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+		})
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseCommit()
+		blocking := &blockingCommitStore{Store: baseStore, entered: entered, release: release}
+		_, svcBlock, rBlock := newTestAuthHandler(t, blocking, AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		}, nil)
+		svcBlock.RegisterProvider(&stubAuthProvider{
+			name: "openrouter",
+			startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+				return &authsvc.PendingFlow{
+					AuthURL:     "https://openrouter.ai/auth",
+					RedirectURI: "http://127.0.0.1:43210/cb",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{
+							Provider:    credentials.ProviderOpenRouter,
+							Kind:        credentials.KindOAuthPKCE,
+							AccessToken: "sk-or-committing",
+						}, nil
+					},
+				}, nil
+			},
+		})
+		startReq := httptest.NewRequest(http.MethodPost, "/api/auth/openrouter/start", strings.NewReader(`{}`))
+		startReq.Header.Set("Content-Type", "application/json")
+		startRec := httptest.NewRecorder()
+		rBlock.ServeHTTP(startRec, startReq)
+		require.Equal(t, http.StatusAccepted, startRec.Code)
+		<-entered
+
+		conflictReq := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(`{"provider":"openrouter","api_key":"sk-or-manual"}`))
+		conflictReq.Header.Set("Content-Type", "application/json")
+		conflictRec := httptest.NewRecorder()
+		rBlock.ServeHTTP(conflictRec, conflictReq)
+		require.Equal(t, http.StatusConflict, conflictRec.Code)
+		releaseCommit()
+
+		// FallbackCleanupError returns 200 and surfaces sanitized warning in effective_backend.warnings.
+		cleanBase := credentials.NewStore(credentials.StoreOptions{
+			FilePath:        filepath.Join(t.TempDir(), "cleanup.json"),
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+		})
+		_, _, rWarn := newTestAuthHandler(t, &cleanupErrCredStore{
+			Store: cleanBase,
+			err:   &credentials.FallbackCleanupError{Provider: credentials.ProviderOpenAI, Err: errors.New("chmod failed /Users/alice/creds.json")},
+		}, AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		}, nil)
+		warnReq := httptest.NewRequest(http.MethodPost, "/api/auth/api-key", strings.NewReader(`{"provider":"openai","api_key":"sk-open-clean"}`))
+		warnReq.Header.Set("Content-Type", "application/json")
+		warnRec := httptest.NewRecorder()
+		rWarn.ServeHTTP(warnRec, warnReq)
+		require.Equal(t, http.StatusOK, warnRec.Code)
+		assert.NotContains(t, warnRec.Body.String(), "/Users/alice")
+		var warnResp dto.SaveAPIKeyResponse
+		require.NoError(t, json.NewDecoder(warnRec.Body).Decode(&warnResp))
+		assert.NotEmpty(t, warnResp.EffectiveBackend.Warnings)
+	})
+}
+
+func TestAuthHandler_SetActive(t *testing.T) {
+	testenv.Isolate(t)
+
+	credPath := filepath.Join(t.TempDir(), "active.json")
+	store := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        credPath,
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+	require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-open-1",
+		Model:    "gpt-4o-mini",
+	}))
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderAnthropic,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-ant-1",
+		Model:    "claude-sonnet-4-5",
+	}))
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOllama,
+		Kind:     credentials.KindLocal,
+		BaseURL:  "http://127.0.0.1:11434/v1",
+		Model:    "llama3.2",
+	}))
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider:    credentials.ProviderChatGPT,
+		Kind:        credentials.KindOAuthPKCE,
+		AccessToken: "tok-expired",
+		ExpiresAt:   time.Now().UTC().Add(-time.Minute),
+	}))
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenRouter,
+		Kind:     credentials.KindAPIKey,
+	}))
+
+	_, _, r := newTestAuthHandler(t, store, AuthDeps{}, nil)
+	put := func(body, contentType string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "/api/auth/active", strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 415 & 400 validation errors.
+	assert.Equal(t, http.StatusUnsupportedMediaType, put(`{"provider":"anthropic"}`, "").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":"anthropic","extra":1}`, "application/json").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":""}`, "application/json").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":"monarch"}`, "application/json").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":"agy-cli"}`, "application/json").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":"anthropic","model":"bad\nmodel"}`, "application/json").Code)
+	assert.Equal(t, http.StatusBadRequest, put(`{"provider":"ollama","model":""}`, "application/json").Code)
+
+	// 404 when no credential stored.
+	rec404 := put(`{"provider":"gemini"}`, "application/json")
+	require.Equal(t, http.StatusNotFound, rec404.Code)
+
+	// 422 on expired OAuth and secretless non-local without mutating active_provider.
+	recExp := put(`{"provider":"chatgpt"}`, "application/json")
+	require.Equal(t, http.StatusUnprocessableEntity, recExp.Code)
+	assert.Contains(t, recExp.Body.String(), "re-authenticate first")
+	recNoSec := put(`{"provider":"openrouter"}`, "application/json")
+	require.Equal(t, http.StatusUnprocessableEntity, recNoSec.Code)
+	assert.Contains(t, recNoSec.Body.String(), "re-authenticate first")
+	active, err := store.GetActive(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, credentials.ProviderOpenAI, active)
+
+	// Switch to anthropic omitting model -> preserves stored model.
+	recAnth := put(`{"provider":"anthropic"}`, "application/json")
+	require.Equal(t, http.StatusOK, recAnth.Code)
+	var anthResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recAnth.Body).Decode(&anthResp))
+	assert.Equal(t, credentials.ProviderAnthropic, anthResp.ActiveProvider)
+	assert.Equal(t, "claude-sonnet-4-5", anthResp.Credential.Model)
+	assert.Equal(t, credentials.ProviderAnthropic, anthResp.EffectiveBackend.Provider)
+	assert.Equal(t, clients.CredentialSourceAuthStore, anthResp.EffectiveBackend.PrecedenceSource)
+	assert.Empty(t, anthResp.ShadowWarning)
+
+	// Reset anthropic model to empty string -> provider default.
+	recReset := put(`{"provider":"anthropic","model":""}`, "application/json")
+	require.Equal(t, http.StatusOK, recReset.Code)
+	var resetResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recReset.Body).Decode(&resetResp))
+	assert.Empty(t, resetResp.Credential.Model)
+
+	// Switch to local ollama with new model -> preserves BaseURL and avoids false endpoint shadow warning.
+	recOllama := put(`{"provider":"ollama","model":"qwen2.5:7b"}`, "application/json")
+	require.Equal(t, http.StatusOK, recOllama.Code)
+	var ollamaResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recOllama.Body).Decode(&ollamaResp))
+	assert.Equal(t, credentials.ProviderOllama, ollamaResp.ActiveProvider)
+	assert.Equal(t, "qwen2.5:7b", ollamaResp.Credential.Model)
+	assert.Equal(t, credentials.ProviderOllama, ollamaResp.EffectiveBackend.Provider)
+	assert.Empty(t, ollamaResp.ShadowWarning)
+
+	// Env shadow warning on switch.
+	t.Setenv("CATEGORIZER_PROVIDER", "openai")
+	t.Setenv("OPENAI_API_KEY", "sk-env-shadow-switch")
+	recShadow := put(`{"provider":"anthropic","model":"claude-haiku-4-5"}`, "application/json")
+	require.Equal(t, http.StatusOK, recShadow.Code)
+	var shadowResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recShadow.Body).Decode(&shadowResp))
+	assert.Equal(t, credentials.ProviderAnthropic, shadowResp.ActiveProvider)
+	assert.Equal(t, clients.CredentialSourceEnv, shadowResp.EffectiveBackend.PrecedenceSource)
+	assert.Contains(t, shadowResp.ShadowWarning, "CATEGORIZER_PROVIDER")
+
+	// FallbackCleanupError surfaces sanitized warning in effective_backend.warnings.
+	t.Setenv("CATEGORIZER_PROVIDER", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	_, _, rWarn := newTestAuthHandler(t, &cleanupErrCredStore{
+		Store: store,
+		err:   &credentials.FallbackCleanupError{Provider: credentials.ProviderOpenAI, Err: errors.New("chmod failed /Users/bob/creds.json")},
+	}, AuthDeps{}, nil)
+	warnReq := httptest.NewRequest(http.MethodPut, "/api/auth/active", strings.NewReader(`{"provider":"openai"}`))
+	warnReq.Header.Set("Content-Type", "application/json")
+	warnRec := httptest.NewRecorder()
+	rWarn.ServeHTTP(warnRec, warnReq)
+	require.Equal(t, http.StatusOK, warnRec.Code)
+	assert.NotContains(t, warnRec.Body.String(), "/Users/bob")
+	var warnResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(warnRec.Body).Decode(&warnResp))
+	assert.NotEmpty(t, warnResp.EffectiveBackend.Warnings)
+
+	// Local endpoint shadow warning when OPENAI_BASE_URL overrides Ollama endpoint.
+	t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:9999/v1")
+	recLocalShadow := put(`{"provider":"ollama","model":"qwen2.5:7b"}`, "application/json")
+	require.Equal(t, http.StatusOK, recLocalShadow.Code)
+	var localShadowResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recLocalShadow.Body).Decode(&localShadowResp))
+	assert.Contains(t, localShadowResp.ShadowWarning, "endpoint")
+	assert.Contains(t, localShadowResp.ShadowWarning, "OPENAI_BASE_URL")
+
+	// ResolveErr shadow warning when CATEGORIZER_PROVIDER is invalid.
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("CATEGORIZER_PROVIDER", "does-not-exist")
+	recResolveShadow := put(`{"provider":"openai"}`, "application/json")
+	require.Equal(t, http.StatusOK, recResolveShadow.Code)
+	var resolveShadowResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recResolveShadow.Body).Decode(&resolveShadowResp))
+	assert.Contains(t, resolveShadowResp.ShadowWarning, "Active configuration overrides saved openai")
+	t.Setenv("CATEGORIZER_PROVIDER", "")
+
+	// Refreshable ChatGPT OAuth record with past access-token ExpiresAt succeeds (F2).
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider:     credentials.ProviderChatGPT,
+		Kind:         credentials.KindOAuthPKCE,
+		AccessToken:  "tok-expired-access",
+		RefreshToken: "refresh-live-token",
+		ClientID:     "client-123",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}))
+	recRefreshable := put(`{"provider":"chatgpt","model":"gpt-5-codex"}`, "application/json")
+	require.Equal(t, http.StatusOK, recRefreshable.Code)
+	var refreshableResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recRefreshable.Body).Decode(&refreshableResp))
+	assert.Equal(t, credentials.ProviderChatGPT, refreshableResp.ActiveProvider)
+	assert.False(t, refreshableResp.Credential.Expired)
+	assert.Equal(t, "gpt-5-codex", refreshableResp.Credential.Model)
+
+	// Committing flow -> 409 conflict.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseCommit()
+	blocking := &blockingCommitStore{Store: store, entered: entered, release: release}
+	_, svcBlock, rBlock := newTestAuthHandler(t, blocking, AuthDeps{}, nil)
+	svcBlock.RegisterProvider(&stubAuthProvider{
+		name: "openrouter",
+		startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+			return &authsvc.PendingFlow{
+				AuthURL:     "https://openrouter.ai/auth",
+				RedirectURI: "http://127.0.0.1:43210/cb",
+				Wait: func(context.Context) (credentials.Record, error) {
+					return credentials.Record{
+						Provider:    credentials.ProviderOpenRouter,
+						Kind:        credentials.KindOAuthPKCE,
+						AccessToken: "sk-or-committing",
+					}, nil
+				},
+			}, nil
+		},
+	})
+	startReq := httptest.NewRequest(http.MethodPost, "/api/auth/openrouter/start", strings.NewReader(`{}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	rBlock.ServeHTTP(startRec, startReq)
+	require.Equal(t, http.StatusAccepted, startRec.Code)
+	<-entered
+
+	req409 := httptest.NewRequest(http.MethodPut, "/api/auth/active", strings.NewReader(`{"provider":"openrouter"}`))
+	req409.Header.Set("Content-Type", "application/json")
+	rec409 := httptest.NewRecorder()
+	rBlock.ServeHTTP(rec409, req409)
+	require.Equal(t, http.StatusConflict, rec409.Code)
+	releaseCommit()
+}
+
+func TestDefaultValidateRecordAndHints(t *testing.T) {
+	testenv.Isolate(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer sk-valid-default" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1-mini"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	validate := defaultValidateRecord(slog.New(slog.DiscardHandler))
+
+	require.NoError(t, validate(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-valid-default",
+		BaseURL:  srv.URL,
+	}))
+
+	err401 := validate(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-wrong-default",
+		BaseURL:  srv.URL,
+	})
+	require.Error(t, err401)
+	assert.Contains(t, err401.Error(), "bad key")
+	var apiErr *llmerr.APIError
+	require.ErrorAs(t, err401, &apiErr)
+	assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+	var recErr *recordValidationError
+	require.ErrorAs(t, err401, &recErr)
+	assert.Contains(t, recErr.fixHint, clients.OpenAIKeysURL)
+
+	errUnsupported := validate(t.Context(), credentials.Record{
+		Provider: "unsupported",
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-1",
+	})
+	require.Error(t, errUnsupported)
+
+	assert.Contains(t, clients.RecordFixHint(credentials.ProviderAnthropic), clients.AnthropicKeysURL)
+	assert.Contains(t, clients.RecordFixHint(credentials.ProviderGemini), clients.GeminiKeysURL)
+	assert.Contains(t, clients.RecordFixHint(credentials.ProviderOpenRouter), "itemize auth login openrouter")
+	assert.Empty(t, clients.RecordFixHint("unknown"))
 }
 
 type lockedWriter struct {

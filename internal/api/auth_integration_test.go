@@ -698,6 +698,8 @@ func TestAuthIntegration_TelemetryRouteGroup(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/auth/chatgpt/start"},
+		{http.MethodPost, "/api/auth/api-key"},
+		{http.MethodPut, "/api/auth/active"},
 		{http.MethodGet, "/api/auth/flows/chatgpt-123"},
 	} {
 		var got string
@@ -711,10 +713,305 @@ func TestAuthIntegration_TelemetryRouteGroup(t *testing.T) {
 		req := httptest.NewRequest(tc.method, tc.path, nil)
 		req.Host = "127.0.0.1:8080"
 		req.RemoteAddr = "127.0.0.1:54321"
-		if tc.method == http.MethodPost {
+		if tc.method == http.MethodPost || tc.method == http.MethodPut {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		_ = serveRouter(srv, req)
 		assert.Equal(t, "auth", got, "%s %s", tc.method, tc.path)
 	}
+}
+
+func TestAuthIntegration_APIKeyEntryAndActiveSwitching(t *testing.T) {
+	testenv.Isolate(t)
+
+	const (
+		openAIKey     = "sk-proj-integration-openai-999999"
+		anthropicKey  = "sk-ant-integration-claude-888888"
+		geminiKey     = "AIzaSyIntegrationGeminiKey777777"
+		openRouterKey = "sk-or-v1-integration-manual-666666"
+		invalidKey    = "sk-proj-integration-rejected-000000"
+	)
+
+	var openAIHits, anthropicHits, geminiHits, openRouterHits atomic.Int32
+
+	openAIStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openAIHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/models" || r.Header.Get("Authorization") != "Bearer "+openAIKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"invalid api key","type":"invalid_request_error"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4.1-mini"}]}`))
+	}))
+	t.Cleanup(openAIStub.Close)
+
+	anthropicStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		anthropicHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/models" || r.Header.Get("x-api-key") != anthropicKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"}]}`))
+	}))
+	t.Cleanup(anthropicStub.Close)
+
+	geminiStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		geminiHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/models" || r.Header.Get("Authorization") != "Bearer "+geminiKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"API key not valid"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"id":"gemini-2.5-flash"}]}`))
+	}))
+	t.Cleanup(geminiStub.Close)
+
+	openRouterStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		openRouterHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/key" || r.Header.Get("Authorization") != "Bearer "+openRouterKey {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"Invalid credentials"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"is_free_tier":false}}`))
+	}))
+	t.Cleanup(openRouterStub.Close)
+
+	stubURLs := map[string]string{
+		credentials.ProviderOpenAI:     openAIStub.URL,
+		credentials.ProviderAnthropic:  anthropicStub.URL,
+		credentials.ProviderGemini:     geminiStub.URL,
+		credentials.ProviderOpenRouter: openRouterStub.URL,
+	}
+
+	var logBuf syncSafeLogBuf
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	credStore, _ := newTestFileStore(t)
+	authService := authsvc.NewService(credStore, logger)
+
+	// Pre-seed an OAuth OpenRouter record and an expired ChatGPT OAuth record.
+	require.NoError(t, credStore.Set(t.Context(), credentials.Record{
+		Provider:    credentials.ProviderOpenRouter,
+		Kind:        credentials.KindOAuthPKCE,
+		AccessToken: "sk-or-oauth-old-secret-111111",
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+	}))
+	require.NoError(t, credStore.Set(t.Context(), credentials.Record{
+		Provider:    credentials.ProviderChatGPT,
+		Kind:        credentials.KindOAuthPKCE,
+		AccessToken: "tok-expired-chatgpt-secret-222222",
+		ExpiresAt:   time.Now().UTC().Add(-time.Minute),
+	}))
+
+	appCfg := &config.Config{}
+	apiCfg := api.DefaultConfig()
+	apiCfg.Port = 0
+	srv := api.NewServer(
+		apiCfg,
+		storage.NewMockRepository(),
+		nil,
+		logger,
+		api.WithAppConfig(appCfg),
+		api.WithAuthService(authService),
+		api.WithAuthDeps(api.AuthDeps{
+			ValidateRecord: func(ctx context.Context, rec credentials.Record) error {
+				stubRec := rec
+				stubRec.BaseURL = stubURLs[rec.Provider]
+				res, err := clients.ResolveRecordBackend(stubRec, logger)
+				if err != nil {
+					return err
+				}
+				return res.Backend.HealthCheck(ctx)
+			},
+		}),
+	)
+	ts := httptest.NewServer(srv.Router())
+	t.Cleanup(func() {
+		_ = srv.Shutdown(context.Background())
+		ts.Close()
+	})
+	httpClient := ts.Client()
+
+	var allBodies []string
+	doJSON := func(t *testing.T, method, path, body string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := httpClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		allBodies = append(allBodies, string(b))
+		return resp, b
+	}
+
+	// 1. Invalid key rejected with 422 before persisting.
+	badResp, badBody := doJSON(t, http.MethodPost, "/api/auth/api-key", fmt.Sprintf(`{"provider":"openai","api_key":%q}`, invalidKey))
+	require.Equal(t, http.StatusUnprocessableEntity, badResp.StatusCode)
+	var badErr dto.APIError
+	require.NoError(t, json.Unmarshal(badBody, &badErr))
+	assert.Equal(t, dto.ErrCodeValidation, badErr.Code)
+
+	// 2. Save keys for all four cloud providers through real ResolveRecordBackend + HealthCheck stubs.
+	for _, tc := range []struct {
+		provider string
+		key      string
+		model    string
+	}{
+		{credentials.ProviderOpenAI, openAIKey, "gpt-4.1-mini"},
+		{credentials.ProviderAnthropic, anthropicKey, "claude-sonnet-4-5"},
+		{credentials.ProviderGemini, geminiKey, "gemini-2.5-flash"},
+		{credentials.ProviderOpenRouter, openRouterKey, "openai/gpt-4.1-mini"},
+	} {
+		resp, body := doJSON(t, http.MethodPost, "/api/auth/api-key", fmt.Sprintf(`{"provider":%q,"api_key":%q,"model":%q}`, tc.provider, tc.key, tc.model))
+		require.Equal(t, http.StatusOK, resp.StatusCode, "provider=%s body=%s", tc.provider, string(body))
+		var out dto.SaveAPIKeyResponse
+		require.NoError(t, json.Unmarshal(body, &out))
+		assert.Equal(t, tc.provider, out.Credential.Provider)
+		assert.Equal(t, credentials.KindAPIKey, out.Credential.Kind)
+		assert.True(t, out.Credential.HasSecret)
+		assert.Equal(t, tc.model, out.Credential.Model)
+		assert.Equal(t, tc.provider, out.EffectiveBackend.Provider)
+		assert.Equal(t, clients.CredentialSourceAuthStore, out.EffectiveBackend.PrecedenceSource)
+		assert.Empty(t, out.ShadowWarning)
+	}
+	assert.GreaterOrEqual(t, openAIHits.Load(), int32(2))
+	assert.Equal(t, int32(1), anthropicHits.Load())
+	assert.Equal(t, int32(1), geminiHits.Load())
+	assert.Equal(t, int32(1), openRouterHits.Load())
+
+	// Confirm manual OpenRouter replaced OAuth record cleanly as KindAPIKey.
+	orRec, err := credStore.Get(t.Context(), credentials.ProviderOpenRouter)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.KindAPIKey, orRec.Kind)
+	assert.Equal(t, openRouterKey, orRec.APIKey)
+	assert.Empty(t, orRec.AccessToken)
+
+	// 3. Switching to expired ChatGPT OAuth returns 422 without mutating active_provider.
+	expResp, _ := doJSON(t, http.MethodPut, "/api/auth/active", `{"provider":"chatgpt"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, expResp.StatusCode)
+	activeBefore, err := credStore.GetActive(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, credentials.ProviderOpenRouter, activeBefore)
+
+	// 4. Switch active provider to anthropic and update model via PUT /api/auth/active.
+	swResp, swBody := doJSON(t, http.MethodPut, "/api/auth/active", `{"provider":"anthropic","model":"claude-haiku-4-5"}`)
+	require.Equal(t, http.StatusOK, swResp.StatusCode)
+	var swOut dto.SetActiveAuthResponse
+	require.NoError(t, json.Unmarshal(swBody, &swOut))
+	assert.Equal(t, credentials.ProviderAnthropic, swOut.ActiveProvider)
+	assert.Equal(t, "claude-haiku-4-5", swOut.Credential.Model)
+	assert.Equal(t, credentials.ProviderAnthropic, swOut.EffectiveBackend.Provider)
+	assert.Equal(t, "claude-haiku-4-5", swOut.EffectiveBackend.Model)
+	assert.Equal(t, clients.CredentialSourceAuthStore, swOut.EffectiveBackend.PrecedenceSource)
+
+	// Confirm ResolveBackendWithStore resolves the newly active provider and model without re-authenticating.
+	resolved, err := clients.ResolveBackendWithStore(appCfg, credStore, logger)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.ProviderAnthropic, resolved.Backend.Info().Provider)
+	assert.Equal(t, "claude-haiku-4-5", resolved.Backend.Info().Model)
+	assert.Equal(t, clients.CredentialSourceAuthStore, resolved.Source)
+
+	// 5. Env shadowing: switch succeeds (200), effective_backend stays env, shadow_warning explains why.
+	t.Setenv("OPENAI_API_KEY", "sk-env-shadow-e2e-555555")
+	shResp, shBody := doJSON(t, http.MethodPut, "/api/auth/active", `{"provider":"gemini"}`)
+	require.Equal(t, http.StatusOK, shResp.StatusCode)
+	var shOut dto.SetActiveAuthResponse
+	require.NoError(t, json.Unmarshal(shBody, &shOut))
+	assert.Equal(t, credentials.ProviderGemini, shOut.ActiveProvider)
+	assert.Equal(t, "gemini-2.5-flash", shOut.Credential.Model, "omitted model must preserve stored model")
+	assert.Equal(t, clients.CredentialSourceEnv, shOut.EffectiveBackend.PrecedenceSource)
+	assert.Contains(t, shOut.ShadowWarning, "OPENAI_API_KEY")
+
+	// 6. Verify no secret ever appeared in any HTTP response body or captured slog output.
+	secrets := []string{openAIKey, anthropicKey, geminiKey, openRouterKey, invalidKey, "sk-env-shadow-e2e-555555"}
+	logs := logBuf.String()
+	for _, secret := range secrets {
+		assert.NotContains(t, logs, secret, "slog output leaked secret")
+		for _, body := range allBodies {
+			assert.NotContains(t, body, secret, "HTTP response body leaked secret")
+		}
+	}
+}
+
+func TestAuthIntegration_NonLoopbackBearerPrecedenceOnAPIKeyAndActive(t *testing.T) {
+	testenv.Isolate(t)
+
+	const token = "integration-bearer-token-0123456789"
+	credStore, _ := newTestFileStore(t)
+	require.NoError(t, credStore.SetActiveRecord(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-existing-open",
+	}))
+	require.NoError(t, credStore.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderAnthropic,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-existing-ant",
+	}))
+
+	authService := authsvc.NewService(credStore, slog.New(slog.DiscardHandler))
+	cfg := api.DefaultConfig()
+	cfg.Host = "0.0.0.0"
+	cfg.BearerToken = token
+	srv := api.NewServer(
+		cfg,
+		storage.NewMockRepository(),
+		nil,
+		slog.New(slog.DiscardHandler),
+		api.WithAuthService(authService),
+		api.WithAuthDeps(api.AuthDeps{
+			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
+		}),
+	)
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/auth/api-key", `{"provider":"gemini","api_key":"AIzaSyBlockedKey1234567890"}`},
+		{http.MethodPut, "/api/auth/active", `{"provider":"anthropic"}`},
+	} {
+		// Missing token -> 401 unauthorized.
+		reqNoTok := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		reqNoTok.Host = "127.0.0.1:8080"
+		reqNoTok.RemoteAddr = "127.0.0.1:54321"
+		reqNoTok.Header.Set("Content-Type", "application/json")
+		rec401 := serveRouter(srv, reqNoTok)
+		require.Equal(t, http.StatusUnauthorized, rec401.Code, "%s %s without token", tc.method, tc.path)
+
+		// Invalid token -> 401 unauthorized.
+		reqBadTok := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		reqBadTok.Host = "127.0.0.1:8080"
+		reqBadTok.RemoteAddr = "127.0.0.1:54321"
+		reqBadTok.Header.Set("Content-Type", "application/json")
+		reqBadTok.Header.Set("Authorization", "Bearer wrong-token-000000000000")
+		recBad401 := serveRouter(srv, reqBadTok)
+		require.Equal(t, http.StatusUnauthorized, recBad401.Code, "%s %s with bad token", tc.method, tc.path)
+
+		// Valid token on non-loopback bind -> 403 forbidden from AuthLoopback without mutating store.
+		reqValidTok := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		reqValidTok.Host = "127.0.0.1:8080"
+		reqValidTok.RemoteAddr = "127.0.0.1:54321"
+		reqValidTok.Header.Set("Content-Type", "application/json")
+		reqValidTok.Header.Set("Authorization", "Bearer "+token)
+		rec403 := serveRouter(srv, reqValidTok)
+		require.Equal(t, http.StatusForbidden, rec403.Code, "%s %s with valid token on 0.0.0.0", tc.method, tc.path)
+	}
+
+	// Confirm credentials.Store was never mutated.
+	_, err := credStore.Get(t.Context(), credentials.ProviderGemini)
+	assert.ErrorIs(t, err, credentials.ErrNotFound)
+	active, err := credStore.GetActive(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, credentials.ProviderOpenAI, active)
 }

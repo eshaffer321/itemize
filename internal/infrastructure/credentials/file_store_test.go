@@ -1,12 +1,15 @@
 package credentials
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -227,4 +230,150 @@ func TestStageFileAtomicAndWriteFileAtomic(t *testing.T) {
 		require.NoError(t, globErr)
 		assert.Empty(t, matches, "WriteFileAtomic must remove staged temp file when rename fails")
 	})
+}
+
+func TestFileStore_ActivateExisting(t *testing.T) {
+	testenv.Isolate(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file fallback is not applicable on Windows")
+	}
+
+	ctx := t.Context()
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	strPtr := func(s string) *string { return &s }
+
+	credPath := filepath.Join(t.TempDir(), "credentials.json")
+	f1 := NewFileStore(credPath)
+	f1.now = func() time.Time { return now }
+	f2 := NewFileStore(credPath)
+	f2.now = func() time.Time { return now.Add(time.Second) }
+
+	// Missing file returns ErrNotFound without creating the file.
+	_, err := f1.ActivateExisting(ctx, ProviderOpenAI, nil)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, statErr := os.Stat(credPath)
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+	require.NoError(t, f1.SetActiveRecord(ctx, Record{
+		Provider: ProviderOpenAI,
+		Kind:     KindAPIKey,
+		APIKey:   "sk-open",
+		Model:    "gpt-4o-mini",
+	}))
+	require.NoError(t, f1.Set(ctx, Record{
+		Provider:     ProviderChatGPT,
+		Kind:         KindOAuthPKCE,
+		AccessToken:  "tok-1",
+		RefreshToken: "ref-1",
+		ExpiresAt:    now.Add(time.Hour),
+		WriteID:      "write-id-seed-1",
+		WriteSeq:     7,
+	}))
+	require.NoError(t, f1.Set(ctx, Record{
+		Provider: ProviderLMStudio,
+		Kind:     KindLocal,
+		BaseURL:  "http://127.0.0.1:1234/v1",
+		Model:    "qwen2.5",
+	}))
+
+	// Local provider rejects empty model override.
+	_, err = f1.ActivateExisting(ctx, ProviderLMStudio, strPtr(" "))
+	require.ErrorIs(t, err, ErrLocalModelRequired)
+	active, err := f1.GetActive(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ProviderOpenAI, active)
+
+	// Pure activation without model change preserves non-empty WriteID and non-zero WriteSeq (F3).
+	beforeChat, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	require.Equal(t, "write-id-seed-1", beforeChat.WriteID, "fixture must seed a non-empty WriteID")
+	require.Equal(t, uint64(7), beforeChat.WriteSeq, "fixture must seed a non-zero WriteSeq")
+	_, err = f1.ActivateExisting(ctx, ProviderChatGPT, nil)
+	require.NoError(t, err)
+	afterChat, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	assert.Equal(t, "write-id-seed-1", afterChat.WriteID, "unchanged activation must preserve WriteID")
+	assert.Equal(t, uint64(7), afterChat.WriteSeq, "unchanged activation must preserve WriteSeq")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for i := range 10 {
+		wg.Add(2)
+		go func(iter int) {
+			defer wg.Done()
+			m := "gpt-5-codex"
+			if iter%2 == 1 {
+				m = ""
+			}
+			_, actErr := f1.ActivateExisting(ctx, ProviderChatGPT, &m)
+			if actErr != nil {
+				errs <- actErr
+			}
+		}(i)
+		go func(iter int) {
+			defer wg.Done()
+			setErr := f2.Set(ctx, Record{
+				Provider:     ProviderChatGPT,
+				Kind:         KindOAuthPKCE,
+				AccessToken:  "tok-rotated",
+				RefreshToken: "ref-rotated",
+				ExpiresAt:    now.Add(2 * time.Hour),
+			})
+			if setErr != nil {
+				errs <- setErr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+
+	got, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	assert.Equal(t, "tok-rotated", got.AccessToken)
+	assert.Equal(t, "ref-rotated", got.RefreshToken)
+	active, err = f1.GetActive(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ProviderChatGPT, active)
+
+	// Windows unsupported check for ActivateExisting and UpdateExisting.
+	winFS := newFileStoreWithOS(filepath.Join(t.TempDir(), "win.json"), "windows")
+	_, err = winFS.ActivateExisting(ctx, ProviderOpenAI, nil)
+	require.ErrorIs(t, err, ErrWindowsFileFallbackUnsupported)
+	_, err = winFS.UpdateExisting(ctx, ProviderOpenAI, func(cur Record) (Record, error) { return cur, nil })
+	require.ErrorIs(t, err, ErrWindowsFileFallbackUnsupported)
+
+	// UpdateExisting atomically updates an existing record without changing the active provider.
+	_, err = f1.UpdateExisting(ctx, " ", func(cur Record) (Record, error) { return cur, nil })
+	require.Error(t, err)
+	_, err = f1.UpdateExisting(ctx, ProviderChatGPT, nil)
+	require.Error(t, err)
+	_, err = f1.UpdateExisting(ctx, ProviderGemini, func(cur Record) (Record, error) { return cur, nil })
+	require.ErrorIs(t, err, ErrNotFound)
+
+	cbErr := errors.New("abort update")
+	_, err = f1.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+		cur.AccessToken = "must-not-persist"
+		return cur, cbErr
+	})
+	require.ErrorIs(t, err, cbErr)
+	unchanged, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	assert.NotEqual(t, "must-not-persist", unchanged.AccessToken)
+
+	activeBefore, err := f1.GetActive(ctx)
+	require.NoError(t, err)
+	updated, err := f1.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+		cur.AccessToken = "tok-updated-atomic"
+		cur.RefreshToken = "ref-updated-atomic"
+		return cur, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "tok-updated-atomic", updated.AccessToken)
+	assert.NotEmpty(t, updated.WriteID)
+	activeAfter, err := f1.GetActive(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, activeBefore, activeAfter, "UpdateExisting must not change active provider")
 }

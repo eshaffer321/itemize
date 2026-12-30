@@ -317,3 +317,47 @@
     flex-wrap: nowrap;
   }
 }
+
+.connect-portal-link {
+  font-size: var(--text-sm);
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 0.16em;
+}
+
+.connect-portal-link:hover {
+  color: var(--text);
+}
+
+.connect-apikey-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.connect-apikey-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.75rem;
+  align-items: end;
+}
+
+.connect-apikey-secret-field {
+  min-width: 0;
+}
+
+.connect-model-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.6rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.45rem;
+  background: var(--surface-subtle);
+}
+
+.connect-model-editor .field {
+  flex: 1 1 12rem;
+  min-width: 0;
+}

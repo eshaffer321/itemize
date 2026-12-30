@@ -12,6 +12,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -20,18 +21,29 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
 
+const apiKeyValidationTimeout = 15 * time.Second
+
 var authURLWithQueryPattern = regexp.MustCompile(`https?://[^\s"'<>)\]}]+\?[^\s"'<>)\]}]*`)
+
+type recordValidationError struct {
+	fixHint string
+	err     error
+}
+
+func (e *recordValidationError) Error() string { return e.err.Error() }
+func (e *recordValidationError) Unwrap() error { return e.err }
 
 // AuthDeps supplies injectable I/O dependencies for AuthHandler.
 // Nil fields default to oauth.OpenBrowser, localprobe.Discover,
-// localprobe.ProbeEndpoint, clients.ResolveBackendWithStore, and
-// auth.DefaultFlowTimeout.
+// localprobe.ProbeEndpoint, clients.ResolveBackendWithStore,
+// clients.ResolveRecordBackend + HealthCheck, and auth.DefaultFlowTimeout.
 type AuthDeps struct {
 	OpenBrowser             func(ctx context.Context, targetURL string) error
 	DiscoverLocal           func(ctx context.Context, opts localprobe.Options) []localprobe.Server
 	ProbeLocal              func(ctx context.Context, spec localprobe.EndpointSpec, opts localprobe.Options) localprobe.Server
 	ProbeOllamaCapabilities func(ctx context.Context, baseURL, model string, opts localprobe.Options) ([]string, bool)
 	ResolveBackend          func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error)
+	ValidateRecord          func(ctx context.Context, rec credentials.Record) error
 	FlowTimeout             time.Duration
 }
 
@@ -67,6 +79,9 @@ func NewAuthHandler(authService *authsvc.Service, appConfig *config.Config, logg
 	}
 	if deps.ResolveBackend == nil {
 		deps.ResolveBackend = clients.ResolveBackendWithStore
+	}
+	if deps.ValidateRecord == nil {
+		deps.ValidateRecord = defaultValidateRecord(logger)
 	}
 	if deps.FlowTimeout <= 0 {
 		deps.FlowTimeout = authsvc.DefaultFlowTimeout
@@ -302,7 +317,7 @@ func (h *AuthHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.ToLower(strings.TrimSpace(rawProvider))
-	if !isDisconnectableAIProvider(provider) {
+	if !authsvc.IsSupportedAIProvider(provider) {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported auth provider"))
 		return
 	}
@@ -452,6 +467,168 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SaveAPIKey handles POST /api/auth/api-key.
+func (h *AuthHandler) SaveAPIKey(w http.ResponseWriter, r *http.Request) {
+	var req dto.SaveAPIKeyRequest
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, false, &req) {
+		return
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	trimmedKey := strings.TrimSpace(req.APIKey)
+
+	var validateErr error
+	cred, err := h.authService.SaveAPIKey(r.Context(), req.Provider, req.APIKey, req.Model, func(ctx context.Context, rec credentials.Record) error {
+		valCtx, valCancel := context.WithTimeout(ctx, apiKeyValidationTimeout)
+		defer valCancel()
+		if vErr := h.deps.ValidateRecord(valCtx, rec); vErr != nil {
+			validateErr = vErr
+			return vErr
+		}
+		return nil
+	})
+
+	if validateErr != nil {
+		msg := sanitizeAuthErrorWithSecret(validateErr, trimmedKey)
+		if llmretry.IsRetryable(validateErr) {
+			h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(fmt.Sprintf("could not reach %s to verify API key: %s", provider, msg)))
+			return
+		}
+		var hint string
+		var recErr *recordValidationError
+		if errors.As(validateErr, &recErr) {
+			hint = sanitizeAuthErrorString(recErr.fixHint)
+		}
+		if hint == "" {
+			hint = sanitizeAuthErrorString(clients.RecordFixHint(provider))
+		}
+		if hint != "" && !strings.Contains(msg, hint) {
+			msg = fmt.Sprintf("%s (%s)", msg, hint)
+		}
+		h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(msg))
+		return
+	}
+
+	var cleanupWarning string
+	if err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrUnsupportedAPIKeyProvider):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider must be openai, anthropic, gemini, or openrouter"))
+			return
+		case errors.Is(err, authsvc.ErrInvalidInput):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(sanitizeAuthErrorWithSecret(err, trimmedKey)))
+			return
+		case errors.Is(err, authsvc.ErrFlowNotCancellable):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
+			return
+		case credentials.IsFallbackCleanupError(err):
+			h.logger.Warn("saved API key credential with fallback cleanup warning", "provider", provider)
+			cleanupWarning = sanitizeAuthErrorWithSecret(err, trimmedKey)
+		default:
+			h.logger.Error("failed to save API key credential", "provider", provider, "error", sanitizeAuthErrorWithSecret(err, trimmedKey))
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+			return
+		}
+	}
+
+	effective := h.buildEffectiveBackend()
+	if cleanupWarning != "" {
+		effective.Warnings = append(effective.Warnings, cleanupWarning)
+	}
+	shadowWarning := h.buildShadowWarning(credentials.Record{
+		Provider: cred.Provider,
+		Kind:     cred.Kind,
+		Model:    cred.Model,
+	}, cred.Model)
+
+	h.WriteJSON(w, http.StatusOK, dto.SaveAPIKeyResponse{
+		Credential:       cred,
+		EffectiveBackend: effective,
+		ShadowWarning:    shadowWarning,
+	})
+}
+
+// SetActive handles PUT /api/auth/active.
+func (h *AuthHandler) SetActive(w http.ResponseWriter, r *http.Request) {
+	var req dto.SetActiveAuthRequest
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, false, &req) {
+		return
+	}
+
+	provider := strings.ToLower(strings.TrimSpace(req.Provider))
+	cred, localBaseURL, err := h.authService.SwitchActive(r.Context(), req.Provider, req.Model)
+
+	var cleanupWarning string
+	if err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrUnsupportedProvider), errors.Is(err, credentials.ErrNonAIProvider):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported auth provider"))
+			return
+		case errors.Is(err, authsvc.ErrInvalidInput):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(sanitizeAuthError(err)))
+			return
+		case errors.Is(err, credentials.ErrNotFound):
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("credential"))
+			return
+		case errors.Is(err, authsvc.ErrFlowNotCancellable):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
+			return
+		case errors.Is(err, credentials.ErrCredentialExpired):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential has expired; re-authenticate first", provider)))
+			return
+		case errors.Is(err, credentials.ErrCredentialMissingSecret):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential has no secret; re-authenticate first", provider)))
+			return
+		case errors.Is(err, credentials.ErrLocalModelRequired):
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(fmt.Sprintf("saved %s credential requires a non-empty model name", provider)))
+			return
+		case credentials.IsFallbackCleanupError(err):
+			h.logger.Warn("switched active AI provider with fallback cleanup warning", "provider", provider)
+			cleanupWarning = sanitizeAuthError(err)
+		default:
+			h.logger.Error("failed to switch active AI provider", "provider", provider, "error", sanitizeAuthError(err))
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+			return
+		}
+	}
+
+	effective := h.buildEffectiveBackend()
+	if cleanupWarning != "" {
+		effective.Warnings = append(effective.Warnings, cleanupWarning)
+	}
+	shadowWarning := h.buildShadowWarning(credentials.Record{
+		Provider: cred.Provider,
+		Kind:     cred.Kind,
+		Model:    cred.Model,
+		BaseURL:  localBaseURL,
+	}, cred.Model)
+
+	h.WriteJSON(w, http.StatusOK, dto.SetActiveAuthResponse{
+		ActiveProvider:   cred.Provider,
+		Credential:       cred,
+		EffectiveBackend: effective,
+		ShadowWarning:    shadowWarning,
+	})
+}
+
+func defaultValidateRecord(logger *slog.Logger) func(ctx context.Context, rec credentials.Record) error {
+	return func(ctx context.Context, rec credentials.Record) error {
+		res, err := clients.ResolveRecordBackend(rec, logger)
+		if err != nil {
+			return &recordValidationError{fixHint: res.FixHint, err: err}
+		}
+		if err := res.Backend.HealthCheck(ctx); err != nil {
+			return &recordValidationError{fixHint: res.FixHint, err: err}
+		}
+		return nil
+	}
+}
+
+func (h *AuthHandler) buildShadowWarning(saved credentials.Record, expectedModel string) string {
+	shadow := clients.InspectRecordShadow(h.appConfig, h.authService.Store(), saved, expectedModel, nil)
+	return sanitizeAuthErrorString(shadow.WarningMessage(saved, expectedModel))
+}
+
 func mapFlowStatus(state string) string {
 	switch state {
 	case "pending", "committing":
@@ -490,26 +667,19 @@ func (h *AuthHandler) buildEffectiveBackend() dto.EffectiveBackendResponse {
 	return out
 }
 
-func isDisconnectableAIProvider(provider string) bool {
-	switch provider {
-	case credentials.ProviderChatGPT,
-		credentials.ProviderOpenRouter,
-		credentials.ProviderOllama,
-		credentials.ProviderLMStudio,
-		credentials.ProviderOpenAI,
-		credentials.ProviderAnthropic,
-		credentials.ProviderGemini:
-		return true
-	default:
-		return false
-	}
-}
-
 func sanitizeAuthError(err error) string {
 	if err == nil {
 		return ""
 	}
 	return sanitizeAuthErrorString(httpsec.SanitizeTransportError(err).Error())
+}
+
+func sanitizeAuthErrorWithSecret(err error, secret string) string {
+	out := sanitizeAuthError(err)
+	if secret != "" {
+		out = strings.ReplaceAll(out, secret, "[redacted]")
+	}
+	return out
 }
 
 func sanitizeAuthErrorString(s string) string {

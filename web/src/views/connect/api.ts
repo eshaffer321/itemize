@@ -1,4 +1,4 @@
-import { deleteJSON, getJSON, postJSON } from "../../api";
+import { deleteJSON, getJSON, postJSON, putJSON } from "../../api";
 import type {
   AuthFlowResponse,
   AuthStatusResponse,
@@ -10,8 +10,12 @@ import type {
   DisconnectConnectResponse,
   LocalDiscoverResponse,
   ProvidersResponse,
+  SaveAPIKeyRequest,
+  SaveAPIKeyResponse,
   SelectLocalRequest,
   SelectLocalResponse,
+  SetActiveAuthRequest,
+  SetActiveAuthResponse,
   StartAuthRequest,
   StartAuthResponse,
   StartConnectRequest,
@@ -82,6 +86,14 @@ export function discoverLocalLLMs(): Promise<LocalDiscoverResponse> {
 
 export function selectLocalLLM(req: SelectLocalRequest): Promise<SelectLocalResponse> {
   return postJSON<SelectLocalResponse>("/api/auth/local/select", req);
+}
+
+export function saveAPIKey(req: SaveAPIKeyRequest): Promise<SaveAPIKeyResponse> {
+  return postJSON<SaveAPIKeyResponse>("/api/auth/api-key", req);
+}
+
+export function setActiveAuth(req: SetActiveAuthRequest): Promise<SetActiveAuthResponse> {
+  return putJSON<SetActiveAuthResponse>("/api/auth/active", req);
 }
 
 export function listProviders(): Promise<ProvidersResponse> {

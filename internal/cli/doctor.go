@@ -8,13 +8,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -831,7 +830,7 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		if len(srv.Models) > 0 {
 			displayModels := formatTerminalSafeList(srv.Models)
 			recommended := suggestedDiscoveryModel(srv)
-			if recommended == "" || hasControlChars(recommended) {
+			if recommended == "" || httpsec.HasControlChars(recommended) {
 				hints = append(hints, fmt.Sprintf(
 					"detected local %s (%s) — set CATEGORIZER_PROVIDER=%s%s and OPENAI_MODEL=<model>",
 					srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag,
@@ -875,32 +874,20 @@ func suggestedDiscoveryModel(srv localprobe.Server) string {
 	return ""
 }
 
-func hasControlChars(s string) bool {
-	return strings.ContainsFunc(s, unicode.IsControl)
-}
-
 func formatTerminalSafe(s string) string {
-	if hasControlChars(s) {
-		return strconv.Quote(s)
-	}
-	return s
+	return httpsec.FormatTerminalSafe(s)
 }
 
 func formatTerminalSafeList(items []string) []string {
 	out := make([]string, len(items))
 	for i, item := range items {
-		out[i] = formatTerminalSafe(item)
+		out[i] = httpsec.FormatTerminalSafe(item)
 	}
 	return out
 }
 
 func sanitizeHintText(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, s)
+	return httpsec.SanitizeControlChars(s)
 }
 
 func isSafeUnquotedShellToken(s string) bool {

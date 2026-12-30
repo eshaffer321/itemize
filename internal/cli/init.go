@@ -601,7 +601,7 @@ func (w *initWizard) pickLocalModel(srv localprobe.Server) (string, initOutcomeK
 		if idx, convErr := strconv.Atoi(trimmed); convErr == nil && idx >= 1 && idx <= len(selectable) {
 			return selectable[idx-1], outcomeSaved, nil
 		}
-		if hasControlChars(trimmed) {
+		if httpsec.HasControlChars(trimmed) {
 			w.printf("Model name cannot contain control characters.\n")
 			continue
 		}
@@ -656,7 +656,7 @@ func (w *initWizard) runManualLocalFlow() (credentials.Record, string, string, i
 			if lower == "q" {
 				return credentials.Record{}, "", "", outcomeQuit, nil
 			}
-			if trimmed == "" || hasControlChars(trimmed) {
+			if trimmed == "" || httpsec.HasControlChars(trimmed) {
 				w.printf("Enter a valid non-empty model name.\n")
 				continue
 			}
@@ -769,7 +769,7 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, string, initOu
 				return credentials.Record{Provider: spec.provider}, "", "", outcomeNone, sErr
 			}
 			key := strings.TrimSpace(rawKey)
-			if key == "" || hasControlChars(key) {
+			if key == "" || httpsec.HasControlChars(key) {
 				w.printf("API key cannot be empty or contain control characters.\n")
 				action, pErr := w.promptRetryBackQuit()
 				if pErr != nil {
@@ -888,23 +888,8 @@ func (w *initWizard) printShadowWarning(saved credentials.Record, verifiedModel 
 	if !shadow.Shadowed {
 		return
 	}
-
-	if shadow.ResolveErr != nil {
-		w.printf("%s Active configuration overrides saved %s (%s)\n",
-			w.styler.wrap(ansiYellow, "!"), saved.Provider, sanitizeHintText(shadow.ResolveErr.Error()))
-	} else if shadow.EffectiveProvider != "" {
-		isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-		if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" && shadow.EffectiveProvider == saved.Provider &&
-			shadow.EffectiveModel == expectedModel {
-			w.printf("%s Saved %s endpoint (%s) is shadowed by %s [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), shadow.EffectiveEndpoint, shadow.EffectiveSource)
-		} else if shadow.EffectiveModel != "" {
-			w.printf("%s Saved %s is currently shadowed by %s (%s) [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, shadow.EffectiveProvider, formatTerminalSafe(shadow.EffectiveModel), shadow.EffectiveSource)
-		} else {
-			w.printf("%s Saved %s is currently shadowed by %s [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, shadow.EffectiveProvider, shadow.EffectiveSource)
-		}
+	if summary := shadow.Summary(saved, expectedModel); summary != "" {
+		w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), summary)
 	}
 	if len(shadow.EnvVars) > 0 {
 		w.printf("  Run: unset %s\n", strings.Join(shadow.EnvVars, " "))

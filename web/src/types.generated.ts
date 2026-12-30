@@ -148,6 +148,42 @@ export interface SelectLocalResponse {
   credential: RedactedStatus;
   effective_backend: EffectiveBackendResponse;
 }
+/**
+ * SaveAPIKeyRequest is the request body for POST /api/auth/api-key.
+ * APIKey intentionally carries the inbound secret (mirroring
+ * StartConnectRequest.Paste); responses never echo it back.
+ */
+export interface SaveAPIKeyRequest {
+  provider: string;
+  api_key: string;
+  model?: string;
+}
+/**
+ * SaveAPIKeyResponse is returned by POST /api/auth/api-key.
+ */
+export interface SaveAPIKeyResponse {
+  credential: RedactedStatus;
+  effective_backend: EffectiveBackendResponse;
+  shadow_warning?: string;
+}
+/**
+ * SetActiveAuthRequest is the request body for PUT /api/auth/active.
+ * Model uses a pointer so an omitted field preserves the stored model while
+ * an explicit empty string resets non-local providers to their default model.
+ */
+export interface SetActiveAuthRequest {
+  provider: string;
+  model?: string;
+}
+/**
+ * SetActiveAuthResponse is returned by PUT /api/auth/active.
+ */
+export interface SetActiveAuthResponse {
+  active_provider: string;
+  credential: RedactedStatus;
+  effective_backend: EffectiveBackendResponse;
+  shadow_warning?: string;
+}
 
 //////////
 // source: cache.go

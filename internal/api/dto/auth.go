@@ -100,3 +100,35 @@ type SelectLocalResponse struct {
 	Credential       credentials.RedactedStatus `json:"credential"`
 	EffectiveBackend EffectiveBackendResponse   `json:"effective_backend"`
 }
+
+// SaveAPIKeyRequest is the request body for POST /api/auth/api-key.
+// APIKey intentionally carries the inbound secret (mirroring
+// StartConnectRequest.Paste); responses never echo it back.
+type SaveAPIKeyRequest struct {
+	Provider string `json:"provider"`
+	APIKey   string `json:"api_key"`
+	Model    string `json:"model,omitempty"`
+}
+
+// SaveAPIKeyResponse is returned by POST /api/auth/api-key.
+type SaveAPIKeyResponse struct {
+	Credential       credentials.RedactedStatus `json:"credential"`
+	EffectiveBackend EffectiveBackendResponse   `json:"effective_backend"`
+	ShadowWarning    string                     `json:"shadow_warning,omitempty"`
+}
+
+// SetActiveAuthRequest is the request body for PUT /api/auth/active.
+// Model uses a pointer so an omitted field preserves the stored model while
+// an explicit empty string resets non-local providers to their default model.
+type SetActiveAuthRequest struct {
+	Provider string  `json:"provider"`
+	Model    *string `json:"model,omitempty"`
+}
+
+// SetActiveAuthResponse is returned by PUT /api/auth/active.
+type SetActiveAuthResponse struct {
+	ActiveProvider   string                     `json:"active_provider"`
+	Credential       credentials.RedactedStatus `json:"credential"`
+	EffectiveBackend EffectiveBackendResponse   `json:"effective_backend"`
+	ShadowWarning    string                     `json:"shadow_warning,omitempty"`
+}

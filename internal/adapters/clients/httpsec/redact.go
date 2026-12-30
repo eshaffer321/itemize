@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 var (
@@ -36,6 +38,32 @@ var (
 	// such as Sentry telemetry can replace the entire path (including filename).
 	diagTildePathPattern = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])~(?:\\\\|\\|/)[^\s"'` + "`" + `,;:\)\]}]+`)
 )
+
+// HasControlChars reports whether s contains any Unicode control character.
+func HasControlChars(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
+}
+
+// FormatTerminalSafe quotes s when it contains Unicode control characters so
+// untrusted identifiers (such as remote model names) cannot inject terminal
+// escape sequences or spoof multi-line output.
+func FormatTerminalSafe(s string) string {
+	if HasControlChars(s) {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+// SanitizeControlChars replaces Unicode control characters with spaces so
+// diagnostic text renders cleanly on a single line.
+func SanitizeControlChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
 
 // ShortenHomePath replaces the current user's home directory prefix on a single
 // filesystem path with "~" for display in diagnostics and hints. Only exact

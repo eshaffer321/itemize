@@ -14,6 +14,7 @@ import {
   ErrCodeServiceUnavailable,
   ErrCodeTooManyRequests,
   ErrCodeUnauthorized,
+  ErrCodeValidation,
   type LocalDiscoverResponse,
   type ProvidersResponse,
 } from "../../types.generated";
@@ -3286,6 +3287,864 @@ describe("ConnectView", () => {
       const warnings = container.querySelector(".connect-warnings")?.textContent ?? "";
       expect(warnings).toContain(cleanupWarning);
       expect(container.textContent).toContain(lmErrorMessage);
+    });
+  });
+
+  it("saves cloud AI API keys via POST /api/auth/api-key, clears secret input, updates portal link, and surfaces shadow & cleanup warnings", async () => {
+    let savedAnthropic = false;
+    let statusRefreshesAfterSave = 0;
+    let capturedBody: Record<string, unknown> | undefined;
+    const shadowMsg =
+      "Saved anthropic is currently shadowed by openai [source: env]; unset OPENAI_API_KEY";
+    const cleanupMsg = "saved credential in keyring, but failed to retire fallback file";
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        if (savedAnthropic) {
+          statusRefreshesAfterSave += 1;
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              active_provider: "anthropic",
+              credentials: [
+                ...sampleAuthStatus.credentials,
+                {
+                  provider: "anthropic",
+                  kind: "api_key",
+                  has_secret: true,
+                  model: "claude-sonnet-4-5",
+                },
+              ],
+              effective_backend: {
+                provider: "openai",
+                model: "gpt-4.1-mini",
+                endpoint: "https://api.openai.com",
+                configured: true,
+                precedence_source: "env",
+              },
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleAuthStatus));
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        savedAnthropic = true;
+        capturedBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Promise.resolve(
+          jsonResponse({
+            credential: {
+              provider: "anthropic",
+              kind: "api_key",
+              has_secret: true,
+              model: "claude-sonnet-4-5",
+            },
+            effective_backend: {
+              provider: "openai",
+              model: "gpt-4.1-mini",
+              endpoint: "https://api.openai.com",
+              configured: true,
+              precedence_source: "env",
+              warnings: [cleanupMsg],
+            },
+            shadow_warning: shadowMsg,
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#api-key-provider")).not.toBeNull();
+    });
+
+    const providerSelect = container.querySelector<HTMLSelectElement>("#api-key-provider");
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    const modelInput = container.querySelector<HTMLInputElement>("#api-key-model");
+    expect(providerSelect).not.toBeNull();
+    expect(keyInput?.type).toBe("password");
+    expect(modelInput).not.toBeNull();
+
+    // Portal link starts on OpenAI and updates when switching to Anthropic.
+    const portalLink = container.querySelector<HTMLAnchorElement>(".connect-portal-link");
+    expect(portalLink?.href).toBe("https://platform.openai.com/api-keys");
+
+    if (providerSelect) {
+      providerSelect.value = "anthropic";
+      providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    flush();
+    expect(container.querySelector<HTMLAnchorElement>(".connect-portal-link")?.href).toBe(
+      "https://platform.claude.com/settings/keys",
+    );
+
+    if (keyInput) {
+      keyInput.value = "sk-ant-ui-test-secret-999";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (modelInput) {
+      modelInput.value = "claude-sonnet-4-5";
+      modelInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(statusRefreshesAfterSave).toBeGreaterThanOrEqual(1);
+      expect(capturedBody).toEqual({
+        provider: "anthropic",
+        api_key: "sk-ant-ui-test-secret-999",
+        model: "claude-sonnet-4-5",
+      });
+      // Password-masked key input and model input cleared immediately on success.
+      expect(container.querySelector<HTMLInputElement>("#api-key-secret")?.value).toBe("");
+      expect(container.querySelector<HTMLInputElement>("#api-key-model")?.value).toBe("");
+      expect(container.textContent).toContain("Saved and activated Anthropic.");
+      expect(container.textContent).toContain(shadowMsg);
+      expect(container.querySelector(".connect-warnings")?.textContent ?? "").toContain(cleanupMsg);
+      const anthRow = Array.from(container.querySelectorAll(".connect-cred-row")).find((el) =>
+        el.textContent?.includes("Anthropic"),
+      );
+      expect(anthRow?.textContent).toContain("Active");
+    });
+  });
+
+  it("handles blank input, 422 validation_error, 409 conflict, and 403 loopback errors on POST /api/auth/api-key", async () => {
+    let nextResponse: Response = jsonResponse(
+      { code: ErrCodeValidation, message: "OpenAI API error (status 401): invalid key" },
+      422,
+      "Unprocessable Entity",
+    );
+    let postCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        postCalls += 1;
+        return Promise.resolve(nextResponse);
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#api-key-secret")).not.toBeNull();
+    });
+
+    // Blank key shows inline error without hitting network.
+    findButton(container, "Save & verify key")?.click();
+    flush();
+    expect(postCalls).toBe(0);
+    expect(container.textContent).toContain("Enter an API key before saving.");
+
+    // 422 validation error.
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-bad-key";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(postCalls).toBe(1);
+      expect(container.textContent).toContain(
+        "Validation error: OpenAI API error (status 401): invalid key",
+      );
+    });
+
+    // 409 conflict error.
+    nextResponse = jsonResponse(
+      { code: ErrCodeConflict, message: "an auth flow for this provider is currently completing" },
+      409,
+      "Conflict",
+    );
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(postCalls).toBe(2);
+      expect(container.textContent).toContain(
+        "Conflict: an auth flow for this provider is currently completing",
+      );
+    });
+
+    // 403 forbidden shows local loopback banner without clearing token.
+    nextResponse = jsonResponse(
+      { code: ErrCodeForbidden, message: "auth endpoints are only available on loopback binds" },
+      403,
+      "Forbidden",
+    );
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(postCalls).toBe(3);
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
+    });
+  });
+
+  it("switches active provider, disables expired credentials, and edits/resets models via PUT /api/auth/active", async () => {
+    let activeProvider = "openai";
+    let anthropicModel: string | undefined = "claude-sonnet-4-5";
+    let ollamaModel = "llama3.2";
+    const putPayloads: Array<Record<string, unknown>> = [];
+
+    const buildStatus = (): AuthStatusResponse => ({
+      storage: "keyring",
+      active_provider: activeProvider,
+      registered_providers: ["chatgpt", "openrouter"],
+      credentials: [
+        {
+          provider: "anthropic",
+          kind: "api_key",
+          has_secret: true,
+          ...(anthropicModel ? { model: anthropicModel } : {}),
+        },
+        {
+          provider: "chatgpt",
+          kind: "oauth_pkce",
+          has_secret: true,
+          expired: true,
+        },
+        {
+          provider: "ollama",
+          kind: "local",
+          has_secret: false,
+          model: ollamaModel,
+          base_url: "http://127.0.0.1:11434",
+        },
+        {
+          provider: "openai",
+          kind: "api_key",
+          has_secret: true,
+          model: "gpt-4.1-mini",
+        },
+      ],
+      effective_backend: {
+        provider: activeProvider,
+        model:
+          activeProvider === "anthropic"
+            ? (anthropicModel ?? "claude-sonnet-4-5")
+            : activeProvider === "ollama"
+              ? ollamaModel
+              : "gpt-4.1-mini",
+        endpoint: "https://api.example.com",
+        configured: true,
+        precedence_source: "auth_store",
+      },
+    });
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        return Promise.resolve(jsonResponse(buildStatus()));
+      }
+      if (url === "/api/auth/active" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body)) as { provider: string; model?: string };
+        putPayloads.push(body);
+        activeProvider = body.provider;
+        if (body.provider === "anthropic" && body.model !== undefined) {
+          anthropicModel = body.model || undefined;
+        }
+        if (body.provider === "ollama" && body.model !== undefined) {
+          ollamaModel = body.model;
+        }
+        const st = buildStatus();
+        const cred = st.credentials.find((c) => c.provider === body.provider);
+        return Promise.resolve(
+          jsonResponse({
+            active_provider: activeProvider,
+            credential: cred,
+            effective_backend: st.effective_backend,
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    const credRowFor = (label: string): HTMLElement => {
+      const row = Array.from(container.querySelectorAll<HTMLElement>(".connect-cred-row")).find(
+        (el) => el.querySelector("strong")?.textContent?.trim() === label,
+      );
+      if (!row) {
+        throw new Error(`credential row not found: ${label}`);
+      }
+      return row;
+    };
+
+    await vi.waitFor(() => {
+      flush();
+      expect(credRowFor("OpenAI").textContent).toContain("Active");
+    });
+
+    // OpenAI is active (no Set active button); ChatGPT is expired (Set active and Edit model disabled).
+    expect(findButton(credRowFor("OpenAI"), "Set active")).toBeUndefined();
+    expect(findButton(credRowFor("ChatGPT"), "Set active")?.disabled).toBe(true);
+    expect(findButton(credRowFor("ChatGPT"), "Edit model")?.disabled).toBe(true);
+
+    // 1. Click "Set active" on Anthropic -> PUT omits model to preserve existing model.
+    findButton(credRowFor("Anthropic"), "Set active")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putPayloads).toHaveLength(1);
+      expect(putPayloads[0]).toEqual({ provider: "anthropic" });
+      expect(credRowFor("Anthropic").textContent).toContain("Active");
+    });
+
+    // 2. Edit model on Anthropic -> Save sends explicit model.
+    findButton(credRowFor("Anthropic"), "Edit model")?.click();
+    flush();
+    const anthInput = container.querySelector<HTMLInputElement>("#cred-model-anthropic");
+    expect(anthInput?.value).toBe("claude-sonnet-4-5");
+    if (anthInput) {
+      anthInput.value = "claude-haiku-4-5";
+      anthInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(credRowFor("Anthropic"), "Save")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putPayloads).toHaveLength(2);
+      expect(putPayloads[1]).toEqual({ provider: "anthropic", model: "claude-haiku-4-5" });
+      expect(credRowFor("Anthropic").textContent).toContain("claude-haiku-4-5");
+    });
+
+    // 3. Reset to default on Anthropic -> sends empty model string "".
+    findButton(credRowFor("Anthropic"), "Edit model")?.click();
+    flush();
+    findButton(credRowFor("Anthropic"), "Reset to default")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putPayloads).toHaveLength(3);
+      expect(putPayloads[2]).toEqual({ provider: "anthropic", model: "" });
+      expect(credRowFor("Anthropic").textContent).not.toContain("claude-haiku-4-5");
+    });
+
+    // 4. Local provider (Ollama): no "Reset to default" button, rejects blank model client-side, allows valid update.
+    findButton(credRowFor("Ollama"), "Edit model")?.click();
+    flush();
+    expect(findButton(credRowFor("Ollama"), "Reset to default")).toBeUndefined();
+    const ollamaInput = container.querySelector<HTMLInputElement>("#cred-model-ollama");
+    if (ollamaInput) {
+      ollamaInput.value = "   ";
+      ollamaInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(credRowFor("Ollama"), "Save")?.click();
+    flush();
+    expect(putPayloads).toHaveLength(3);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Enter a non-empty model name for Ollama.",
+    );
+
+    if (ollamaInput) {
+      ollamaInput.value = "qwen2.5:7b";
+      ollamaInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(credRowFor("Ollama"), "Save")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putPayloads).toHaveLength(4);
+      expect(putPayloads[3]).toEqual({ provider: "ollama", model: "qwen2.5:7b" });
+      expect(credRowFor("Ollama").textContent).toContain("Active");
+      expect(credRowFor("Ollama").textContent).toContain("qwen2.5:7b");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain("Enter a non-empty model name for Ollama.");
+    });
+  });
+
+  it("handles 409, 422, 403, and 401 errors on PUT /api/auth/active cleanly", async () => {
+    let nextResp: Response = jsonResponse(
+      { code: ErrCodeConflict, message: "an auth flow for this provider is currently completing" },
+      409,
+      "Conflict",
+    );
+    let putCalls = 0;
+
+    const statusWithTwo: AuthStatusResponse = {
+      ...sampleAuthStatus,
+      active_provider: "openrouter",
+      credentials: [
+        ...sampleAuthStatus.credentials,
+        {
+          provider: "openai",
+          kind: "api_key",
+          has_secret: true,
+          model: "gpt-4.1-mini",
+        },
+      ],
+    };
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        return Promise.resolve(jsonResponse(statusWithTwo));
+      }
+      if (url === "/api/auth/active" && init?.method === "PUT") {
+        putCalls += 1;
+        return Promise.resolve(nextResp);
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    const openAIRow = (): HTMLElement => {
+      const row = Array.from(container.querySelectorAll<HTMLElement>(".connect-cred-row")).find(
+        (el) => el.querySelector("strong")?.textContent?.trim() === "OpenAI",
+      );
+      if (!row) {
+        throw new Error("OpenAI credential row not found");
+      }
+      return row;
+    };
+
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(openAIRow(), "Set active")).toBeDefined();
+    });
+
+    // 409 conflict renders alert.
+    findButton(openAIRow(), "Set active")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putCalls).toBe(1);
+      expect(container.textContent).toContain(
+        "Conflict: an auth flow for this provider is currently completing",
+      );
+    });
+
+    // 422 validation error renders alert.
+    nextResp = jsonResponse(
+      {
+        code: ErrCodeValidation,
+        message: "saved openai credential has expired; re-authenticate first",
+      },
+      422,
+      "Unprocessable Entity",
+    );
+    findButton(openAIRow(), "Set active")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putCalls).toBe(2);
+      expect(container.textContent).toContain(
+        "Validation error: saved openai credential has expired; re-authenticate first",
+      );
+    });
+
+    // 403 loopback forbidden renders loopback banner.
+    nextResp = jsonResponse(
+      { code: ErrCodeForbidden, message: "auth endpoints are only available on loopback binds" },
+      403,
+      "Forbidden",
+    );
+    findButton(openAIRow(), "Set active")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putCalls).toBe(3);
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
+    });
+
+    // 401 unauthorized propagates to App's token gate.
+    nextResp = jsonResponse(
+      { code: ErrCodeUnauthorized, message: "unauthorized" },
+      401,
+      "Unauthorized",
+    );
+    findButton(openAIRow(), "Set active")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(putCalls).toBe(4);
+      expect(container.textContent).toContain("API token required");
+    });
+  });
+
+  it("keeps pending OpenRouter OAuth polling alive after a failed API-key save and disables API-key submit while OAuth start is in flight", async () => {
+    vi.useFakeTimers();
+
+    let resolveStart!: (resp: Response) => void;
+    let flowPollCount = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      if (url === "/api/auth/flows/or-flow-1") {
+        flowPollCount += 1;
+        if (flowPollCount === 1) {
+          return Promise.resolve(
+            jsonResponse({
+              flow_id: "or-flow-1",
+              provider: "openrouter",
+              status: "pending",
+              auth_url: "https://openrouter.ai/auth",
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            flow_id: "or-flow-1",
+            provider: "openrouter",
+            status: "completed",
+            credential: {
+              provider: "openrouter",
+              kind: "oauth_pkce",
+              has_secret: true,
+            },
+          }),
+        );
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeValidation, message: "invalid OpenRouter API key" },
+            422,
+            "Unprocessable Entity",
+          ),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#api-key-provider")).not.toBeNull();
+    });
+
+    // Select OpenRouter in the API-key form.
+    const providerSelect = container.querySelector<HTMLSelectElement>("#api-key-provider");
+    if (providerSelect) {
+      providerSelect.value = "openrouter";
+      providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-or-invalid-key";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+
+    // Start OpenRouter OAuth flow -> while start is in flight, API-key submit must be disabled.
+    const orCard = findCard(container, "OpenRouter");
+    findButton(orCard, "Connect OpenRouter")?.click();
+    flush();
+    expect(findButton(container, "Save & verify key")?.disabled).toBe(true);
+
+    // Resolve OAuth start as pending -> API-key submit re-enables.
+    resolveStart(
+      jsonResponse(
+        {
+          flow_id: "or-flow-1",
+          provider: "openrouter",
+          status: "pending",
+          auth_url: "https://openrouter.ai/auth",
+          redirect_uri: "http://127.0.0.1:43210/cb",
+          expires_at: "2027-02-01T00:05:00Z",
+          browser_opened: false,
+        },
+        202,
+        "Accepted",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(orCard.textContent).toContain("Waiting for authorization…");
+      expect(findButton(container, "Save & verify key")?.disabled).toBe(false);
+    });
+
+    // Submit an invalid OpenRouter API key (422) while OAuth is pending.
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Validation error: invalid OpenRouter API key");
+    });
+
+    // Advance poll timer: OAuth polling must NOT have been killed by the failed API-key save.
+    await vi.advanceTimersByTimeAsync(1100);
+    flush();
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      flush();
+      expect(flowPollCount).toBeGreaterThanOrEqual(2);
+      expect(orCard.textContent).toContain("Completed");
+    });
+  });
+
+  it("disables inline model editor Save and Reset buttons while provider has an in-flight OAuth start", async () => {
+    let resolveStart!: (resp: Response) => void;
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    const credRow = container.querySelector<HTMLElement>(".connect-cred-row");
+    expect(credRow).not.toBeNull();
+    findButton(credRow ?? container, "Edit model")?.click();
+    flush();
+    expect(findButton(credRow ?? container, "Save")?.disabled).toBe(false);
+    expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(false);
+
+    // Start OpenRouter OAuth -> Save and Reset to default must disable while OAuth start is busy.
+    const orCard = findCard(container, "OpenRouter");
+    findButton(orCard, "Connect OpenRouter")?.click();
+    flush();
+    expect(findButton(credRow ?? container, "Save")?.disabled).toBe(true);
+    expect(findButton(credRow ?? container, "Reset to default")?.disabled).toBe(true);
+
+    resolveStart(
+      jsonResponse(
+        {
+          flow_id: "or-flow-2",
+          provider: "openrouter",
+          status: "completed",
+        },
+        202,
+        "Accepted",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(credRow ?? container, "Save")?.disabled).toBe(false);
+    });
+  });
+
+  it("blocks pending disconnect confirmation while API-key verification is in flight", async () => {
+    let resolveSave!: (resp: Response) => void;
+    let deleteCalls = 0;
+
+    const statusWithOpenAI: AuthStatusResponse = {
+      ...sampleAuthStatus,
+      active_provider: "openai",
+      credentials: [
+        {
+          provider: "openai",
+          kind: "api_key",
+          has_secret: true,
+          model: "gpt-4.1-mini",
+        },
+      ],
+    };
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonResponse(statusWithOpenAI));
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      if (url === "/api/auth/openai" && init?.method === "DELETE") {
+        deleteCalls += 1;
+        return Promise.resolve(jsonResponse({ provider: "openai", deleted: true }));
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    const credRow = container.querySelector<HTMLElement>(".connect-cred-row") ?? container;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    const confirmBtn = findButton(credRow, "Confirm disconnect");
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn?.disabled).toBe(false);
+
+    // Submit an API key while the disconnect confirmation is open.
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-live-in-flight-1234";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(container, "Save & verify key")?.click();
+    flush();
+
+    expect(findButton(credRow, "Confirm disconnect")?.disabled).toBe(true);
+    findButton(credRow, "Confirm disconnect")?.click();
+    flush();
+    expect(deleteCalls).toBe(0);
+
+    resolveSave(
+      jsonResponse({
+        credential: { provider: "openai", kind: "api_key", has_secret: true },
+        effective_backend: {
+          provider: "openai",
+          model: "gpt-5-mini",
+          configured: true,
+          precedence_source: "auth_store",
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Confirm disconnect")).toBeUndefined();
+      expect(deleteCalls).toBe(0);
+    });
+  });
+
+  it("refreshes auth status when an earlier mutation commits after a later mutation", async () => {
+    let resolveApiKey!: (resp: Response) => void;
+    let currentStatus: AuthStatusResponse = {
+      ...sampleAuthStatus,
+      active_provider: "openrouter",
+      credentials: [
+        {
+          provider: "openrouter",
+          kind: "oauth_pkce",
+          has_secret: true,
+          model: "openai/gpt-5-mini",
+        },
+      ],
+    };
+    let statusCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && (!init?.method || init.method === "GET")) {
+        statusCalls += 1;
+        return Promise.resolve(jsonResponse(currentStatus));
+      }
+      if (url === "/api/auth/local/discover") {
+        return Promise.resolve(
+          jsonResponse({
+            servers: [
+              {
+                kind: "ollama",
+                name: "Ollama",
+                base_url: "http://127.0.0.1:11434/v1",
+                models: ["llama3.2:latest"],
+                recommended_model: "llama3.2:latest",
+                reachable: true,
+              },
+            ],
+          }),
+        );
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveApiKey = resolve;
+        });
+      }
+      if (url === "/api/auth/local/select" && init?.method === "POST") {
+        currentStatus = {
+          ...currentStatus,
+          active_provider: "ollama",
+          credentials: [
+            ...currentStatus.credentials,
+            { provider: "ollama", kind: "local", has_secret: false, model: "llama3.2:latest" },
+          ],
+          effective_backend: {
+            provider: "ollama",
+            model: "llama3.2:latest",
+            configured: true,
+            precedence_source: "auth_store",
+          },
+        };
+        return Promise.resolve(
+          jsonResponse({
+            credential: {
+              provider: "ollama",
+              kind: "local",
+              has_secret: false,
+              model: "llama3.2:latest",
+            },
+            effective_backend: currentStatus.effective_backend,
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    // Discover Ollama so we can trigger selectLocal while API-key save is in flight.
+    findButton(container, "Discover local LLMs")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Use model")).toBeDefined();
+    });
+
+    // 1) Start API-key save (mutationSeq = 1).
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-late-commit-1234";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(container, "Save & verify key")?.click();
+    flush();
+
+    // 2) While API-key verification waits, select Ollama (mutationSeq = 2) and let it commit & refresh first.
+    findButton(container, "Use model")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Ollama");
+      expect(container.textContent).toContain("llama3.2:latest");
+    });
+    const statusCallsBeforeLateCommit = statusCalls;
+
+    // 3) Server now commits the earlier API-key request last -> OpenAI is actually active on server.
+    currentStatus = {
+      ...currentStatus,
+      active_provider: "openai",
+      credentials: [
+        ...currentStatus.credentials,
+        { provider: "openai", kind: "api_key", has_secret: true, model: "gpt-5-mini" },
+      ],
+      effective_backend: {
+        provider: "openai",
+        model: "gpt-5-mini",
+        configured: true,
+        precedence_source: "auth_store",
+      },
+    };
+    resolveApiKey(
+      jsonResponse({
+        credential: { provider: "openai", kind: "api_key", has_secret: true, model: "gpt-5-mini" },
+        effective_backend: currentStatus.effective_backend,
+      }),
+    );
+
+    // Discarded mutationSeq still triggers a status refresh so UI converges to OpenAI.
+    await vi.waitFor(() => {
+      flush();
+      expect(statusCalls).toBeGreaterThan(statusCallsBeforeLateCommit);
+      const rows = Array.from(container.querySelectorAll<HTMLElement>(".connect-cred-row"));
+      const openaiRow = rows.find((r) => r.textContent?.includes("OpenAI"));
+      expect(openaiRow?.textContent).toContain("Active");
     });
   });
 });
