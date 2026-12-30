@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -227,4 +228,101 @@ func TestStageFileAtomicAndWriteFileAtomic(t *testing.T) {
 		require.NoError(t, globErr)
 		assert.Empty(t, matches, "WriteFileAtomic must remove staged temp file when rename fails")
 	})
+}
+
+func TestFileStore_ActivateExisting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file fallback is not applicable on Windows")
+	}
+
+	ctx := t.Context()
+	now := time.Date(2026, 5, 2, 12, 0, 0, 0, time.UTC)
+	strPtr := func(s string) *string { return &s }
+
+	credPath := filepath.Join(t.TempDir(), "credentials.json")
+	f1 := NewFileStore(credPath)
+	f1.now = func() time.Time { return now }
+	f2 := NewFileStore(credPath)
+	f2.now = func() time.Time { return now.Add(time.Second) }
+
+	// Missing file returns ErrNotFound without creating the file.
+	_, err := f1.ActivateExisting(ctx, ProviderOpenAI, nil)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, statErr := os.Stat(credPath)
+	assert.ErrorIs(t, statErr, os.ErrNotExist)
+
+	require.NoError(t, f1.SetActiveRecord(ctx, Record{
+		Provider: ProviderOpenAI,
+		Kind:     KindAPIKey,
+		APIKey:   "sk-open",
+		Model:    "gpt-4o-mini",
+	}))
+	require.NoError(t, f1.Set(ctx, Record{
+		Provider:     ProviderChatGPT,
+		Kind:         KindOAuthPKCE,
+		AccessToken:  "tok-1",
+		RefreshToken: "ref-1",
+		ExpiresAt:    now.Add(time.Hour),
+	}))
+	require.NoError(t, f1.Set(ctx, Record{
+		Provider: ProviderLMStudio,
+		Kind:     KindLocal,
+		BaseURL:  "http://127.0.0.1:1234/v1",
+		Model:    "qwen2.5",
+	}))
+
+	// Local provider rejects empty model override.
+	_, err = f1.ActivateExisting(ctx, ProviderLMStudio, strPtr(" "))
+	require.ErrorIs(t, err, ErrLocalModelRequired)
+	active, err := f1.GetActive(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ProviderOpenAI, active)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 20)
+	for i := range 10 {
+		wg.Add(2)
+		go func(iter int) {
+			defer wg.Done()
+			m := "gpt-5-codex"
+			if iter%2 == 1 {
+				m = ""
+			}
+			_, actErr := f1.ActivateExisting(ctx, ProviderChatGPT, &m)
+			if actErr != nil {
+				errs <- actErr
+			}
+		}(i)
+		go func(iter int) {
+			defer wg.Done()
+			setErr := f2.Set(ctx, Record{
+				Provider:     ProviderChatGPT,
+				Kind:         KindOAuthPKCE,
+				AccessToken:  "tok-rotated",
+				RefreshToken: "ref-rotated",
+				ExpiresAt:    now.Add(2 * time.Hour),
+			})
+			if setErr != nil {
+				errs <- setErr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+
+	got, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	assert.NotEmpty(t, got.AccessToken)
+	assert.NotEmpty(t, got.RefreshToken)
+	active, err = f1.GetActive(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, ProviderChatGPT, active)
+
+	// Windows unsupported check.
+	winFS := newFileStoreWithOS(filepath.Join(t.TempDir(), "win.json"), "windows")
+	_, err = winFS.ActivateExisting(ctx, ProviderOpenAI, nil)
+	require.ErrorIs(t, err, ErrWindowsFileFallbackUnsupported)
 }

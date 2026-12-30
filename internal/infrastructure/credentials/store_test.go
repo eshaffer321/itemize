@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -2226,5 +2227,336 @@ func TestStore_DeletePreservesLegacyKeyringActivePointer(t *testing.T) {
 				assert.Equal(t, ProviderAnthropic, afterActive, "keyring read failure during delete must not stamp a clear masking legacy keyring active provider")
 			})
 		}
+	})
+}
+
+func TestStore_ActivateExisting(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("keyring mode preserves, updates, and resets model and enforces validation guards", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filePath,
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+			Now:        func() time.Time { return now },
+		})
+
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-openai-1",
+			Model:    "gpt-4o-mini",
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider: ProviderAnthropic,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-ant-1",
+			Model:    "claude-sonnet-4-5",
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider: ProviderOllama,
+			Kind:     KindLocal,
+			BaseURL:  "http://127.0.0.1:11434/v1",
+			Model:    "llama3.2",
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider:    ProviderChatGPT,
+			Kind:        KindOAuthPKCE,
+			AccessToken: "tok-expired",
+			ExpiresAt:   now.Add(-time.Minute),
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider: ProviderGemini,
+			Kind:     KindAPIKey,
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider:      ProviderMonarch,
+			Kind:          KindSessionCookie,
+			SessionCookie: "session_id=abc",
+		}))
+
+		// Switch to anthropic with nil model -> preserves stored model.
+		rec, err := s.ActivateExisting(ctx, ProviderAnthropic, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, rec.Provider)
+		assert.Equal(t, "sk-ant-1", rec.APIKey)
+		assert.Equal(t, "claude-sonnet-4-5", rec.Model)
+		active, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, active)
+
+		// Update anthropic model.
+		rec, err = s.ActivateExisting(ctx, ProviderAnthropic, strPtr("  claude-opus-4-1  "))
+		require.NoError(t, err)
+		assert.Equal(t, "claude-opus-4-1", rec.Model)
+		stored, err := s.Get(ctx, ProviderAnthropic)
+		require.NoError(t, err)
+		assert.Equal(t, "claude-opus-4-1", stored.Model)
+		assert.Equal(t, "sk-ant-1", stored.APIKey)
+
+		// Reset non-local model to empty (provider default).
+		rec, err = s.ActivateExisting(ctx, ProviderAnthropic, strPtr("   "))
+		require.NoError(t, err)
+		assert.Empty(t, rec.Model)
+		stored, err = s.Get(ctx, ProviderAnthropic)
+		require.NoError(t, err)
+		assert.Empty(t, stored.Model)
+
+		// Local provider rejects clearing model, allows updating model.
+		_, err = s.ActivateExisting(ctx, ProviderOllama, strPtr(""))
+		require.ErrorIs(t, err, ErrLocalModelRequired)
+		active, err = s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, active, "failed local clear must not switch active provider")
+
+		rec, err = s.ActivateExisting(ctx, ProviderOllama, strPtr("qwen2.5:7b"))
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOllama, rec.Provider)
+		assert.Equal(t, "qwen2.5:7b", rec.Model)
+		assert.Equal(t, "http://127.0.0.1:11434/v1", rec.BaseURL)
+		active, err = s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOllama, active)
+
+		// Guard checks: empty, non-AI, missing, expired, missing secret must fail without mutating active.
+		_, err = s.ActivateExisting(ctx, "  ", nil)
+		require.Error(t, err)
+		_, err = s.ActivateExisting(ctx, ProviderMonarch, nil)
+		require.ErrorIs(t, err, ErrNonAIProvider)
+		_, err = s.ActivateExisting(ctx, ProviderOpenRouter, nil)
+		require.ErrorIs(t, err, ErrNotFound)
+		_, err = s.ActivateExisting(ctx, ProviderChatGPT, nil)
+		require.ErrorIs(t, err, ErrCredentialExpired)
+		_, err = s.ActivateExisting(ctx, ProviderGemini, nil)
+		require.ErrorIs(t, err, ErrCredentialMissingSecret)
+
+		active, err = s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOllama, active, "rejected activations must preserve prior active provider")
+	})
+
+	t.Run("file-direct and fallback modes activate existing records and honor cleanup errors", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is not applicable on Windows")
+		}
+
+		// File-direct mode.
+		directPath := filepath.Join(t.TempDir(), "direct.json")
+		direct := NewStore(StoreOptions{
+			FilePath:        directPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			WarnWriter:      io.Discard,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now },
+		})
+		require.NoError(t, direct.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-open",
+		}))
+		require.NoError(t, direct.Set(ctx, Record{
+			Provider: ProviderAnthropic,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-ant",
+			Model:    "claude-sonnet-4-5",
+		}))
+		rec, err := direct.ActivateExisting(ctx, ProviderAnthropic, strPtr("claude-haiku-4-5"))
+		require.NoError(t, err)
+		assert.Equal(t, "claude-haiku-4-5", rec.Model)
+		assert.Equal(t, "sk-ant", rec.APIKey)
+		active, err := direct.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, active)
+
+		// Keyring-read failure falls back to file store seamlessly.
+		fbPath := filepath.Join(t.TempDir(), "fb.json")
+		fs := newFileStoreWithOS(fbPath, "linux")
+		fs.now = func() time.Time { return now }
+		require.NoError(t, fs.Set(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-fb-open",
+		}))
+		brokenKR := NewMemoryKeyring()
+		brokenKR.SetGetErr(errors.New("keyring locked"))
+		fbStore := NewStore(StoreOptions{
+			Keyring:    brokenKR,
+			FilePath:   fbPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+		rec, err = fbStore.ActivateExisting(ctx, ProviderOpenAI, strPtr("gpt-4.1-mini"))
+		require.NoError(t, err)
+		assert.Equal(t, "gpt-4.1-mini", rec.Model)
+		assert.Equal(t, "sk-fb-open", rec.APIKey)
+		active, err = fbStore.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+
+		// Windows direct file store rejects activation.
+		winStore := NewStore(StoreOptions{
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "windows",
+		})
+		_, err = winStore.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.ErrorIs(t, err, ErrWindowsFileFallbackUnsupported)
+	})
+
+	t.Run("atomic lock never clobbers concurrently rotated OAuth tokens", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		lockPath := filepath.Join(t.TempDir(), "keyring.lock")
+		s1 := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "darwin",
+			Now:             func() time.Time { return now },
+		})
+		s2 := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "darwin",
+			Now:             func() time.Time { return now.Add(time.Second) },
+		})
+
+		require.NoError(t, s1.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-open",
+		}))
+		require.NoError(t, s1.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-v1",
+			RefreshToken: "refresh-v1",
+			ExpiresAt:    now.Add(time.Hour),
+		}))
+
+		// Pause s1 right before acquiring the keyring shared lock; rotate ChatGPT
+		// tokens via s2 while paused, then release s1 to verify ActivateExisting
+		// reads and preserves the rotated tokens rather than a stale copy.
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		beforeKeyringSharedLock = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		t.Cleanup(func() { beforeKeyringSharedLock = nil })
+
+		type actRes struct {
+			rec Record
+			err error
+		}
+		resCh := make(chan actRes, 1)
+		go func() {
+			rec, err := s1.ActivateExisting(ctx, ProviderChatGPT, strPtr("gpt-5-codex"))
+			resCh <- actRes{rec: rec, err: err}
+		}()
+
+		<-entered
+		require.NoError(t, s2.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-v2-rotated",
+			RefreshToken: "refresh-v2-rotated",
+			ExpiresAt:    now.Add(2 * time.Hour),
+		}))
+		close(release)
+
+		res := <-resCh
+		require.NoError(t, res.err)
+		assert.Equal(t, "access-v2-rotated", res.rec.AccessToken)
+		assert.Equal(t, "refresh-v2-rotated", res.rec.RefreshToken)
+		assert.Equal(t, "gpt-5-codex", res.rec.Model)
+
+		stored, err := s1.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "access-v2-rotated", stored.AccessToken)
+		assert.Equal(t, "refresh-v2-rotated", stored.RefreshToken)
+		assert.Equal(t, "gpt-5-codex", stored.Model)
+		active, err := s1.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderChatGPT, active)
+	})
+
+	t.Run("concurrent ActivateExisting and Set race stress", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		lockPath := filepath.Join(t.TempDir(), "keyring.lock")
+		s := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "darwin",
+			Now:             func() time.Time { return now },
+		})
+		require.NoError(t, s.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-init",
+			RefreshToken: "refresh-init",
+			ExpiresAt:    now.Add(time.Hour),
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-open",
+		}))
+
+		var wg sync.WaitGroup
+		errs := make(chan error, 40)
+		for i := range 20 {
+			wg.Add(2)
+			go func(iter int) {
+				defer wg.Done()
+				m := fmt.Sprintf("model-%d", iter)
+				_, err := s.ActivateExisting(ctx, ProviderChatGPT, &m)
+				if err != nil {
+					errs <- err
+				}
+			}(i)
+			go func(iter int) {
+				defer wg.Done()
+				err := s.Set(ctx, Record{
+					Provider:     ProviderChatGPT,
+					Kind:         KindOAuthPKCE,
+					AccessToken:  fmt.Sprintf("access-%d", iter),
+					RefreshToken: fmt.Sprintf("refresh-%d", iter),
+					ExpiresAt:    now.Add(time.Hour),
+				})
+				if err != nil {
+					errs <- err
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+
+		stored, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.NotEmpty(t, stored.AccessToken)
+		assert.NotEmpty(t, stored.RefreshToken)
+		active, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderChatGPT, active)
 	})
 }

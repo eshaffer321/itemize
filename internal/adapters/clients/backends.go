@@ -379,6 +379,13 @@ func (s *storeSnapshot) SetActiveRecord(ctx context.Context, rec credentials.Rec
 	return s.inner.SetActiveRecord(ctx, rec)
 }
 
+func (s *storeSnapshot) ActivateExisting(ctx context.Context, provider string, model *string) (credentials.Record, error) {
+	if s == nil || s.inner == nil {
+		return credentials.Record{}, errors.New("credential store unavailable")
+	}
+	return s.inner.ActivateExisting(ctx, provider, model)
+}
+
 func (s *storeSnapshot) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
 	if s == nil || s.inner == nil {
 		return credentials.StoreInfo{}, nil, "", nil

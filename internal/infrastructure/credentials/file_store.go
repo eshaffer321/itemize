@@ -359,6 +359,83 @@ func (f *FileStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	return f.setActiveRecordWithMeta(ctx, rec, fileActiveMeta{})
 }
 
+// ActivateExisting atomically reads the stored credential for provider,
+// optionally updates its model, and activates it under the file lock.
+func (f *FileStore) ActivateExisting(ctx context.Context, provider string, model *string) (Record, error) {
+	return f.activateExistingWithMeta(ctx, provider, model, fileActiveMeta{}, false)
+}
+
+func (f *FileStore) activateExistingWithMeta(
+	ctx context.Context,
+	provider string,
+	model *string,
+	meta fileActiveMeta,
+	recordSupersedesKeyring bool,
+) (Record, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Record{}, err
+		}
+	}
+	key := normalizeProvider(provider)
+	if key == "" {
+		return Record{}, errors.New("provider cannot be empty")
+	}
+	if IsNonAIProvider(key) {
+		return Record{}, fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
+
+	var activated Record
+	err := f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		existing, ok := payload.Records[key]
+		if !ok {
+			return ErrNotFound
+		}
+		now := meta.UpdatedAt
+		if now.IsZero() {
+			now = f.now().UTC()
+		}
+		updated, prepErr := prepareActivatedRecord(key, existing, model, now)
+		if prepErr != nil {
+			return prepErr
+		}
+		updated.WrittenAt = now
+		updated.WriteID = uuid.NewString()
+		updated.SupersedesKeyring = recordSupersedesKeyring
+		updated.ObservedFileWriteID = ""
+		if updated.WriteSeq <= existing.WriteSeq {
+			updated.WriteSeq = existing.WriteSeq + 1
+		}
+		if tomb, hasTomb := payload.Tombstones[key]; hasTomb {
+			if updated.WriteSeq <= tomb.WriteSeq {
+				updated.WriteSeq = tomb.WriteSeq + 1
+			}
+			delete(payload.Tombstones, key)
+		}
+		if meta.UpdatedAt.IsZero() {
+			meta.UpdatedAt = now
+		}
+		if meta.WriteID == "" {
+			meta.WriteID = uuid.NewString()
+		}
+		if meta.Seq <= payload.ActiveSeq {
+			meta.Seq = payload.ActiveSeq + 1
+		}
+		payload.Records[key] = updated
+		payload.ActiveProvider = key
+		payload.ActiveUpdatedAt = meta.UpdatedAt
+		payload.ActiveSeq = meta.Seq
+		payload.ActiveWriteID = meta.WriteID
+		payload.ActiveSupersedesKeyring = meta.SupersedesKeyring
+		activated = updated
+		return nil
+	})
+	if err != nil {
+		return Record{}, err
+	}
+	return activated, nil
+}
+
 func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, meta fileActiveMeta) error {
 	key := normalizeProvider(rec.Provider)
 	if key == "" {

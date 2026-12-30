@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -875,6 +876,14 @@ func (s *cleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.R
 	return s.cleanupErr
 }
 
+func (s *cleanupErrStore) ActivateExisting(ctx context.Context, provider string, model *string) (credentials.Record, error) {
+	rec, err := s.Store.ActivateExisting(ctx, provider, model)
+	if err != nil {
+		return credentials.Record{}, err
+	}
+	return rec, s.cleanupErr
+}
+
 func TestService_SaveActiveRecord(t *testing.T) {
 	t.Run("atomically saves and activates credential record", func(t *testing.T) {
 		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
@@ -1592,4 +1601,311 @@ func (s *blockingSetActiveStore) SetActiveRecord(ctx context.Context, rec creden
 	close(s.entered)
 	<-s.release
 	return s.Store.SetActiveRecord(ctx, rec)
+}
+
+func TestService_SaveAPIKey(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("saves all supported cloud API key providers and overwrites OAuth openrouter cleanly", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+
+		// Pre-seed an OAuth OpenRouter record so we verify manual API key replaces it cleanly as KindAPIKey.
+		require.NoError(t, store.SetActiveRecord(ctx, credentials.Record{
+			Provider:    credentials.ProviderOpenRouter,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "sk-or-oauth-old",
+			ExpiresAt:   time.Now().UTC().Add(time.Hour),
+		}))
+
+		cases := []struct {
+			provider string
+			key      string
+			model    string
+		}{
+			{credentials.ProviderOpenAI, "sk-openai-test-1234", "gpt-4.1-mini"},
+			{credentials.ProviderAnthropic, "sk-ant-test-1234", "claude-sonnet-4-5"},
+			{credentials.ProviderGemini, "AIzaSyTestKey1234567890", "gemini-2.5-flash"},
+			{credentials.ProviderOpenRouter, "sk-or-v1-manual-9999", ""},
+		}
+
+		for _, tc := range cases {
+			var validatedRec credentials.Record
+			cred, err := svc.SaveAPIKey(ctx, tc.provider, "  "+tc.key+"  ", "  "+tc.model+"  ", func(_ context.Context, rec credentials.Record) error {
+				validatedRec = rec
+				return nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.provider, validatedRec.Provider)
+			assert.Equal(t, tc.key, validatedRec.APIKey)
+			assert.Equal(t, tc.model, validatedRec.Model)
+			assert.Equal(t, credentials.KindAPIKey, validatedRec.Kind)
+
+			assert.Equal(t, tc.provider, cred.Provider)
+			assert.Equal(t, credentials.KindAPIKey, cred.Kind)
+			assert.True(t, cred.HasSecret)
+			assert.Equal(t, tc.model, cred.Model)
+
+			stored, getErr := store.Get(ctx, tc.provider)
+			require.NoError(t, getErr)
+			assert.Equal(t, credentials.KindAPIKey, stored.Kind)
+			assert.Equal(t, tc.key, stored.APIKey)
+			assert.Empty(t, stored.AccessToken)
+			assert.Equal(t, tc.model, stored.Model)
+
+			active, actErr := store.GetActive(ctx)
+			require.NoError(t, actErr)
+			assert.Equal(t, tc.provider, active)
+		}
+	})
+
+	t.Run("rejects invalid provider, blank/control-char key, control-char model, and failed validation without mutating store", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.SetActiveRecord(ctx, credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-existing",
+		}))
+
+		for _, badProvider := range []string{"", "monarch", "chatgpt", "ollama", "lmstudio", "agy-cli", "unknown"} {
+			_, err := svc.SaveAPIKey(ctx, badProvider, "sk-valid-key", "", nil)
+			require.ErrorIs(t, err, ErrUnsupportedAPIKeyProvider)
+		}
+		for _, badKey := range []string{"", "   ", "sk-key\n", "sk-key\r\n", "sk-\x00key", "\tsk-key"} {
+			_, err := svc.SaveAPIKey(ctx, credentials.ProviderOpenAI, badKey, "", nil)
+			require.ErrorIs(t, err, ErrInvalidInput)
+			if trimmed := strings.TrimSpace(badKey); trimmed != "" {
+				assert.NotContains(t, err.Error(), trimmed, "error must never echo raw api_key")
+			}
+		}
+		_, err := svc.SaveAPIKey(ctx, credentials.ProviderOpenAI, "sk-valid-key", "gpt-4o\n", nil)
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		valSentinel := errors.New("upstream rejected key")
+		_, err = svc.SaveAPIKey(ctx, credentials.ProviderOpenAI, "sk-bad-key", "", func(context.Context, credentials.Record) error {
+			return valSentinel
+		})
+		require.ErrorIs(t, err, valSentinel)
+
+		_, getErr := store.Get(ctx, credentials.ProviderOpenAI)
+		assert.ErrorIs(t, getErr, credentials.ErrNotFound)
+		active, actErr := store.GetActive(ctx)
+		require.NoError(t, actErr)
+		assert.Equal(t, credentials.ProviderAnthropic, active)
+	})
+
+	t.Run("cancels pending OAuth flow on save and rejects committing flow with ErrFlowNotCancellable", func(t *testing.T) {
+		baseStore := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		blocking := &blockingSetActiveStore{Store: baseStore, entered: entered, release: release}
+		svc := NewService(blocking, nil)
+
+		// First test: pending OAuth flow is canceled when manual API key is saved.
+		svcPending, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		svcPending.RegisterProvider(&fakeAuthProvider{
+			name: "openrouter",
+			startFn: func(_ context.Context, _ LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL:     "https://openrouter.ai/auth",
+					RedirectURI: "http://127.0.0.1:12345/cb",
+					Wait: func(wctx context.Context) (credentials.Record, error) {
+						<-wctx.Done()
+						return credentials.Record{}, wctx.Err()
+					},
+				}, nil
+			},
+		})
+		pf, err := svcPending.StartLogin(ctx, credentials.ProviderOpenRouter, LoginOptions{})
+		require.NoError(t, err)
+		cred, err := svcPending.SaveAPIKey(ctx, credentials.ProviderOpenRouter, "sk-or-manual", "", nil)
+		require.NoError(t, err)
+		assert.Equal(t, credentials.KindAPIKey, cred.Kind)
+		snap, err := svcPending.FlowStatus(pf.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", snap.State)
+
+		// Second test: committing OAuth flow returns ErrFlowNotCancellable before validation.
+		svc.RegisterProvider(&fakeAuthProvider{
+			name: "openrouter",
+			startFn: func(_ context.Context, _ LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL:     "https://openrouter.ai/auth",
+					RedirectURI: "http://127.0.0.1:12345/cb",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{
+							Provider:    credentials.ProviderOpenRouter,
+							Kind:        credentials.KindOAuthPKCE,
+							AccessToken: "sk-or-committing",
+						}, nil
+					},
+				}, nil
+			},
+		})
+		cf, err := svc.StartLogin(ctx, credentials.ProviderOpenRouter, LoginOptions{})
+		require.NoError(t, err)
+		waitDone := make(chan error, 1)
+		go func() {
+			_, wErr := cf.Wait(ctx)
+			waitDone <- wErr
+		}()
+		<-entered
+
+		validateCalled := false
+		_, err = svc.SaveAPIKey(ctx, credentials.ProviderOpenRouter, "sk-or-blocked", "", func(context.Context, credentials.Record) error {
+			validateCalled = true
+			return nil
+		})
+		require.ErrorIs(t, err, ErrFlowNotCancellable)
+		assert.False(t, validateCalled, "committing flow must reject before running network validation")
+
+		close(release)
+		require.NoError(t, <-waitDone)
+	})
+
+	t.Run("propagates FallbackCleanupError alongside committed status", func(t *testing.T) {
+		baseStore := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
+		cleanupErr := &credentials.FallbackCleanupError{Provider: credentials.ProviderOpenAI, Err: errors.New("readonly fallback")}
+		svc := NewService(&cleanupErrStore{Store: baseStore, cleanupErr: cleanupErr}, nil)
+
+		cred, err := svc.SaveAPIKey(ctx, credentials.ProviderOpenAI, "sk-openai-clean", "gpt-4o", nil)
+		require.Error(t, err)
+		assert.True(t, credentials.IsFallbackCleanupError(err))
+		assert.Equal(t, credentials.ProviderOpenAI, cred.Provider)
+		assert.Equal(t, "gpt-4o", cred.Model)
+	})
+}
+
+func TestService_SwitchActive(t *testing.T) {
+	ctx := t.Context()
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("switches providers, updates/resets models, returns localBaseURL, and enforces guards", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.SetActiveRecord(ctx, credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-open",
+			Model:    "gpt-4o-mini",
+		}))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant",
+			Model:    "claude-sonnet-4-5",
+		}))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "http://127.0.0.1:11434/v1",
+			Model:    "llama3.2",
+		}))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok-expired",
+			ExpiresAt:   time.Now().UTC().Add(-time.Minute),
+		}))
+
+		// Switch to anthropic preserving model.
+		cred, localURL, err := svc.SwitchActive(ctx, credentials.ProviderAnthropic, nil)
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderAnthropic, cred.Provider)
+		assert.Equal(t, "claude-sonnet-4-5", cred.Model)
+		assert.Empty(t, localURL)
+
+		// Reset non-local model to empty.
+		cred, _, err = svc.SwitchActive(ctx, credentials.ProviderAnthropic, strPtr(""))
+		require.NoError(t, err)
+		assert.Empty(t, cred.Model)
+
+		// Switch to ollama and verify localBaseURL is returned; empty model rejected.
+		_, _, err = svc.SwitchActive(ctx, credentials.ProviderOllama, strPtr(" "))
+		require.ErrorIs(t, err, ErrInvalidInput)
+		cred, localURL, err = svc.SwitchActive(ctx, credentials.ProviderOllama, strPtr("qwen2.5:7b"))
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderOllama, cred.Provider)
+		assert.Equal(t, "qwen2.5:7b", cred.Model)
+		assert.Equal(t, "http://127.0.0.1:11434/v1", localURL)
+
+		// Rejections: empty provider, unsupported/non-AI provider, control chars, not found, expired.
+		_, _, err = svc.SwitchActive(ctx, "", nil)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		for _, bad := range []string{"monarch", "agy-cli", "claude-cli", "unknown"} {
+			_, _, err = svc.SwitchActive(ctx, bad, nil)
+			require.ErrorIs(t, err, ErrUnsupportedProvider)
+		}
+		_, _, err = svc.SwitchActive(ctx, credentials.ProviderOpenAI, strPtr("gpt-4o\n"))
+		require.ErrorIs(t, err, ErrInvalidInput)
+		_, _, err = svc.SwitchActive(ctx, credentials.ProviderGemini, nil)
+		require.ErrorIs(t, err, credentials.ErrNotFound)
+		_, _, err = svc.SwitchActive(ctx, credentials.ProviderChatGPT, nil)
+		require.ErrorIs(t, err, credentials.ErrCredentialExpired)
+	})
+
+	t.Run("rejects committing flow and propagates FallbackCleanupError", func(t *testing.T) {
+		baseStore := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
+		require.NoError(t, baseStore.Set(ctx, credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-or-existing",
+		}))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		blocking := &blockingSetActiveStore{Store: baseStore, entered: entered, release: release}
+		svc := NewService(blocking, nil)
+		svc.RegisterProvider(&fakeAuthProvider{
+			name: "openrouter",
+			startFn: func(_ context.Context, _ LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL:     "https://openrouter.ai/auth",
+					RedirectURI: "http://127.0.0.1:12345/cb",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{
+							Provider:    credentials.ProviderOpenRouter,
+							Kind:        credentials.KindOAuthPKCE,
+							AccessToken: "sk-or-new",
+						}, nil
+					},
+				}, nil
+			},
+		})
+		cf, err := svc.StartLogin(ctx, credentials.ProviderOpenRouter, LoginOptions{})
+		require.NoError(t, err)
+		waitDone := make(chan error, 1)
+		go func() {
+			_, wErr := cf.Wait(ctx)
+			waitDone <- wErr
+		}()
+		<-entered
+
+		_, _, err = svc.SwitchActive(ctx, credentials.ProviderOpenRouter, nil)
+		require.ErrorIs(t, err, ErrFlowNotCancellable)
+
+		close(release)
+		require.NoError(t, <-waitDone)
+
+		// FallbackCleanupError returns both credential and cleanup error.
+		cleanupErr := &credentials.FallbackCleanupError{Provider: credentials.ProviderOpenRouter, Err: errors.New("readonly fallback")}
+		svcCleanup := NewService(&cleanupErrStore{Store: baseStore, cleanupErr: cleanupErr}, nil)
+		cred, _, err := svcCleanup.SwitchActive(ctx, credentials.ProviderOpenRouter, nil)
+		require.Error(t, err)
+		assert.True(t, credentials.IsFallbackCleanupError(err))
+		assert.Equal(t, credentials.ProviderOpenRouter, cred.Provider)
+	})
 }

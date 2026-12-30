@@ -2196,6 +2196,8 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 
 	var nilSnap *storeSnapshot
 	assert.Error(t, nilSnap.SetActiveRecord(ctx, credentials.Record{Provider: credentials.ProviderOpenAI}))
+	_, err := nilSnap.ActivateExisting(ctx, credentials.ProviderOpenAI, nil)
+	assert.Error(t, err)
 	info, creds, active, err := nilSnap.StatusSnapshot(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, credentials.StoreInfo{}, info)
@@ -2214,6 +2216,11 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 		Kind:     credentials.KindAPIKey,
 		APIKey:   "sk-snap-test",
 	}))
+	model := "gpt-4.1-mini"
+	activated, err := snap.ActivateExisting(ctx, credentials.ProviderOpenAI, &model)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.ProviderOpenAI, activated.Provider)
+	assert.Equal(t, "gpt-4.1-mini", activated.Model)
 
 	info, creds, active, err = snap.StatusSnapshot(ctx)
 	require.NoError(t, err)
@@ -2221,5 +2228,6 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 	assert.Equal(t, credentials.ProviderOpenAI, active)
 	require.Len(t, creds, 1)
 	assert.Equal(t, credentials.ProviderOpenAI, creds[0].Provider)
+	assert.Equal(t, "gpt-4.1-mini", creds[0].Model)
 	assert.True(t, creds[0].HasSecret)
 }

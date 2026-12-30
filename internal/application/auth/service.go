@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -35,7 +36,50 @@ var (
 	// records the flow as "expired" while flowCtx is still live, distinct from
 	// upstream token-exchange or validation timeouts (recorded as "failed").
 	ErrFlowExpired = errors.New("auth flow expired")
+	// ErrUnsupportedAPIKeyProvider indicates that a provider does not support
+	// direct cloud API-key entry (supported: openai, anthropic, gemini, openrouter).
+	ErrUnsupportedAPIKeyProvider = errors.New("unsupported API key provider")
+	// ErrUnsupportedProvider indicates that a provider is not a supported AI
+	// store provider for switching or disconnecting.
+	ErrUnsupportedProvider = errors.New("unsupported auth provider")
+	// ErrInvalidInput indicates malformed caller input (such as blank API key or
+	// control characters). Messages never include secret values.
+	ErrInvalidInput = errors.New("invalid auth input")
 )
+
+// IsAPIKeyProvider reports whether provider supports direct API-key entry.
+func IsAPIKeyProvider(provider string) bool {
+	switch normalizeProvider(provider) {
+	case credentials.ProviderOpenAI,
+		credentials.ProviderAnthropic,
+		credentials.ProviderGemini,
+		credentials.ProviderOpenRouter:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsSupportedAIProvider reports whether provider is a supported AI credential
+// store provider (OAuth, API key, or local).
+func IsSupportedAIProvider(provider string) bool {
+	switch normalizeProvider(provider) {
+	case credentials.ProviderChatGPT,
+		credentials.ProviderOpenRouter,
+		credentials.ProviderOllama,
+		credentials.ProviderLMStudio,
+		credentials.ProviderOpenAI,
+		credentials.ProviderAnthropic,
+		credentials.ProviderGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+func hasControlChars(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
+}
 
 // WrapCallbackWaitError wraps a provider-internal callback timeout with
 // ErrFlowExpired when waitCtx is still live, preserving context.DeadlineExceeded
@@ -188,6 +232,182 @@ func (s *Service) SelectLocal(ctx context.Context, provider, baseURL, model stri
 		return credentials.RedactedStatus{}, err
 	}
 	return rec.Redacted(now), err
+}
+
+// SaveAPIKey validates (when validate is non-nil) and atomically persists a
+// cloud AI API key (openai, anthropic, gemini, or manual openrouter) as
+// KindAPIKey, activating it in the credential store. Any pending OAuth flow for
+// the same provider is canceled; an already-committing flow returns
+// ErrFlowNotCancellable. On a keyring FallbackCleanupError, both the redacted
+// status and the cleanup error are returned so callers can surface the warning.
+func (s *Service) SaveAPIKey(
+	ctx context.Context,
+	provider, apiKey, model string,
+	validate func(context.Context, credentials.Record) error,
+) (credentials.RedactedStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return credentials.RedactedStatus{}, err
+	}
+	key := normalizeProvider(provider)
+	if !IsAPIKeyProvider(key) {
+		return credentials.RedactedStatus{}, fmt.Errorf("%w: %q", ErrUnsupportedAPIKeyProvider, strings.TrimSpace(provider))
+	}
+	if hasControlChars(apiKey) {
+		return credentials.RedactedStatus{}, fmt.Errorf("%w: api_key cannot contain control characters", ErrInvalidInput)
+	}
+	trimmedKey := strings.TrimSpace(apiKey)
+	if trimmedKey == "" {
+		return credentials.RedactedStatus{}, fmt.Errorf("%w: api_key is required", ErrInvalidInput)
+	}
+	if hasControlChars(model) {
+		return credentials.RedactedStatus{}, fmt.Errorf("%w: model cannot contain control characters", ErrInvalidInput)
+	}
+	trimmedModel := strings.TrimSpace(model)
+
+	// Fast-fail before running live validation when an OAuth flow for this
+	// provider is already committing; guardProviderFlowsLocked re-checks under
+	// ps.mu right before writing.
+	if s.hasCommittingFlow(key) {
+		return credentials.RedactedStatus{}, ErrFlowNotCancellable
+	}
+
+	rec := credentials.Record{
+		Provider: key,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   trimmedKey,
+		Model:    trimmedModel,
+	}
+	if validate != nil {
+		if err := validate(ctx, rec); err != nil {
+			return credentials.RedactedStatus{}, err
+		}
+	}
+
+	ps := s.providerStateFor(key)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return credentials.RedactedStatus{}, err
+	}
+	if err := s.guardProviderFlowsLocked(ps, key, true); err != nil {
+		return credentials.RedactedStatus{}, err
+	}
+
+	now := time.Now().UTC()
+	rec.UpdatedAt = now
+	committed, err := s.commitActiveRecord(ctx, rec)
+	if !committed {
+		return credentials.RedactedStatus{}, err
+	}
+	return rec.Redacted(now), err
+}
+
+// SwitchActive atomically activates an already-stored AI provider credential
+// and optionally updates its default model without re-authenticating. When
+// model is nil, the stored model is preserved; when non-nil and blank, non-local
+// providers reset their model to empty (provider default) while local providers
+// (ollama, lmstudio) reject empty models with ErrInvalidInput.
+//
+// It returns the redacted status and, for local providers only, the stored
+// loopback BaseURL so callers can check endpoint shadowing without a second
+// unlocked store read.
+func (s *Service) SwitchActive(
+	ctx context.Context,
+	provider string,
+	model *string,
+) (cred credentials.RedactedStatus, localBaseURL string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return credentials.RedactedStatus{}, "", err
+	}
+	key := normalizeProvider(provider)
+	if key == "" {
+		return credentials.RedactedStatus{}, "", fmt.Errorf("%w: provider is required", ErrInvalidInput)
+	}
+	if credentials.IsNonAIProvider(key) || !IsSupportedAIProvider(key) {
+		return credentials.RedactedStatus{}, "", fmt.Errorf("%w: %q", ErrUnsupportedProvider, strings.TrimSpace(provider))
+	}
+
+	var normalizedModel *string
+	if model != nil {
+		if hasControlChars(*model) {
+			return credentials.RedactedStatus{}, "", fmt.Errorf("%w: model cannot contain control characters", ErrInvalidInput)
+		}
+		trimmed := strings.TrimSpace(*model)
+		if (key == credentials.ProviderOllama || key == credentials.ProviderLMStudio) && trimmed == "" {
+			return credentials.RedactedStatus{}, "", fmt.Errorf("%w: model cannot be empty for local provider %s", ErrInvalidInput, key)
+		}
+		normalizedModel = &trimmed
+	}
+
+	ps := s.providerStateFor(key)
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return credentials.RedactedStatus{}, "", err
+	}
+	if err := s.guardProviderFlowsLocked(ps, key, false); err != nil {
+		return credentials.RedactedStatus{}, "", err
+	}
+
+	rec, actErr := s.store.ActivateExisting(ctx, key, normalizedModel)
+	isCleanup := credentials.IsFallbackCleanupError(actErr)
+	if actErr != nil && !isCleanup {
+		return credentials.RedactedStatus{}, "", actErr
+	}
+	if s.logger != nil {
+		storeName := s.store.BackendName()
+		if isCleanup {
+			storeName = credentials.BackendKeyring
+		}
+		s.logger.Info("switched active AI provider", "provider", rec.Provider, "store", storeName)
+	}
+	if rec.Kind == credentials.KindLocal || key == credentials.ProviderOllama || key == credentials.ProviderLMStudio {
+		localBaseURL = rec.BaseURL
+	}
+	return rec.Redacted(time.Now().UTC()), localBaseURL, actErr
+}
+
+func (s *Service) hasCommittingFlow(key string) bool {
+	for _, tf := range s.flows.Snapshot() {
+		snap := tf.Snapshot(nil)
+		if snap.Provider == key && snap.State == "committing" {
+			return true
+		}
+	}
+	return false
+}
+
+// guardProviderFlowsLocked requires the caller to hold ps.mu for key. It fails
+// with ErrFlowNotCancellable if any flow for key is committing. When
+// cancelPending is true, pending flows for key are canceled and logoutGen is
+// bumped so concurrent StartLogin attempts abort before registration.
+func (s *Service) guardProviderFlowsLocked(ps *providerState, key string, cancelPending bool) error {
+	for _, tf := range s.flows.Snapshot() {
+		snap := tf.Snapshot(nil)
+		if snap.Provider != key {
+			continue
+		}
+		if snap.State == "committing" {
+			return ErrFlowNotCancellable
+		}
+		if cancelPending && snap.State == "pending" && !s.cancelTrackedFlow(tf, context.Canceled) {
+			if tf.Snapshot(nil).State == "committing" {
+				return ErrFlowNotCancellable
+			}
+		}
+	}
+	if cancelPending {
+		ps.logoutGen.Add(1)
+	}
+	return nil
 }
 
 func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record) (committed bool, err error) {
@@ -650,22 +870,9 @@ func (s *Service) logout(ctx context.Context, provider string, requireExisting b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, tf := range s.flows.Snapshot() {
-		snap := tf.Snapshot(nil)
-		if snap.Provider != key {
-			continue
-		}
-		if snap.State == "committing" {
-			return ErrFlowNotCancellable
-		}
-		if snap.State == "pending" && !s.cancelTrackedFlow(tf, context.Canceled) {
-			if tf.Snapshot(nil).State == "committing" {
-				return ErrFlowNotCancellable
-			}
-		}
+	if err := s.guardProviderFlowsLocked(ps, key, true); err != nil {
+		return err
 	}
-	// Invalidate any StartLogin that entered provider setup before this logout.
-	ps.logoutGen.Add(1)
 
 	if requireExisting {
 		rec, err := s.store.Get(ctx, key)

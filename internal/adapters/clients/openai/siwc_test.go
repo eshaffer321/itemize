@@ -1517,6 +1517,10 @@ func (f *faultySetStore) SetActiveRecord(ctx context.Context, rec credentials.Re
 	return f.inner.SetActiveRecord(ctx, rec)
 }
 
+func (f *faultySetStore) ActivateExisting(ctx context.Context, provider string, model *string) (credentials.Record, error) {
+	return f.inner.ActivateExisting(ctx, provider, model)
+}
+
 func (f *faultySetStore) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
 	return f.inner.StatusSnapshot(ctx)
 }
