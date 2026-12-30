@@ -326,15 +326,28 @@ type LoggingConfig struct {
 	FilePath string `yaml:"file_path"` // Optional: path to log file (logs to both stderr and file)
 }
 
-func loadRaw(path string) (*Config, error) {
+type providerFieldPresence struct {
+	walmartLookback   bool
+	walmartMax        bool
+	costcoLookback    bool
+	costcoMax         bool
+	amazonLookback    bool
+	amazonMax         bool
+	targetLookback    bool
+	targetMax         bool
+	homedepotLookback bool
+	homedepotMax      bool
+}
+
+func loadRawWithPresence(path string) (*Config, providerFieldPresence, error) {
 	rootDir, configPath, err := validateConfigPath(path)
 	if err != nil {
-		return nil, err
+		return nil, providerFieldPresence{}, err
 	}
 
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, err
+		return nil, providerFieldPresence{}, err
 	}
 	defer func() {
 		_ = root.Close()
@@ -342,23 +355,59 @@ func loadRaw(path string) (*Config, error) {
 
 	data, err := root.ReadFile(configPath)
 	if err != nil {
-		return nil, err
+		return nil, providerFieldPresence{}, err
 	}
 
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return nil, err
+		return nil, providerFieldPresence{}, err
 	}
+	presence := detectProviderFieldPresence(&doc)
 	expandYAMLNodeEnv(&doc)
 
 	var cfg Config
 	if err := doc.Decode(&cfg); err != nil {
-		return nil, err
+		return nil, providerFieldPresence{}, err
 	}
 	cfg.FromConfigFile = true
 	cfg.ConfigPath = resolveAbsConfigPath(path)
 
-	return &cfg, nil
+	return &cfg, presence, nil
+}
+
+func detectProviderFieldPresence(doc *yaml.Node) providerFieldPresence {
+	if doc == nil || doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return providerFieldPresence{}
+	}
+	providersMap := findMappingChild(doc.Content[0], "providers")
+	if providersMap == nil {
+		return providerFieldPresence{}
+	}
+	hasField := func(provider, field string) bool {
+		provMap := findMappingChild(providersMap, provider)
+		if provMap == nil {
+			return false
+		}
+		for i := 0; i+1 < len(provMap.Content); i += 2 {
+			if provMap.Content[i].Value == field {
+				v := provMap.Content[i+1]
+				return v.Kind != yaml.ScalarNode || v.Tag != "!!null"
+			}
+		}
+		return false
+	}
+	return providerFieldPresence{
+		walmartLookback:   hasField("walmart", "lookback_days"),
+		walmartMax:        hasField("walmart", "max_orders"),
+		costcoLookback:    hasField("costco", "lookback_days"),
+		costcoMax:         hasField("costco", "max_orders"),
+		amazonLookback:    hasField("amazon", "lookback_days"),
+		amazonMax:         hasField("amazon", "max_orders"),
+		targetLookback:    hasField("target", "lookback_days"),
+		targetMax:         hasField("target", "max_orders"),
+		homedepotLookback: hasField("homedepot", "lookback_days"),
+		homedepotMax:      hasField("homedepot", "max_orders"),
+	}
 }
 
 func resolveAbsConfigPath(path string) string {
@@ -633,7 +682,7 @@ func LoadOrEnv_WithPath(path string) *Config {
 }
 
 func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
-	cfg, err := loadRaw(path)
+	cfg, presence, err := loadRawWithPresence(path)
 	if err == nil {
 		if dbPath := strings.TrimSpace(cfg.Storage.DatabasePath); dbPath == "" {
 			cfg.Storage.DatabasePath = DefaultDatabasePath()
@@ -719,7 +768,7 @@ func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 		if b := getEnvBoolPtr("MONARCH_INCLUDE_ORDER_LINKS"); b != nil {
 			cfg.Monarch.IncludeOrderLinks = b
 		}
-		applyProviderEnvFallbacks(cfg)
+		applyProviderEnvFallbacks(cfg, presence)
 		mergeDefaultOwnersOverlay(cfg)
 		applyServerEnvOverrides(cfg)
 		return cfg
@@ -736,33 +785,33 @@ func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 	return fallback
 }
 
-// applyProviderEnvFallbacks fills unset (zero/blank) provider settings from
-// environment variables so creating a minimal rules-only ~/.itemize/config.yaml
-// never drops env-configured provider defaults across restarts, while explicit
-// config.yaml values continue to take precedence.
-func applyProviderEnvFallbacks(cfg *Config) {
+// applyProviderEnvFallbacks fills unset provider settings from environment
+// variables so creating a minimal rules-only ~/.itemize/config.yaml never drops
+// env-configured provider defaults across restarts, while explicit YAML values
+// (including explicit max_orders: 0) continue to take precedence.
+func applyProviderEnvFallbacks(cfg *Config, present providerFieldPresence) {
 	if cfg == nil {
 		return
 	}
-	if cfg.Providers.Walmart.LookbackDays == 0 {
+	if !present.walmartLookback && cfg.Providers.Walmart.LookbackDays == 0 {
 		cfg.Providers.Walmart.LookbackDays = getEnvInt("WALMART_LOOKBACK_DAYS", 0)
 	}
-	if cfg.Providers.Walmart.MaxOrders == 0 {
+	if !present.walmartMax && cfg.Providers.Walmart.MaxOrders == 0 {
 		cfg.Providers.Walmart.MaxOrders = getEnvInt("WALMART_MAX_ORDERS", 0)
 	}
-	if cfg.Providers.Costco.LookbackDays == 0 {
+	if !present.costcoLookback && cfg.Providers.Costco.LookbackDays == 0 {
 		cfg.Providers.Costco.LookbackDays = getEnvInt("COSTCO_LOOKBACK_DAYS", 0)
 	}
-	if cfg.Providers.Costco.MaxOrders == 0 {
+	if !present.costcoMax && cfg.Providers.Costco.MaxOrders == 0 {
 		cfg.Providers.Costco.MaxOrders = getEnvInt("COSTCO_MAX_ORDERS", 0)
 	}
 	if strings.TrimSpace(cfg.Providers.Costco.AccountName) == "" {
 		cfg.Providers.Costco.AccountName = strings.TrimSpace(os.Getenv("COSTCO_ACCOUNT_NAME"))
 	}
-	if cfg.Providers.Amazon.LookbackDays == 0 {
+	if !present.amazonLookback && cfg.Providers.Amazon.LookbackDays == 0 {
 		cfg.Providers.Amazon.LookbackDays = getEnvInt("AMAZON_LOOKBACK_DAYS", 0)
 	}
-	if cfg.Providers.Amazon.MaxOrders == 0 {
+	if !present.amazonMax && cfg.Providers.Amazon.MaxOrders == 0 {
 		cfg.Providers.Amazon.MaxOrders = getEnvInt("AMAZON_MAX_ORDERS", 0)
 	}
 	if strings.TrimSpace(cfg.Providers.Amazon.AccountName) == "" {
@@ -771,19 +820,19 @@ func applyProviderEnvFallbacks(cfg *Config) {
 	if strings.TrimSpace(cfg.Providers.Amazon.CookieFile) == "" {
 		cfg.Providers.Amazon.CookieFile = strings.TrimSpace(os.Getenv("AMAZON_COOKIE_FILE"))
 	}
-	if cfg.Providers.Target.LookbackDays == 0 {
+	if !present.targetLookback && cfg.Providers.Target.LookbackDays == 0 {
 		cfg.Providers.Target.LookbackDays = getEnvInt("TARGET_LOOKBACK_DAYS", 0)
 	}
-	if cfg.Providers.Target.MaxOrders == 0 {
+	if !present.targetMax && cfg.Providers.Target.MaxOrders == 0 {
 		cfg.Providers.Target.MaxOrders = getEnvInt("TARGET_MAX_ORDERS", 0)
 	}
 	if strings.TrimSpace(cfg.Providers.Target.AccountName) == "" {
 		cfg.Providers.Target.AccountName = strings.TrimSpace(os.Getenv("TARGET_ACCOUNT_NAME"))
 	}
-	if cfg.Providers.HomeDepot.LookbackDays == 0 {
+	if !present.homedepotLookback && cfg.Providers.HomeDepot.LookbackDays == 0 {
 		cfg.Providers.HomeDepot.LookbackDays = getEnvInt("HOMEDEPOT_LOOKBACK_DAYS", 0)
 	}
-	if cfg.Providers.HomeDepot.MaxOrders == 0 {
+	if !present.homedepotMax && cfg.Providers.HomeDepot.MaxOrders == 0 {
 		cfg.Providers.HomeDepot.MaxOrders = getEnvInt("HOMEDEPOT_MAX_ORDERS", 0)
 	}
 	if strings.TrimSpace(cfg.Providers.HomeDepot.CookieFile) == "" {

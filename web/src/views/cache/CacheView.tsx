@@ -491,7 +491,6 @@ export function CacheView() {
     const seq = ++rulesSeq;
     setRulesLoading(true);
     setRulesError(null);
-    setRulesForbidden(null);
     setRulesUnavailable(null);
     try {
       const res = await listRules(controller.signal);
@@ -499,6 +498,7 @@ export function CacheView() {
         return;
       }
       rulesDirty = false;
+      setRulesForbidden(null);
       setRulesData(res);
     } catch (err) {
       if (disposed || seq !== rulesSeq || isAbortError(err)) {

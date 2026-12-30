@@ -13,6 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func loadRaw(path string) (*Config, error) {
+	cfg, _, err := loadRawWithPresence(path)
+	return cfg, err
+}
+
 func TestLoadOrEnv_RecordsConfigPath(t *testing.T) {
 	t.Run("env-only startup leaves ConfigPath empty and resolves to DefaultConfigPath", func(t *testing.T) {
 		testenv.Isolate(t)
@@ -291,12 +296,50 @@ func TestAppendRuleInFile_EnvOnlyProviderSettingsSurviveRestart(t *testing.T) {
 	assert.Equal(t, 18, afterCfg.Providers.HomeDepot.LookbackDays)
 	assert.Equal(t, 5, afterCfg.Providers.HomeDepot.MaxOrders)
 
-	// Explicit YAML values still take precedence over env fallbacks.
+	// Explicit YAML values (including explicit max_orders: 0) still take precedence over env fallbacks.
 	explicitPath := filepath.Join(t.TempDir(), "explicit.yaml")
-	require.NoError(t, os.WriteFile(explicitPath, []byte("providers:\n  walmart:\n    lookback_days: 9\n    max_orders: 6\n"), 0600))
+	require.NoError(t, os.WriteFile(explicitPath, []byte(`providers:
+  walmart:
+    lookback_days: 9
+    max_orders: 0
+  costco:
+    max_orders: 0
+  amazon:
+    max_orders: 0
+  target:
+    max_orders: 0
+  homedepot:
+    max_orders: 0
+`), 0600))
 	explicitCfg := LoadOrEnv_WithPath(explicitPath)
 	assert.Equal(t, 9, explicitCfg.Providers.Walmart.LookbackDays)
-	assert.Equal(t, 6, explicitCfg.Providers.Walmart.MaxOrders)
+	assert.Equal(t, 0, explicitCfg.Providers.Walmart.MaxOrders)
+	assert.Equal(t, 0, explicitCfg.Providers.Costco.MaxOrders)
+	assert.Equal(t, 0, explicitCfg.Providers.Amazon.MaxOrders)
+	assert.Equal(t, 0, explicitCfg.Providers.Target.MaxOrders)
+	assert.Equal(t, 0, explicitCfg.Providers.HomeDepot.MaxOrders)
+}
+
+func TestAppendRuleInFile_ValidatesExistingRulesBeforeDuplicateReturn(t *testing.T) {
+	testenv.Isolate(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	broken := `categorizer:
+  rules:
+    - exact: "milk"
+      category: "Groceries"
+    - regex: "[unclosed"
+      category: "Pets"
+`
+	require.NoError(t, os.WriteFile(path, []byte(broken), 0600))
+
+	// Duplicate against a file containing an invalid existing rule must return
+	// ErrInvalidRuleConfig (not ErrDuplicateRule with invalid rules).
+	rules, err := AppendRuleInFile(path, CategorizationRule{
+		Exact:    "milk",
+		Category: "Groceries",
+	})
+	require.ErrorIs(t, err, ErrInvalidRuleConfig)
+	assert.Nil(t, rules)
 }
 
 func TestAppendRuleInFile_RejectsEnvPlaceholdersAllowsDollarPrices(t *testing.T) {

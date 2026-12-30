@@ -63,6 +63,33 @@ func TestService_ListAndValidDiagnostics(t *testing.T) {
 		assert.Equal(t, "", res.Rules[2].Pattern)
 	})
 
+	t.Run("startup LoadError reports valid=false and clears after repaired Accept", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("categorizer:\n  rules: [unclosed\n"), 0600))
+
+		loaded := config.LoadOrEnv_WithPath(cfgPath)
+		require.Error(t, loaded.LoadError)
+
+		svc, err := NewService(loaded, "")
+		require.NoError(t, err)
+
+		before := svc.List()
+		assert.False(t, before.Valid)
+		assert.NotEmpty(t, before.Error)
+		assert.NotContains(t, before.Error, dir)
+
+		// Once the user repairs config.yaml on disk, a valid Accept clears LoadError.
+		require.NoError(t, os.WriteFile(cfgPath, []byte("categorizer:\n  rules: []\n"), 0600))
+		_, err = svc.Accept(AcceptInput{Exact: "milk", Category: "Groceries"})
+		require.NoError(t, err)
+
+		after := svc.List()
+		assert.True(t, after.Valid)
+		assert.Empty(t, after.Error)
+		require.Len(t, after.Rules, 1)
+	})
+
 	t.Run("nil receiver helpers degrade safely", func(t *testing.T) {
 		var nilSvc *Service
 		assert.Nil(t, nilSvc.EffectiveConfig())
@@ -180,6 +207,24 @@ categorizer:
 	listed := svc.List()
 	require.Len(t, listed.Rules, 3)
 	assert.Equal(t, "external oat milk", listed.Rules[2].Pattern)
+
+	// External edit that breaks another rule must return ErrInvalidConfig and retain valid snapshot.
+	brokenExtYAML := `categorizer:
+  rules:
+    - exact: "rotisserie chicken"
+      category: "Groceries"
+    - regex: "[unclosed"
+      category: "Pets"
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(brokenExtYAML), 0600))
+	_, err = svc.Accept(AcceptInput{
+		Exact:    "rotisserie chicken",
+		Category: "Groceries",
+	})
+	require.ErrorIs(t, err, ErrInvalidConfig)
+	stillValid := svc.List()
+	assert.True(t, stillValid.Valid, "broken external edit must not replace valid live snapshot")
+	assert.Len(t, stillValid.Rules, 3)
 }
 
 func TestService_EnvOnlyStartupCreatesDefaultConfig(t *testing.T) {

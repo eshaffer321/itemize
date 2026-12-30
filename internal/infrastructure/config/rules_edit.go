@@ -168,14 +168,11 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 		return nil, fmt.Errorf("stat config.yaml: %w", statErr)
 	}
 
-	wantType, wantPattern, wantProvider := NormalizeRuleKey(cleanRule)
-	for _, ex := range existingRules {
-		exType, exPattern, exProvider := NormalizeRuleKey(ex)
-		if exType != "" && exType == wantType && exPattern == wantPattern && exProvider == wantProvider {
-			// Return the freshly decoded on-disk rules alongside ErrDuplicateRule so
-			// in-memory services can refresh after external config.yaml edits.
-			return existingRules, fmt.Errorf("%w: %s rule for %q already exists", ErrDuplicateRule, wantType, ruleDisplayPattern(cleanRule))
-		}
+	// Validate existing rules and editable YAML structure before duplicate checks
+	// so invalid external edits return ErrInvalidRuleConfig and never refresh a
+	// valid live snapshot with broken rules.
+	if _, err := CompileCategorizerRules(existingRules); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidRuleConfig, err)
 	}
 
 	root := ensureDocumentMapping(&doc)
@@ -193,6 +190,17 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRuleConfig, err)
 	}
+
+	wantType, wantPattern, wantProvider := NormalizeRuleKey(cleanRule)
+	for _, ex := range existingRules {
+		exType, exPattern, exProvider := NormalizeRuleKey(ex)
+		if exType != "" && exType == wantType && exPattern == wantPattern && exProvider == wantProvider {
+			// Return the validated on-disk rules alongside ErrDuplicateRule so
+			// in-memory services can refresh after valid external config.yaml edits.
+			return existingRules, fmt.Errorf("%w: %s rule for %q already exists", ErrDuplicateRule, wantType, ruleDisplayPattern(cleanRule))
+		}
+	}
+
 	rulesSeq.Content = append(rulesSeq.Content, buildRuleYAMLNode(cleanRule))
 
 	var buf bytes.Buffer

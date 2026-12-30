@@ -2494,6 +2494,74 @@ describe("CacheView", () => {
     });
     expect(getStoredToken()).toBeNull();
   });
+
+  it("keeps 403 loopback forbidden state and disabled Accept buttons while a refresh is pending", async () => {
+    const pendingRefresh = createDeferred<Response>();
+    let rulesCall = 0;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return Promise.resolve(jsonResponse(sampleCacheList));
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        return Promise.resolve(jsonResponse(sampleSuggestions));
+      }
+      if (method === "GET" && url === "/api/rules") {
+        rulesCall += 1;
+        if (rulesCall === 1) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                code: ErrCodeForbidden,
+                message: "auth endpoints are only available on loopback binds",
+              },
+              403,
+            ),
+          );
+        }
+        return pendingRefresh.promise;
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("only available on loopback binds");
+    });
+
+    // Trigger refresh while keeping GET /api/rules pending.
+    findButton(container, "Refresh suggestions")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      expect(rulesCall).toBe(2);
+    });
+    // Loopback notice remains visible and Accept buttons stay disabled while pending.
+    expect(container.textContent).toContain("only available on loopback binds");
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+        ?.disabled,
+    ).toBe(true);
+
+    // Resolving with 200 clears the forbidden notice and re-enables Accept buttons.
+    pendingRefresh.resolve(jsonResponse(sampleActiveRules));
+    await vi.waitFor(() => {
+      expect(container.textContent).not.toContain("only available on loopback binds");
+      expect(container.textContent).toContain("rotisserie chicken");
+    });
+    expect(
+      container.querySelector<HTMLButtonElement>('button[aria-label="Accept rule sparkling water"]')
+        ?.disabled,
+    ).toBe(false);
+  });
 });
 
 describe("yaml escaping", () => {

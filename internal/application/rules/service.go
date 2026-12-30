@@ -5,6 +5,7 @@ package rules
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -150,6 +151,11 @@ func (s *Service) List() ListResult {
 		Counts: counts,
 		Valid:  true,
 	}
+	if eff.LoadError != nil {
+		res.Valid = false
+		res.Error = sanitizeStartupLoadError(eff.LoadError)
+		return res
+	}
 	if _, err := clients.CompileCategorizerRules(eff.Categorizer.Rules); err != nil {
 		res.Valid = false
 		res.Error = httpsec.SanitizeDiagnosticText(err.Error())
@@ -221,6 +227,7 @@ func (s *Service) Accept(in AcceptInput) (AcceptResult, error) {
 			// Refresh in-memory snapshot so external config.yaml edits become
 			// visible immediately when callers refresh after a 409 Conflict.
 			next := s.base.WithCategorizerRules(updatedRules)
+			next.LoadError = nil
 			s.mu.Lock()
 			s.effective = next
 			s.mu.Unlock()
@@ -229,6 +236,7 @@ func (s *Service) Accept(in AcceptInput) (AcceptResult, error) {
 	}
 
 	next := s.base.WithCategorizerRules(updatedRules)
+	next.LoadError = nil
 	s.mu.Lock()
 	s.effective = next
 	s.mu.Unlock()
@@ -263,6 +271,20 @@ func projectRules(cfgRules []config.CategorizationRule) ([]RuleItem, Counts) {
 		})
 	}
 	return items, counts
+}
+
+func sanitizeStartupLoadError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		return fmt.Sprintf("failed to load config.yaml: %s", httpsec.SanitizeDiagnosticText(pathErr.Err.Error()))
+	}
+	if inner := errors.Unwrap(err); inner != nil {
+		return fmt.Sprintf("failed to parse config.yaml: %s", httpsec.SanitizeDiagnosticText(inner.Error()))
+	}
+	return "failed to load config.yaml"
 }
 
 func classifyRule(r config.CategorizationRule) (matchType, pattern string) {
