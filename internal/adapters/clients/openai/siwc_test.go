@@ -1522,6 +1522,26 @@ func (f *faultySetStore) ActivateExisting(ctx context.Context, provider string, 
 	return f.inner.ActivateExisting(ctx, provider, model)
 }
 
+func (f *faultySetStore) UpdateExisting(ctx context.Context, provider string, update func(current credentials.Record) (credentials.Record, error)) (credentials.Record, error) {
+	if f.failSet.Load() {
+		return credentials.Record{}, errors.New("simulated transient store write failure")
+	}
+	rec, err := f.inner.UpdateExisting(ctx, provider, update)
+	if err != nil {
+		return rec, err
+	}
+	if f.armGetFailAfterSet.Swap(false) {
+		f.failNextGet.Store(true)
+	}
+	if f.returnCleanupErr.Swap(false) {
+		return rec, &credentials.FallbackCleanupError{
+			Provider: rec.Provider,
+			Err:      errors.New("simulated fallback file cleanup error"),
+		}
+	}
+	return rec, nil
+}
+
 func (f *faultySetStore) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
 	return f.inner.StatusSnapshot(ctx)
 }
@@ -1640,20 +1660,164 @@ func TestSIWCClient_ConcurrentActivateExistingDuringRefreshPreservesRotatedToken
 	}()
 
 	<-refreshStarted
-	// While the OAuth refresh HTTP request is in flight, update ChatGPT's model via ActivateExisting.
-	newModel := "gpt-5-codex"
-	_, err := store.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &newModel)
+	// While the OAuth refresh HTTP request is in flight, update ChatGPT's model
+	// twice (B then C) via ActivateExisting; atomic UpdateExisting must preserve
+	// the latest model C together with the rotated tokens.
+	modelB := "gpt-5-codex"
+	_, err := store.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &modelB)
+	require.NoError(t, err)
+	modelC := "gpt-5-pro"
+	_, err = store.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &modelC)
 	require.NoError(t, err)
 	release()
 
 	res := <-resCh
 	require.NoError(t, res.err)
 	assert.Equal(t, "access-rotated-2", res.tok)
-	assert.Equal(t, "gpt-5-codex", res.model)
+	assert.Equal(t, "gpt-5-pro", res.model)
 
 	stored, err := store.Get(t.Context(), credentials.ProviderChatGPT)
 	require.NoError(t, err)
 	assert.Equal(t, "access-rotated-2", stored.AccessToken)
 	assert.Equal(t, "refresh-single-use-2", stored.RefreshToken)
-	assert.Equal(t, "gpt-5-codex", stored.Model)
+	assert.Equal(t, "gpt-5-pro", stored.Model)
+
+	// Verify pendingRefresh retry preserves a metadata-only Model edit, clears on
+	// real re-login (token-identity change) without overwriting newer tokens, and
+	// clears on logout without restoring a deleted session.
+	t.Run("pendingRefresh retry preserves metadata-only model update and drops on real re-login or logout", func(t *testing.T) {
+		baseStore := newTestCredStore(t)
+		require.NoError(t, baseStore.SetActiveRecord(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "access-old",
+			RefreshToken: "refresh-1",
+			ClientID:     "client-1",
+			Scopes:       []string{siwcScopeDirect, "offline_access"},
+			Model:        "gpt-5-mini",
+			ExpiresAt:    now.Add(-time.Minute),
+		}))
+
+		faulty := &faultySetStore{inner: baseStore}
+		faulty.failSet.Store(true)
+
+		var tokenHits atomic.Int32
+		stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit := tokenHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"access-pending-%d","refresh_token":"refresh-%d","expires_in":3600,"scope":"%s offline_access"}`, hit+1, hit+1, siwcScopeDirect)
+		}))
+		t.Cleanup(stub.Close)
+
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: stub.URL,
+			Store:       faulty,
+			HTTPClient:  stub.Client(),
+			Now:         func() time.Time { return now },
+		})
+
+		// 1) First attempt exchanges token, fails UpdateExisting, and queues pendingRefresh + pendingOrigin.
+		_, _, err := c.validAccessToken(t.Context(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(1), tokenHits.Load())
+		require.NotNil(t, c.refresh.pendingRefresh)
+		require.NotNil(t, c.refresh.pendingOrigin)
+
+		// While pendingRefresh is queued, ActivateExisting updates Model twice (B then C).
+		modelB := "gpt-5-nano"
+		_, err = baseStore.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &modelB)
+		require.NoError(t, err)
+		modelC := "gpt-5-turbo"
+		_, err = baseStore.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &modelC)
+		require.NoError(t, err)
+
+		// Retry persists pendingRefresh without re-calling /oauth/token and preserves modelC.
+		faulty.failSet.Store(false)
+		tok, model, err := c.validAccessToken(t.Context(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), tokenHits.Load(), "pendingRefresh retry must not re-exchange consumed refresh token")
+		assert.Equal(t, "access-pending-2", tok)
+		assert.Equal(t, "gpt-5-turbo", model)
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Nil(t, c.refresh.pendingOrigin)
+		assert.Empty(t, c.refresh.pendingFromGen)
+
+		rec, err := baseStore.Get(t.Context(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "access-pending-2", rec.AccessToken)
+		assert.Equal(t, "refresh-2", rec.RefreshToken)
+		assert.Equal(t, "gpt-5-turbo", rec.Model)
+
+		// 2) Queue another pendingRefresh, then overwrite store with a real re-login (different tokens).
+		require.NoError(t, baseStore.SetActiveRecord(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "access-session-a",
+			RefreshToken: "refresh-session-a",
+			ClientID:     "client-1",
+			Scopes:       []string{siwcScopeDirect, "offline_access"},
+			Model:        "gpt-5-mini",
+			ExpiresAt:    now.Add(-time.Minute),
+		}))
+		faulty.failSet.Store(true)
+		_, _, err = c.validAccessToken(t.Context(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(2), tokenHits.Load())
+		require.NotNil(t, c.refresh.pendingRefresh)
+		require.NotNil(t, c.refresh.pendingOrigin)
+
+		// Real re-login writes fresh tokens into the store before retry.
+		require.NoError(t, baseStore.SetActiveRecord(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "access-relogin-fresh",
+			RefreshToken: "refresh-relogin-fresh",
+			ClientID:     "client-relogin",
+			Scopes:       []string{siwcScopeDirect, "offline_access"},
+			Model:        "gpt-5-pro",
+			ExpiresAt:    now.Add(2 * time.Hour),
+		}))
+
+		// Force refresh path under lock so the pending-retry branch runs directly against the re-logged-in record.
+		faulty.failSet.Store(false)
+		tok, model, err = c.validAccessToken(t.Context(), true, "access-session-a")
+		require.NoError(t, err)
+		assert.Equal(t, "access-relogin-fresh", tok, "retry must return newer re-login token instead of overwriting it")
+		assert.Equal(t, "gpt-5-pro", model)
+		assert.Equal(t, int32(2), tokenHits.Load())
+		assert.Nil(t, c.refresh.pendingRefresh, "token-identity change must clear pendingRefresh")
+		assert.Nil(t, c.refresh.pendingOrigin, "token-identity change must clear pendingOrigin")
+		assert.Empty(t, c.refresh.pendingFromGen, "token-identity change must clear pendingFromGen")
+
+		storedAfterRelogin, err := baseStore.Get(t.Context(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "access-relogin-fresh", storedAfterRelogin.AccessToken)
+		assert.Equal(t, "refresh-relogin-fresh", storedAfterRelogin.RefreshToken)
+		assert.Equal(t, "client-relogin", storedAfterRelogin.ClientID)
+		assert.Equal(t, "gpt-5-pro", storedAfterRelogin.Model)
+
+		// 3) Queue a pendingRefresh, then delete credentials (logout) before retry: must clear pending and not resurrect.
+		require.NoError(t, baseStore.SetActiveRecord(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "access-session-b",
+			RefreshToken: "refresh-session-b",
+			ClientID:     "client-1",
+			Scopes:       []string{siwcScopeDirect, "offline_access"},
+			Model:        "gpt-5-mini",
+			ExpiresAt:    now.Add(-time.Minute),
+		}))
+		faulty.failSet.Store(true)
+		_, _, err = c.validAccessToken(t.Context(), false, "")
+		require.Error(t, err)
+		require.NotNil(t, c.refresh.pendingRefresh)
+
+		require.NoError(t, baseStore.Delete(t.Context(), credentials.ProviderChatGPT))
+		faulty.failSet.Store(false)
+		_, _, err = c.validAccessToken(t.Context(), false, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+		_, getErr := baseStore.Get(t.Context(), credentials.ProviderChatGPT)
+		assert.ErrorIs(t, getErr, credentials.ErrNotFound, "logout must not be undone by pendingRefresh")
+	})
 }

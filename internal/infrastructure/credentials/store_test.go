@@ -2842,4 +2842,274 @@ func TestStore_ActivateExisting(t *testing.T) {
 		assert.Equal(t, "access-v2-rotated", got.AccessToken)
 		assert.Equal(t, "refresh-v2-rotated", got.RefreshToken)
 	})
+
+	t.Run("unchanged keyring activation handles missing index, index/active write failures, and Windows error paths", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is not applicable on Windows")
+		}
+		// 1) Unchanged keyring record not yet in index: adds to index and falls back cleanly if active save fails.
+		kr1 := NewMemoryKeyring()
+		require.NoError(t, kr1.Set(ServiceName, providerKeyringUser(ProviderOpenAI), `{"provider":"openai","kind":"api_key","api_key":"sk-unindexed","model":"gpt-4.1","write_id":"w-orig","updated_at":"2026-05-01T12:00:00Z"}`))
+		file1 := filepath.Join(t.TempDir(), "fb1.json")
+		actErr := errors.New("active write blocked")
+		s1 := NewStore(StoreOptions{
+			Keyring:    &failUserSetKeyring{Keyring: kr1, failUser: keyringActiveUser, failErr: actErr},
+			FilePath:   file1,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+		rec, err := s1.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-unindexed", rec.APIKey)
+		// Index rollback restored empty index; fallback file holds active selection.
+		active, err := s1.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+
+		// 2) Unchanged keyring record when index save fails -> falls back cleanly to file.
+		kr2 := NewMemoryKeyring()
+		require.NoError(t, kr2.Set(ServiceName, providerKeyringUser(ProviderOpenAI), `{"provider":"openai","kind":"api_key","api_key":"sk-idx-fail","updated_at":"2026-05-01T12:00:00Z"}`))
+		file2 := filepath.Join(t.TempDir(), "fb2.json")
+		s2 := NewStore(StoreOptions{
+			Keyring:    &failUserSetKeyring{Keyring: kr2, failUser: keyringIndexUser, failErr: errors.New("index write blocked")},
+			FilePath:   file2,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+		rec, err = s2.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-idx-fail", rec.APIKey)
+		active, err = s2.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+
+		// 3) Unchanged keyring record on Windows when index or active save fails -> returns error (no file fallback).
+		krWin := NewMemoryKeyring()
+		require.NoError(t, krWin.Set(ServiceName, providerKeyringUser(ProviderOpenAI), `{"provider":"openai","kind":"api_key","api_key":"sk-win","updated_at":"2026-05-01T12:00:00Z"}`))
+		winIdxErr := errors.New("win index fail")
+		sWinIdx := NewStore(StoreOptions{
+			Keyring:    &failUserSetKeyring{Keyring: krWin, failUser: keyringIndexUser, failErr: winIdxErr},
+			GOOS:       "windows",
+			WarnWriter: io.Discard,
+			Now:        func() time.Time { return now },
+		})
+		_, err = sWinIdx.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.ErrorIs(t, err, winIdxErr)
+
+		require.NoError(t, krWin.Set(ServiceName, keyringIndexUser, `{"providers":["openai"]}`))
+		winActErr := errors.New("win active fail")
+		sWinAct := NewStore(StoreOptions{
+			Keyring:    &failUserSetKeyring{Keyring: krWin, failUser: keyringActiveUser, failErr: winActErr},
+			GOOS:       "windows",
+			WarnWriter: io.Discard,
+			Now:        func() time.Time { return now },
+		})
+		_, err = sWinAct.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.ErrorIs(t, err, winActErr)
+
+		// 4) Tombstoned keyring record in ActivateExisting reconciles without deadlocking file lock and returns ErrNotFound.
+		krTomb := NewMemoryKeyring()
+		fileTomb := filepath.Join(t.TempDir(), "tomb.json")
+		sTomb := NewStore(StoreOptions{
+			Keyring:    krTomb,
+			FilePath:   fileTomb,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+		require.NoError(t, sTomb.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-tomb",
+		}))
+		// Simulate offline delete writing a tombstone in fallback file while keyring still has stale entry.
+		fsTomb := newFileStoreWithOS(fileTomb, "linux")
+		fsTomb.now = func() time.Time { return now.Add(time.Minute) }
+		require.NoError(t, fsTomb.Set(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-tomb"}))
+		handled, tombErr := fsTomb.deleteAndTombstoneIfPresentUnlocked(ProviderOpenAI, now.Add(2*time.Minute))
+		require.NoError(t, tombErr)
+		require.True(t, handled)
+		_, err = sTomb.ActivateExisting(ctx, ProviderOpenAI, nil)
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+}
+
+func TestStore_UpdateExisting(t *testing.T) {
+	testenv.Isolate(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("atomic update in keyring, file-direct, fallback, error paths, and concurrency with ActivateExisting", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "creds.json")
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filePath,
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+			Now:        func() time.Time { return now },
+		})
+
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-active",
+		}))
+		require.NoError(t, s.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "tok-1",
+			RefreshToken: "ref-1",
+			ClientID:     "client-1",
+			Model:        "gpt-5-mini",
+			ExpiresAt:    now.Add(time.Hour),
+		}))
+
+		// Validation / not-found / callback error / canceled ctx leave store intact.
+		_, err := s.UpdateExisting(ctx, " ", func(cur Record) (Record, error) { return cur, nil })
+		require.Error(t, err)
+		_, err = s.UpdateExisting(ctx, ProviderChatGPT, nil)
+		require.Error(t, err)
+		_, err = s.UpdateExisting(ctx, ProviderGemini, func(cur Record) (Record, error) { return cur, nil })
+		require.ErrorIs(t, err, ErrNotFound)
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err = s.UpdateExisting(cctx, ProviderChatGPT, func(cur Record) (Record, error) { return cur, nil })
+		require.ErrorIs(t, err, context.Canceled)
+
+		cbErr := errors.New("token identity mismatch")
+		_, err = s.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+			cur.AccessToken = "should-not-save"
+			return cur, cbErr
+		})
+		require.ErrorIs(t, err, cbErr)
+		got, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "tok-1", got.AccessToken)
+
+		// Successful keyring UpdateExisting preserves active provider and merges fields atomically.
+		updated, err := s.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+			cur.AccessToken = "tok-2"
+			cur.RefreshToken = "ref-2"
+			return cur, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "tok-2", updated.AccessToken)
+		assert.Equal(t, "gpt-5-mini", updated.Model)
+		active, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active, "UpdateExisting must not alter active provider")
+
+		// Concurrent ActivateExisting (model updates) + UpdateExisting (token rotation) never lose either edit.
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var rotErr, actErr error
+		go func() {
+			defer wg.Done()
+			_, rotErr = s.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+				cur.AccessToken = "tok-rotated-race"
+				cur.RefreshToken = "ref-rotated-race"
+				return cur, nil
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			m := "gpt-5-codex"
+			_, actErr = s.ActivateExisting(ctx, ProviderChatGPT, &m)
+		}()
+		wg.Wait()
+		require.NoError(t, rotErr)
+		require.NoError(t, actErr)
+
+		merged, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "tok-rotated-race", merged.AccessToken)
+		assert.Equal(t, "ref-rotated-race", merged.RefreshToken)
+		assert.Equal(t, "gpt-5-codex", merged.Model)
+
+		// File-direct store path.
+		directPath := filepath.Join(t.TempDir(), "direct.json")
+		direct := NewStore(StoreOptions{
+			FilePath:        directPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now },
+		})
+		require.NoError(t, direct.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "direct-1",
+			RefreshToken: "direct-ref-1",
+		}))
+		dUpd, err := direct.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+			cur.AccessToken = "direct-2"
+			return cur, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "direct-2", dUpd.AccessToken)
+
+		// Keyring Set failure falls back to file while keeping file lock held.
+		fbPath := filepath.Join(t.TempDir(), "fb.json")
+		krFB := NewMemoryKeyring()
+		sSeed := NewStore(StoreOptions{
+			Keyring:    krFB,
+			FilePath:   fbPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		})
+		require.NoError(t, sSeed.Set(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "kr-tok-1",
+			RefreshToken: "kr-ref-1",
+			Model:        "gpt-5-mini",
+		}))
+		sFailSet := NewStore(StoreOptions{
+			Keyring:    &failUserSetKeyring{Keyring: krFB, failUser: providerKeyringUser(ProviderChatGPT), failErr: errors.New("keyring read-only")},
+			FilePath:   fbPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now.Add(time.Minute) },
+		})
+		fbRec, err := sFailSet.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+			cur.AccessToken = "fb-tok-2"
+			return cur, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "fb-tok-2", fbRec.AccessToken)
+		gotFB, infoFB, err := sSeed.GetWithInfo(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, BackendFile, infoFB.Backend)
+		assert.Equal(t, "fb-tok-2", gotFB.AccessToken)
+
+		// Keyring Get failure falls back to updateExistingInFileLocked and stamps SupersedesKeyring.
+		sFailGet := NewStore(StoreOptions{
+			Keyring:    &failUserGetKeyring{Keyring: NewMemoryKeyring(), failUser: providerKeyringUser(ProviderChatGPT), failErr: errors.New("keychain locked")},
+			FilePath:   fbPath,
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now.Add(2 * time.Minute) },
+		})
+		fbRec2, err := sFailGet.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) {
+			cur.AccessToken = "fb-tok-3"
+			return cur, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "fb-tok-3", fbRec2.AccessToken)
+		assert.True(t, fbRec2.SupersedesKeyring)
+
+		// Windows without file fallback returns ErrWindowsFileFallbackUnsupported when keyring fails.
+		winFail := NewStore(StoreOptions{
+			Keyring:    &failUserGetKeyring{Keyring: NewMemoryKeyring(), failUser: providerKeyringUser(ProviderChatGPT), failErr: errors.New("win cred manager unavailable")},
+			GOOS:       "windows",
+			WarnWriter: io.Discard,
+			Now:        func() time.Time { return now },
+		})
+		_, err = winFail.UpdateExisting(ctx, ProviderChatGPT, func(cur Record) (Record, error) { return cur, nil })
+		require.Error(t, err)
+	})
 }

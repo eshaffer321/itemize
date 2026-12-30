@@ -192,4 +192,15 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 		got := RedactHomePathsAsToken(in, "[path]")
 		assert.Equal(t, "open [path] and [path] and [path] and [path] and [path] failed", got)
 	})
+
+	t.Run("HasControlChars, FormatTerminalSafe, and SanitizeControlChars handle control characters", func(t *testing.T) {
+		assert.False(t, HasControlChars("gpt-5-mini"))
+		assert.True(t, HasControlChars("gpt-5\x1b[31m"))
+		assert.True(t, HasControlChars("line1\nline2"))
+
+		assert.Equal(t, "gpt-5-mini", FormatTerminalSafe("gpt-5-mini"))
+		assert.Equal(t, `"gpt-5\x1b[31m"`, FormatTerminalSafe("gpt-5\x1b[31m"))
+
+		assert.Equal(t, "bad   value", SanitizeControlChars("bad\r\n\tvalue"))
+	})
 }

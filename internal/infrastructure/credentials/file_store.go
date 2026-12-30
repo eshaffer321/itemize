@@ -250,11 +250,7 @@ func (f *FileStore) deleteAndTombstoneIfPresentUnlocked(provider string, now tim
 }
 
 func (f *FileStore) getRecordVersionHint(provider string) (uint64, string) {
-	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
-		return 0, ""
-	}
-	key := normalizeProvider(provider)
-	if key == "" {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" || normalizeProvider(provider) == "" {
 		return 0, ""
 	}
 	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
@@ -265,19 +261,12 @@ func (f *FileStore) getRecordVersionHint(provider string) (uint64, string) {
 		return 0, ""
 	}
 	defer unlock()
-
-	return f.getRecordVersionHintUnlocked(key)
+	return f.getRecordVersionHintUnlocked(provider)
 }
 
 func (f *FileStore) getRecordVersionHintUnlocked(provider string) (uint64, string) {
-	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
-		return 0, ""
-	}
 	key := normalizeProvider(provider)
-	if key == "" {
-		return 0, ""
-	}
-	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" || key == "" {
 		return 0, ""
 	}
 	payload, loadErr := f.loadLocked()
@@ -300,11 +289,7 @@ func (f *FileStore) getRecordVersionHintUnlocked(provider string) (uint64, strin
 }
 
 func (f *FileStore) retireRecordIfSuperseded(key string, replacement Record) error {
-	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
-		return nil
-	}
-	key = normalizeProvider(key)
-	if key == "" {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" || normalizeProvider(key) == "" {
 		return nil
 	}
 	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
@@ -315,19 +300,12 @@ func (f *FileStore) retireRecordIfSuperseded(key string, replacement Record) err
 		return err
 	}
 	defer unlock()
-
 	return f.retireRecordIfSupersededUnlocked(key, replacement)
 }
 
 func (f *FileStore) retireRecordIfSupersededUnlocked(key string, replacement Record) error {
-	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
-		return nil
-	}
 	key = normalizeProvider(key)
-	if key == "" {
-		return nil
-	}
-	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" || key == "" {
 		return nil
 	}
 	payload, err := f.loadLocked()
@@ -353,31 +331,124 @@ func (f *FileStore) retireRecordIfSupersededUnlocked(key string, replacement Rec
 }
 
 func (f *FileStore) Set(ctx context.Context, rec Record) error {
+	rec, err := f.prepareRecordWrite(rec)
+	if err != nil {
+		return err
+	}
+	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		applyRecordToPayload(payload, rec, false)
+		return nil
+	})
+}
+
+// setRecordUnlocked persists rec while the caller already holds f.lockExclusive(),
+// preserving any existing SupersedesKeyring marker and avoiding a lock-release
+// window during keyring-to-file fallback.
+func (f *FileStore) setRecordUnlocked(ctx context.Context, rec Record) (Record, error) {
+	if f.goos == osWindows {
+		return Record{}, ErrWindowsFileFallbackUnsupported
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return Record{}, err
+		}
+	}
+	rec, err := f.prepareRecordWrite(rec)
+	if err != nil {
+		return Record{}, err
+	}
+	payload, err := f.loadOrEmptyLocked()
+	if err != nil {
+		return Record{}, err
+	}
+	stored := applyRecordToPayload(&payload, rec, true)
+	if err := f.saveLocked(payload); err != nil {
+		return Record{}, err
+	}
+	return stored, nil
+}
+
+// UpdateExisting atomically reads the stored credential for provider, passes it
+// to update under the file lock, and persists the returned record without
+// changing the active provider.
+func (f *FileStore) UpdateExisting(ctx context.Context, provider string, update func(current Record) (Record, error)) (Record, error) {
+	return f.updateExistingWithMeta(ctx, provider, update, false)
+}
+
+func (f *FileStore) updateExistingWithMeta(
+	ctx context.Context,
+	provider string,
+	update func(current Record) (Record, error),
+	recordSupersedesKeyring bool,
+) (Record, error) {
+	key := normalizeProvider(provider)
+	if key == "" {
+		return Record{}, errors.New("provider cannot be empty")
+	}
+	if update == nil {
+		return Record{}, errors.New("update function cannot be nil")
+	}
+	var stored Record
+	err := f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		existing, ok := payload.Records[key]
+		if !ok {
+			return ErrNotFound
+		}
+		next, cbErr := update(existing)
+		if cbErr != nil {
+			return cbErr
+		}
+		now := f.now().UTC()
+		next.Provider = key
+		next.WrittenAt = now
+		if next.UpdatedAt.IsZero() {
+			next.UpdatedAt = now
+		}
+		next.WriteID = uuid.NewString()
+		next.SupersedesKeyring = existing.SupersedesKeyring || recordSupersedesKeyring
+		next.ObservedFileWriteID = ""
+		stored = applyRecordToPayload(payload, next, true)
+		return nil
+	})
+	if err != nil {
+		return Record{}, err
+	}
+	return stored, nil
+}
+
+func (f *FileStore) prepareRecordWrite(rec Record) (Record, error) {
 	key := normalizeProvider(rec.Provider)
 	if key == "" {
-		return errors.New("provider cannot be empty")
+		return Record{}, errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = f.now().UTC()
 	}
+	return rec, nil
+}
 
-	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
-		if payload.Records == nil {
-			payload.Records = make(map[string]Record)
-		}
-		if cur, ok := payload.Records[key]; ok && rec.WriteSeq <= cur.WriteSeq {
+func applyRecordToPayload(payload *fileCredentialsPayload, rec Record, preserveSupersedes bool) Record {
+	key := rec.Provider
+	if payload.Records == nil {
+		payload.Records = make(map[string]Record)
+	}
+	if cur, ok := payload.Records[key]; ok {
+		if rec.WriteSeq <= cur.WriteSeq {
 			rec.WriteSeq = cur.WriteSeq + 1
 		}
-		if tomb, ok := payload.Tombstones[key]; ok {
-			if rec.WriteSeq <= tomb.WriteSeq {
-				rec.WriteSeq = tomb.WriteSeq + 1
-			}
-			delete(payload.Tombstones, key)
+		if preserveSupersedes && cur.SupersedesKeyring {
+			rec.SupersedesKeyring = true
 		}
-		payload.Records[key] = rec
-		return nil
-	})
+	}
+	if tomb, ok := payload.Tombstones[key]; ok {
+		if rec.WriteSeq <= tomb.WriteSeq {
+			rec.WriteSeq = tomb.WriteSeq + 1
+		}
+		delete(payload.Tombstones, key)
+	}
+	payload.Records[key] = rec
+	return rec
 }
 
 func (f *FileStore) SetActiveRecord(ctx context.Context, rec Record) error {
@@ -484,9 +555,6 @@ func (f *FileStore) setActiveRecordWithMetaUnlocked(ctx context.Context, rec Rec
 	if f.goos == osWindows {
 		return ErrWindowsFileFallbackUnsupported
 	}
-	if strings.TrimSpace(f.path) == "" {
-		return errors.New("credentials file path cannot be empty")
-	}
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -523,29 +591,11 @@ func (f *FileStore) prepareActiveRecordWrite(rec Record, meta fileActiveMeta) (R
 }
 
 func applyActiveRecordToPayload(payload *fileCredentialsPayload, rec Record, meta fileActiveMeta) {
-	key := rec.Provider
-	if payload.Records == nil {
-		payload.Records = make(map[string]Record)
-	}
-	if cur, ok := payload.Records[key]; ok {
-		if rec.WriteSeq <= cur.WriteSeq {
-			rec.WriteSeq = cur.WriteSeq + 1
-		}
-		if cur.SupersedesKeyring {
-			rec.SupersedesKeyring = true
-		}
-	}
-	if tomb, ok := payload.Tombstones[key]; ok {
-		if rec.WriteSeq <= tomb.WriteSeq {
-			rec.WriteSeq = tomb.WriteSeq + 1
-		}
-		delete(payload.Tombstones, key)
-	}
+	applyRecordToPayload(payload, rec, true)
 	if meta.Seq <= payload.ActiveSeq {
 		meta.Seq = payload.ActiveSeq + 1
 	}
-	payload.Records[key] = rec
-	payload.ActiveProvider = key
+	payload.ActiveProvider = rec.Provider
 	payload.ActiveUpdatedAt = meta.UpdatedAt
 	payload.ActiveSeq = meta.Seq
 	payload.ActiveWriteID = meta.WriteID
@@ -853,9 +903,6 @@ func (f *FileStore) getActiveMetaHint() (uint64, string) {
 
 func (f *FileStore) getActiveMetaHintUnlocked() (uint64, string) {
 	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
-		return 0, ""
-	}
-	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
 		return 0, ""
 	}
 	meta, err := f.getActiveMetaFullUnlocked()

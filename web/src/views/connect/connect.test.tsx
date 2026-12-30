@@ -3639,7 +3639,9 @@ describe("ConnectView", () => {
     findButton(credRowFor("Ollama"), "Save")?.click();
     flush();
     expect(putPayloads).toHaveLength(3);
-    expect(container.textContent).toContain("Enter a non-empty model name for Ollama.");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Enter a non-empty model name for Ollama.",
+    );
 
     if (ollamaInput) {
       ollamaInput.value = "qwen2.5:7b";
@@ -3653,6 +3655,8 @@ describe("ConnectView", () => {
       expect(putPayloads[3]).toEqual({ provider: "ollama", model: "qwen2.5:7b" });
       expect(credRowFor("Ollama").textContent).toContain("Active");
       expect(credRowFor("Ollama").textContent).toContain("qwen2.5:7b");
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain("Enter a non-empty model name for Ollama.");
     });
   });
 
@@ -3924,6 +3928,223 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(findButton(credRow ?? container, "Save")?.disabled).toBe(false);
+    });
+  });
+
+  it("blocks pending disconnect confirmation while API-key verification is in flight", async () => {
+    let resolveSave!: (resp: Response) => void;
+    let deleteCalls = 0;
+
+    const statusWithOpenAI: AuthStatusResponse = {
+      ...sampleAuthStatus,
+      active_provider: "openai",
+      credentials: [
+        {
+          provider: "openai",
+          kind: "api_key",
+          has_secret: true,
+          model: "gpt-4.1-mini",
+        },
+      ],
+    };
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(jsonResponse(statusWithOpenAI));
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      if (url === "/api/auth/openai" && init?.method === "DELETE") {
+        deleteCalls += 1;
+        return Promise.resolve(jsonResponse({ provider: "openai", deleted: true }));
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    const credRow = container.querySelector<HTMLElement>(".connect-cred-row") ?? container;
+    findButton(credRow, "Disconnect")?.click();
+    flush();
+    const confirmBtn = findButton(credRow, "Confirm disconnect");
+    expect(confirmBtn).toBeDefined();
+    expect(confirmBtn?.disabled).toBe(false);
+
+    // Submit an API key while the disconnect confirmation is open.
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-live-in-flight-1234";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(container, "Save & verify key")?.click();
+    flush();
+
+    expect(findButton(credRow, "Confirm disconnect")?.disabled).toBe(true);
+    findButton(credRow, "Confirm disconnect")?.click();
+    flush();
+    expect(deleteCalls).toBe(0);
+
+    resolveSave(
+      jsonResponse({
+        credential: { provider: "openai", kind: "api_key", has_secret: true },
+        effective_backend: {
+          provider: "openai",
+          model: "gpt-5-mini",
+          configured: true,
+          precedence_source: "auth_store",
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Confirm disconnect")).toBeUndefined();
+      expect(deleteCalls).toBe(0);
+    });
+  });
+
+  it("refreshes auth status when an earlier mutation commits after a later mutation", async () => {
+    let resolveApiKey!: (resp: Response) => void;
+    let currentStatus: AuthStatusResponse = {
+      ...sampleAuthStatus,
+      active_provider: "openrouter",
+      credentials: [
+        {
+          provider: "openrouter",
+          kind: "oauth_pkce",
+          has_secret: true,
+          model: "openai/gpt-5-mini",
+        },
+      ],
+    };
+    let statusCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && (!init?.method || init.method === "GET")) {
+        statusCalls += 1;
+        return Promise.resolve(jsonResponse(currentStatus));
+      }
+      if (url === "/api/auth/local/discover") {
+        return Promise.resolve(
+          jsonResponse({
+            servers: [
+              {
+                kind: "ollama",
+                name: "Ollama",
+                base_url: "http://127.0.0.1:11434/v1",
+                models: ["llama3.2:latest"],
+                recommended_model: "llama3.2:latest",
+                reachable: true,
+              },
+            ],
+          }),
+        );
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveApiKey = resolve;
+        });
+      }
+      if (url === "/api/auth/local/select" && init?.method === "POST") {
+        currentStatus = {
+          ...currentStatus,
+          active_provider: "ollama",
+          credentials: [
+            ...currentStatus.credentials,
+            { provider: "ollama", kind: "local", has_secret: false, model: "llama3.2:latest" },
+          ],
+          effective_backend: {
+            provider: "ollama",
+            model: "llama3.2:latest",
+            configured: true,
+            precedence_source: "auth_store",
+          },
+        };
+        return Promise.resolve(
+          jsonResponse({
+            credential: {
+              provider: "ollama",
+              kind: "local",
+              has_secret: false,
+              model: "llama3.2:latest",
+            },
+            effective_backend: currentStatus.effective_backend,
+          }),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".connect-cred-row")).not.toBeNull();
+    });
+
+    // Discover Ollama so we can trigger selectLocal while API-key save is in flight.
+    findButton(container, "Discover local LLMs")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Use model")).toBeDefined();
+    });
+
+    // 1) Start API-key save (mutationSeq = 1).
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-late-commit-1234";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+    findButton(container, "Save & verify key")?.click();
+    flush();
+
+    // 2) While API-key verification waits, select Ollama (mutationSeq = 2) and let it commit & refresh first.
+    findButton(container, "Use model")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Ollama");
+      expect(container.textContent).toContain("llama3.2:latest");
+    });
+    const statusCallsBeforeLateCommit = statusCalls;
+
+    // 3) Server now commits the earlier API-key request last -> OpenAI is actually active on server.
+    currentStatus = {
+      ...currentStatus,
+      active_provider: "openai",
+      credentials: [
+        ...currentStatus.credentials,
+        { provider: "openai", kind: "api_key", has_secret: true, model: "gpt-5-mini" },
+      ],
+      effective_backend: {
+        provider: "openai",
+        model: "gpt-5-mini",
+        configured: true,
+        precedence_source: "auth_store",
+      },
+    };
+    resolveApiKey(
+      jsonResponse({
+        credential: { provider: "openai", kind: "api_key", has_secret: true, model: "gpt-5-mini" },
+        effective_backend: currentStatus.effective_backend,
+      }),
+    );
+
+    // Discarded mutationSeq still triggers a status refresh so UI converges to OpenAI.
+    await vi.waitFor(() => {
+      flush();
+      expect(statusCalls).toBeGreaterThan(statusCallsBeforeLateCommit);
+      const rows = Array.from(container.querySelectorAll<HTMLElement>(".connect-cred-row"));
+      const openaiRow = rows.find((r) => r.textContent?.includes("OpenAI"));
+      expect(openaiRow?.textContent).toContain("Active");
     });
   });
 });

@@ -1493,7 +1493,12 @@ export function ConnectView() {
 
   async function handleDisconnectAuth(provider: string) {
     const key = `cred:${provider}`;
-    if (disconnectBusy()[key] || authBusy()[provider]) {
+    if (
+      disconnectBusy()[key] ||
+      authBusy()[provider] ||
+      savingApiKey() ||
+      switchingProvider() !== null
+    ) {
       return;
     }
     const activeFlow = authFlows()[provider];
@@ -1627,7 +1632,7 @@ export function ConnectView() {
         base_url: server.base_url,
         model,
       });
-      if (disposed || mutationSeq < lastAppliedAuthMutationSeq) {
+      if (disposed) {
         return;
       }
       applyAuthMutationResult(mutationSeq, res.credential, res.effective_backend);
@@ -1659,6 +1664,11 @@ export function ConnectView() {
     shadowWarning?: string,
   ): boolean {
     if (mutationSeq < lastAppliedAuthMutationSeq) {
+      // Request order does not establish server commit order; skip the stale
+      // optimistic patch but refresh status so the UI converges on stored state.
+      if (!disposed) {
+        void refreshAuthStatus();
+      }
       return false;
     }
     lastAppliedAuthMutationSeq = mutationSeq;
@@ -2749,7 +2759,12 @@ export function ConnectView() {
                                   <button
                                     type="button"
                                     class="btn-danger"
-                                    disabled={Boolean(authBusy()[cred.provider]) || disconnecting()}
+                                    disabled={
+                                      Boolean(authBusy()[cred.provider]) ||
+                                      disconnecting() ||
+                                      savingApiKey() ||
+                                      switchingProvider() !== null
+                                    }
                                     onClick={() => void handleDisconnectAuth(cred.provider)}
                                   >
                                     Confirm disconnect

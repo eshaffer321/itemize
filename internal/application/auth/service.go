@@ -12,8 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/google/uuid"
@@ -75,10 +75,6 @@ func IsSupportedAIProvider(provider string) bool {
 	default:
 		return false
 	}
-}
-
-func hasControlChars(s string) bool {
-	return strings.ContainsFunc(s, unicode.IsControl)
 }
 
 // WrapCallbackWaitError wraps a provider-internal callback timeout with
@@ -255,14 +251,14 @@ func (s *Service) SaveAPIKey(
 	if !IsAPIKeyProvider(key) {
 		return credentials.RedactedStatus{}, fmt.Errorf("%w: %q", ErrUnsupportedAPIKeyProvider, strings.TrimSpace(provider))
 	}
-	if hasControlChars(apiKey) {
+	if httpsec.HasControlChars(apiKey) {
 		return credentials.RedactedStatus{}, fmt.Errorf("%w: api_key cannot contain control characters", ErrInvalidInput)
 	}
 	trimmedKey := strings.TrimSpace(apiKey)
 	if trimmedKey == "" {
 		return credentials.RedactedStatus{}, fmt.Errorf("%w: api_key is required", ErrInvalidInput)
 	}
-	if hasControlChars(model) {
+	if httpsec.HasControlChars(model) {
 		return credentials.RedactedStatus{}, fmt.Errorf("%w: model cannot contain control characters", ErrInvalidInput)
 	}
 	trimmedModel := strings.TrimSpace(model)
@@ -336,7 +332,7 @@ func (s *Service) SwitchActive(
 
 	var normalizedModel *string
 	if model != nil {
-		if hasControlChars(*model) {
+		if httpsec.HasControlChars(*model) {
 			return credentials.RedactedStatus{}, "", fmt.Errorf("%w: model cannot contain control characters", ErrInvalidInput)
 		}
 		trimmed := strings.TrimSpace(*model)

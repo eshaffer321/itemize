@@ -2198,6 +2198,8 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 	assert.Error(t, nilSnap.SetActiveRecord(ctx, credentials.Record{Provider: credentials.ProviderOpenAI}))
 	_, err := nilSnap.ActivateExisting(ctx, credentials.ProviderOpenAI, nil)
 	assert.Error(t, err)
+	_, err = nilSnap.UpdateExisting(ctx, credentials.ProviderOpenAI, func(cur credentials.Record) (credentials.Record, error) { return cur, nil })
+	assert.Error(t, err)
 	info, creds, active, err := nilSnap.StatusSnapshot(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, credentials.StoreInfo{}, info)
@@ -2222,6 +2224,13 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 	assert.Equal(t, credentials.ProviderOpenAI, activated.Provider)
 	assert.Equal(t, "gpt-4.1-mini", activated.Model)
 
+	updated, err := snap.UpdateExisting(ctx, credentials.ProviderOpenAI, func(cur credentials.Record) (credentials.Record, error) {
+		cur.APIKey = "sk-snap-updated"
+		return cur, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "sk-snap-updated", updated.APIKey)
+
 	info, creds, active, err = snap.StatusSnapshot(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, credentials.BackendKeyring, info.Backend)
@@ -2230,4 +2239,71 @@ func TestStoreSnapshot_SetActiveRecordAndStatusSnapshot(t *testing.T) {
 	assert.Equal(t, credentials.ProviderOpenAI, creds[0].Provider)
 	assert.Equal(t, "gpt-4.1-mini", creds[0].Model)
 	assert.True(t, creds[0].HasSecret)
+}
+
+func TestInspectRecordShadow_EmptyModelDefaultComparisonAndFormatting(t *testing.T) {
+	testenv.Isolate(t)
+
+	assert.Equal(t, categorizer.DefaultModel, DefaultModelForProvider(credentials.ProviderOpenAI))
+	assert.Empty(t, DefaultModelForProvider("unknown-provider"))
+	assert.Contains(t, RecordFixHint(credentials.ProviderOpenAI), OpenAIKeysURL)
+	assert.Empty(t, RecordFixHint("unknown-provider"))
+
+	store := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        filepath.Join(t.TempDir(), "shadow-empty-model.json"),
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+	saved := credentials.Record{
+		Provider: credentials.ProviderOpenAI,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-saved-default",
+		Model:    "",
+	}
+	require.NoError(t, store.SetActiveRecord(t.Context(), saved))
+
+	// Normal provider default with no env/config override must stay warning-free.
+	clean := InspectRecordShadow(&config.Config{}, store, saved, "", nil)
+	assert.False(t, clean.Shadowed)
+	assert.Empty(t, clean.Summary(saved, ""))
+	assert.Empty(t, clean.WarningMessage(saved, ""))
+
+	// Non-default OPENAI_MODEL overrides the default model even though saved.Model == "".
+	t.Setenv("OPENAI_MODEL", "custom-model")
+	shadowed := InspectRecordShadow(&config.Config{}, store, saved, "", nil)
+	assert.True(t, shadowed.Shadowed)
+	assert.Equal(t, []string{"OPENAI_MODEL"}, shadowed.EnvVars)
+	assert.Contains(t, shadowed.WarningMessage(saved, ""), "custom-model")
+	assert.Contains(t, shadowed.WarningMessage(saved, ""), "unset OPENAI_MODEL")
+
+	// Control characters in model names are terminal-safe quoted in both Summary and WarningMessage.
+	dirty := ShadowStatus{
+		Shadowed:          true,
+		EffectiveProvider: credentials.ProviderOpenAI,
+		EffectiveModel:    "bad\x1b[31mmodel",
+		EffectiveSource:   CredentialSourceEnv,
+		EnvVars:           []string{"OPENAI_MODEL"},
+	}
+	assert.Contains(t, dirty.Summary(saved, ""), `"bad\x1b[31mmodel"`)
+	assert.Contains(t, dirty.WarningMessage(saved, ""), `"bad\x1b[31mmodel"`)
+
+	// ResolveErr, model-less EffectiveProvider, and fallback default summary paths.
+	errShadow := ShadowStatus{
+		Shadowed:   true,
+		ResolveErr: errors.New("bad\nconfig"),
+		YAMLKeys:   []string{"categorizer.provider"},
+	}
+	assert.Contains(t, errShadow.WarningMessage(saved, ""), "Active configuration overrides saved openai (bad config)")
+	assert.Contains(t, errShadow.WarningMessage(saved, ""), "update or remove in config.yaml: categorizer.provider")
+
+	noModelShadow := ShadowStatus{
+		Shadowed:          true,
+		EffectiveProvider: credentials.ProviderAnthropic,
+		EffectiveSource:   CredentialSourceEnv,
+	}
+	assert.Equal(t, "Saved openai is currently shadowed by anthropic [source: env]", noModelShadow.Summary(saved, ""))
+
+	fallbackShadow := ShadowStatus{Shadowed: true}
+	assert.Equal(t, "Saved openai is currently shadowed by active configuration", fallbackShadow.Summary(saved, ""))
 }

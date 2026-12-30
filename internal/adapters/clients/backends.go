@@ -32,6 +32,11 @@ const (
 	AnthropicKeysURL = "https://platform.claude.com/settings/keys"
 	OpenAIKeysURL    = "https://platform.openai.com/api-keys"
 	GeminiKeysURL    = "https://aistudio.google.com/apikey"
+
+	openAIRecordFixHint     = "verify your OpenAI API key at " + OpenAIKeysURL
+	anthropicRecordFixHint  = "verify your Anthropic API key at " + AnthropicKeysURL
+	openRouterRecordFixHint = "verify your OpenRouter key or run 'itemize auth login openrouter'"
+	geminiRecordFixHint     = "verify your Google AI Studio API key at " + GeminiKeysURL
 )
 
 var (
@@ -67,6 +72,8 @@ type BackendResolution struct {
 type BackendSpec struct {
 	Name                  string
 	AutoDetect            bool
+	DefaultModel          string
+	RecordFixHint         string
 	APIKeyEnvVars         []string
 	ModelEnvVar           string
 	APIKeyYAMLKey         string
@@ -87,6 +94,8 @@ var backendSpecs = []BackendSpec{
 	{
 		Name:          providerOpenAI,
 		AutoDetect:    true,
+		DefaultModel:  categorizer.DefaultModel,
+		RecordFixHint: openAIRecordFixHint,
 		APIKeyEnvVars: openAIKeyEnvVars,
 		ModelEnvVar:   "OPENAI_MODEL",
 		APIKeyYAMLKey: "openai.api_key",
@@ -114,6 +123,8 @@ var backendSpecs = []BackendSpec{
 	{
 		Name:          providerAnthropic,
 		AutoDetect:    true,
+		DefaultModel:  defaultAnthropicModel,
+		RecordFixHint: anthropicRecordFixHint,
 		APIKeyEnvVars: anthropicKeyEnvVars,
 		ModelEnvVar:   "ANTHROPIC_MODEL",
 		APIKeyYAMLKey: "anthropic.api_key",
@@ -136,6 +147,7 @@ var backendSpecs = []BackendSpec{
 	{
 		Name:         providerChatGPT,
 		AutoDetect:   true,
+		DefaultModel: categorizer.DefaultModel,
 		ModelEnvVar:  "CHATGPT_MODEL",
 		ModelYAMLKey: "chatgpt.model",
 		CfgModel:     func(cfg *config.Config) string { return cfg.ChatGPT.Model },
@@ -154,6 +166,8 @@ var backendSpecs = []BackendSpec{
 	{
 		Name:          providerOpenRouter,
 		AutoDetect:    true,
+		DefaultModel:  openrouterclient.DefaultModel,
+		RecordFixHint: openRouterRecordFixHint,
 		APIKeyEnvVars: openRouterKeyEnvVars,
 		ModelEnvVar:   "OPENROUTER_MODEL",
 		APIKeyYAMLKey: "openrouter.api_key",
@@ -176,6 +190,8 @@ var backendSpecs = []BackendSpec{
 	{
 		Name:          providerGemini,
 		AutoDetect:    true,
+		DefaultModel:  defaultGeminiModel,
+		RecordFixHint: geminiRecordFixHint,
 		APIKeyEnvVars: geminiKeyEnvVars,
 		ModelEnvVar:   "GEMINI_MODEL",
 		APIKeyYAMLKey: "gemini.api_key",
@@ -206,8 +222,9 @@ var backendSpecs = []BackendSpec{
 		FixHint: openAIFixHint,
 	},
 	{
-		Name:       providerClaudeCLI,
-		AutoDetect: false,
+		Name:         providerClaudeCLI,
+		AutoDetect:   false,
+		DefaultModel: defaultClaudeCLIModel,
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -227,8 +244,9 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerAgyCLI,
-		AutoDetect: false,
+		Name:         providerAgyCLI,
+		AutoDetect:   false,
+		DefaultModel: defaultAgyCLIModel,
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -386,6 +404,13 @@ func (s *storeSnapshot) ActivateExisting(ctx context.Context, provider string, m
 	return s.inner.ActivateExisting(ctx, provider, model)
 }
 
+func (s *storeSnapshot) UpdateExisting(ctx context.Context, provider string, update func(current credentials.Record) (credentials.Record, error)) (credentials.Record, error) {
+	if s == nil || s.inner == nil {
+		return credentials.Record{}, errors.New("credential store unavailable")
+	}
+	return s.inner.UpdateExisting(ctx, provider, update)
+}
+
 func (s *storeSnapshot) StatusSnapshot(ctx context.Context) (credentials.StoreInfo, []credentials.RedactedStatus, string, error) {
 	if s == nil || s.inner == nil {
 		return credentials.StoreInfo{}, nil, "", nil
@@ -497,7 +522,7 @@ func newOpenAIBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (Di
 	}
 	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
 	return newChatDiagnosticBackend(providerOpenAI, modelOrDefault(model, categorizer.DefaultModel), raw, logger, apiKey != ""),
-		"verify your OpenAI API key at " + OpenAIKeysURL, nil
+		openAIRecordFixHint, nil
 }
 
 func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -570,7 +595,7 @@ func newAnthropicBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) 
 	}
 	raw := anthropicclient.NewClientWithBaseURL(apiKey, baseURLRaw)
 	return newChatDiagnosticBackend(providerAnthropic, modelOrDefault(model, defaultAnthropicModel), raw, logger, true),
-		"verify your Anthropic API key at " + AnthropicKeysURL, nil
+		anthropicRecordFixHint, nil
 }
 
 func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -663,7 +688,7 @@ func newOpenRouterBackend(apiKey, baseURLRaw, model string, logger *slog.Logger)
 		Logger:  logger,
 	})
 	return newChatDiagnosticBackend(providerOpenRouter, resolvedModel, raw, logger, true),
-		"verify your OpenRouter key or run 'itemize auth login openrouter'", nil
+		openRouterRecordFixHint, nil
 }
 
 func buildOpenRouterBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -738,7 +763,7 @@ func newGeminiBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (Di
 		WithTimeout(geminiChatTimeout).
 		WithProvider("Gemini")
 	return newChatDiagnosticBackend(providerGemini, modelOrDefault(model, defaultGeminiModel), raw, logger, true),
-		"verify your Google AI Studio API key at " + GeminiKeysURL, nil
+		geminiRecordFixHint, nil
 }
 
 func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -1124,6 +1149,9 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		return BackendResolution{}, fmt.Errorf("unsupported credential provider %q for direct validation", strings.TrimSpace(rec.Provider))
 	}
 	b, fixHint, err := spec.BuildFromRecord(rec, logger)
+	if strings.TrimSpace(fixHint) == "" {
+		fixHint = spec.RecordFixHint
+	}
 	if err != nil {
 		return BackendResolution{FixHint: fixHint}, err
 	}
@@ -1133,6 +1161,26 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		FixHint:       fixHint,
 		Source:        CredentialSourceAuthStore,
 	}, nil
+}
+
+// DefaultModelForProvider returns the default model configured for provider in
+// backendSpecs, or "" when provider requires an explicit model (e.g. local LLMs).
+func DefaultModelForProvider(provider string) string {
+	spec, ok := findBackendSpec(backendSpecs, strings.ToLower(strings.TrimSpace(provider)))
+	if !ok {
+		return ""
+	}
+	return spec.DefaultModel
+}
+
+// RecordFixHint returns the canonical direct-validation troubleshooting hint
+// configured for provider in backendSpecs.
+func RecordFixHint(provider string) string {
+	spec, ok := findBackendSpec(backendSpecs, strings.ToLower(strings.TrimSpace(provider)))
+	if !ok {
+		return ""
+	}
+	return spec.RecordFixHint
 }
 
 // BackendNames returns every valid CATEGORIZER_PROVIDER value in priority order.
@@ -1550,7 +1598,7 @@ func InspectRecordShadow(
 		lookupEnv = os.LookupEnv
 	}
 	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-	trimmedExpectedModel := strings.TrimSpace(expectedModel)
+	trimmedExpectedModel := resolveExpectedShadowModel(saved, expectedModel)
 
 	res, rErr := ResolveBackendWithStore(cfg, store, nil)
 	var out ShadowStatus
@@ -1592,6 +1640,65 @@ func InspectRecordShadow(
 	return out
 }
 
+func resolveExpectedShadowModel(saved credentials.Record, expectedModel string) string {
+	if trimmed := strings.TrimSpace(expectedModel); trimmed != "" {
+		return trimmed
+	}
+	if trimmed := strings.TrimSpace(saved.Model); trimmed != "" {
+		return trimmed
+	}
+	return DefaultModelForProvider(saved.Provider)
+}
+
+// Summary formats the primary human-readable shadow description for saved,
+// sanitizing error text, endpoints, and model identifiers consistently across
+// CLI and HTTP API surfaces. Returns "" when s.Shadowed is false.
+func (s ShadowStatus) Summary(saved credentials.Record, expectedModel string) string {
+	if !s.Shadowed {
+		return ""
+	}
+	trimmedExpected := resolveExpectedShadowModel(saved, expectedModel)
+	switch {
+	case s.ResolveErr != nil:
+		return fmt.Sprintf("Active configuration overrides saved %s (%s)",
+			saved.Provider, strings.TrimSpace(httpsec.SanitizeControlChars(httpsec.SanitizeDiagnosticText(s.ResolveErr.Error()))))
+	case s.EffectiveProvider != "":
+		isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
+		if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" &&
+			s.EffectiveProvider == saved.Provider &&
+			strings.TrimSpace(s.EffectiveModel) == trimmedExpected {
+			return fmt.Sprintf("Saved %s endpoint (%s) is shadowed by %s [source: %s]",
+				saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), httpsec.FormatEndpoint(s.EffectiveEndpoint), s.EffectiveSource)
+		}
+		if s.EffectiveModel != "" {
+			return fmt.Sprintf("Saved %s is currently shadowed by %s (%s) [source: %s]",
+				saved.Provider, s.EffectiveProvider, httpsec.FormatTerminalSafe(s.EffectiveModel), s.EffectiveSource)
+		}
+		return fmt.Sprintf("Saved %s is currently shadowed by %s [source: %s]",
+			saved.Provider, s.EffectiveProvider, s.EffectiveSource)
+	default:
+		return fmt.Sprintf("Saved %s is currently shadowed by active configuration", saved.Provider)
+	}
+}
+
+// WarningMessage formats a single-line shadow warning including remediation
+// hints (unset env vars / update config.yaml), suitable for HTTP API responses.
+func (s ShadowStatus) WarningMessage(saved credentials.Record, expectedModel string) string {
+	summary := s.Summary(saved, expectedModel)
+	if summary == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(summary)
+	if len(s.EnvVars) > 0 {
+		fmt.Fprintf(&b, "; unset %s", strings.Join(s.EnvVars, " "))
+	}
+	if len(s.YAMLKeys) > 0 {
+		fmt.Fprintf(&b, "; update or remove in config.yaml: %s", strings.Join(s.YAMLKeys, ", "))
+	}
+	return b.String()
+}
+
 func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expectedModel string, lookupEnv func(string) (string, bool)) (envVars, yamlKeys []string) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
@@ -1624,10 +1731,7 @@ func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expect
 	}
 
 	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-	targetModel := strings.TrimSpace(expectedModel)
-	if targetModel == "" {
-		targetModel = strings.TrimSpace(saved.Model)
-	}
+	targetModel := resolveExpectedShadowModel(saved, expectedModel)
 
 	explicitProvider := ""
 	if v, ok := envVal("CATEGORIZER_PROVIDER"); ok {

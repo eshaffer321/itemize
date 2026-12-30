@@ -4,18 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
-	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -493,11 +490,18 @@ func (h *AuthHandler) SaveAPIKey(w http.ResponseWriter, r *http.Request) {
 
 	if validateErr != nil {
 		msg := sanitizeAuthErrorWithSecret(validateErr, trimmedKey)
-		if isUpstreamConnectivityError(validateErr) {
+		if llmretry.IsRetryable(validateErr) {
 			h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(fmt.Sprintf("could not reach %s to verify API key: %s", provider, msg)))
 			return
 		}
-		hint := validationFixHint(provider, validateErr)
+		var hint string
+		var recErr *recordValidationError
+		if errors.As(validateErr, &recErr) {
+			hint = sanitizeAuthErrorString(recErr.fixHint)
+		}
+		if hint == "" {
+			hint = sanitizeAuthErrorString(clients.RecordFixHint(provider))
+		}
 		if hint != "" && !strings.Contains(msg, hint) {
 			msg = fmt.Sprintf("%s (%s)", msg, hint)
 		}
@@ -620,76 +624,9 @@ func defaultValidateRecord(logger *slog.Logger) func(ctx context.Context, rec cr
 	}
 }
 
-func isUpstreamConnectivityError(err error) bool {
-	var apiErr *llmerr.APIError
-	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == http.StatusTooManyRequests
-	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return true
-	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return true
-	}
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
-}
-
-func validationFixHint(provider string, err error) string {
-	var recErr *recordValidationError
-	if errors.As(err, &recErr) && strings.TrimSpace(recErr.fixHint) != "" {
-		return sanitizeAuthErrorString(recErr.fixHint)
-	}
-	switch provider {
-	case credentials.ProviderOpenAI:
-		return "verify your OpenAI API key at " + clients.OpenAIKeysURL
-	case credentials.ProviderAnthropic:
-		return "verify your Anthropic API key at " + clients.AnthropicKeysURL
-	case credentials.ProviderGemini:
-		return "verify your Google AI Studio API key at " + clients.GeminiKeysURL
-	case credentials.ProviderOpenRouter:
-		return "verify your OpenRouter key or run 'itemize auth login openrouter'"
-	default:
-		return ""
-	}
-}
-
 func (h *AuthHandler) buildShadowWarning(saved credentials.Record, expectedModel string) string {
 	shadow := clients.InspectRecordShadow(h.appConfig, h.authService.Store(), saved, expectedModel, nil)
-	if !shadow.Shadowed {
-		return ""
-	}
-
-	var b strings.Builder
-	switch {
-	case shadow.ResolveErr != nil:
-		fmt.Fprintf(&b, "Active configuration overrides saved %s (%s)", saved.Provider, sanitizeAuthError(shadow.ResolveErr))
-	case shadow.EffectiveProvider != "":
-		isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-		if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" &&
-			shadow.EffectiveProvider == saved.Provider &&
-			strings.TrimSpace(shadow.EffectiveModel) == strings.TrimSpace(expectedModel) {
-			fmt.Fprintf(&b, "Saved %s endpoint (%s) is shadowed by %s [source: %s]",
-				saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), httpsec.FormatEndpoint(shadow.EffectiveEndpoint), shadow.EffectiveSource)
-		} else if shadow.EffectiveModel != "" {
-			fmt.Fprintf(&b, "Saved %s is currently shadowed by %s (%s) [source: %s]",
-				saved.Provider, shadow.EffectiveProvider, shadow.EffectiveModel, shadow.EffectiveSource)
-		} else {
-			fmt.Fprintf(&b, "Saved %s is currently shadowed by %s [source: %s]",
-				saved.Provider, shadow.EffectiveProvider, shadow.EffectiveSource)
-		}
-	default:
-		fmt.Fprintf(&b, "Saved %s is currently shadowed by active configuration", saved.Provider)
-	}
-
-	if len(shadow.EnvVars) > 0 {
-		fmt.Fprintf(&b, "; unset %s", strings.Join(shadow.EnvVars, " "))
-	}
-	if len(shadow.YAMLKeys) > 0 {
-		fmt.Fprintf(&b, "; update or remove in config.yaml: %s", strings.Join(shadow.YAMLKeys, ", "))
-	}
-	return sanitizeAuthErrorString(b.String())
+	return sanitizeAuthErrorString(shadow.WarningMessage(saved, expectedModel))
 }
 
 func mapFlowStatus(state string) string {

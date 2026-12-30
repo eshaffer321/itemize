@@ -570,21 +570,32 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 		return "", "", fmt.Errorf("read ChatGPT credentials: %w", err)
 	}
 
-	// Retry persisting any rotated token that previously failed store.Set
-	// instead of exchanging the already-consumed refresh token again.
+	// Retry persisting any rotated token that previously failed persistence
+	// instead of exchanging the already-consumed refresh token again. The
+	// token-identity check, latest-model merge, and write execute atomically
+	// under the credential store lock so concurrent ActivateExisting edits
+	// cannot be overwritten.
 	if c.refresh.pendingRefresh != nil {
-		genMatches := siwcRecordGen(latest) == c.refresh.pendingFromGen
-		metadataOnlyChange := !genMatches && siwcSameTokenIdentity(latest, c.refresh.pendingOrigin)
-		if !genMatches && !metadataOnlyChange {
-			c.refresh.pendingRefresh = nil
-			c.refresh.pendingOrigin = nil
-			c.refresh.pendingFromGen = ""
-		} else {
-			saved := *c.refresh.pendingRefresh
-			if metadataOnlyChange {
-				saved.Model = latest.Model
+		var origin credentials.Record
+		if c.refresh.pendingOrigin != nil {
+			origin = *c.refresh.pendingOrigin
+		}
+		saved, setErr := c.persistRefreshedRecord(ctx, origin, *c.refresh.pendingRefresh, c.refresh.pendingFromGen)
+		switch {
+		case errors.Is(setErr, credentials.ErrNotFound):
+			c.clearPendingRefreshLocked()
+			return "", "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
+		case errors.Is(setErr, errSIWCTokenIdentityChanged):
+			c.clearPendingRefreshLocked()
+			reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT)
+			if getErr != nil {
+				if errors.Is(getErr, credentials.ErrNotFound) {
+					return "", "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
+				}
+				return "", "", fmt.Errorf("read ChatGPT credentials: %w", getErr)
 			}
-			setErr := c.store.Set(ctx, saved)
+			latest = reloaded
+		default:
 			isCleanup := credentials.IsFallbackCleanupError(setErr)
 			if setErr != nil && !isCleanup {
 				return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", setErr)
@@ -592,16 +603,14 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			if isCleanup && c.logger != nil {
 				c.logger.Warn("persisted refreshed ChatGPT credentials with fallback cleanup warning", "error", setErr)
 			}
-			c.refresh.pendingRefresh = nil
-			c.refresh.pendingOrigin = nil
-			c.refresh.pendingFromGen = ""
+			c.clearPendingRefreshLocked()
 			reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT)
 			if getErr != nil || reloaded == nil {
 				if errors.Is(getErr, credentials.ErrNotFound) {
 					return "", "", errors.New("ChatGPT credentials not found after persisting refresh; run 'itemize auth login chatgpt'")
 				}
 				if isCleanup {
-					// saved holds pre-Set WriteID/WriteSeq, so only return it if immediately usable;
+					// saved holds the committed record; only return it if immediately usable;
 					// never fall through to postSIWCTokenRequest with a stale baseGen.
 					now = c.now().UTC()
 					savedTok := strings.TrimSpace(saved.AccessToken)
@@ -682,32 +691,22 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 		return "", "", fmt.Errorf("ChatGPT refreshed token lacks %s scope; run 'itemize auth login chatgpt'", siwcScopeDirect)
 	}
 
-	// Guard against overwriting a concurrent logout or re-login that happened
-	// while the token HTTP request was in flight.
-	current, checkErr := c.store.Get(ctx, credentials.ProviderChatGPT)
-	if checkErr != nil {
-		if errors.Is(checkErr, credentials.ErrNotFound) {
+	// Atomically verify token identity, merge any concurrent metadata-only
+	// Model update (e.g. from ActivateExisting), and persist rotated tokens
+	// under the credential store lock so neither concurrent logout/re-login
+	// nor concurrent model switches can be overwritten.
+	persisted, err := c.persistRefreshedRecord(ctx, *latest, updated, baseGen)
+	if err != nil {
+		switch {
+		case errors.Is(err, credentials.ErrNotFound):
 			return "", "", errors.New("ChatGPT session was removed during token refresh; run 'itemize auth login chatgpt'")
-		}
-		copyRec := updated
-		originCopy := *latest
-		c.refresh.pendingRefresh = &copyRec
-		c.refresh.pendingOrigin = &originCopy
-		c.refresh.pendingFromGen = baseGen
-		return "", "", fmt.Errorf("verify ChatGPT credentials before saving refresh: %w", checkErr)
-	}
-	if siwcRecordGen(current) != baseGen {
-		// If only non-token metadata (such as Model via ActivateExisting)
-		// changed while our refresh request was in flight, preserve the updated
-		// model and still persist the rotated single-use refresh token.
-		if !siwcSameTokenIdentity(current, latest) {
-			return "", "", errors.New("ChatGPT credentials changed during token refresh; please retry")
-		}
-		updated.Model = current.Model
-	}
-
-	if err := c.store.Set(ctx, updated); err != nil {
-		if !credentials.IsFallbackCleanupError(err) {
+		case errors.Is(err, errSIWCTokenIdentityChanged):
+			return "", "", err
+		case credentials.IsFallbackCleanupError(err):
+			if c.logger != nil {
+				c.logger.Warn("persisted refreshed ChatGPT credentials with fallback cleanup warning", "error", err)
+			}
+		default:
 			copyRec := updated
 			originCopy := *latest
 			c.refresh.pendingRefresh = &copyRec
@@ -715,15 +714,34 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			c.refresh.pendingFromGen = baseGen
 			return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", err)
 		}
-		if c.logger != nil {
-			c.logger.Warn("persisted refreshed ChatGPT credentials with fallback cleanup warning", "error", err)
-		}
 	}
 	if c.logger != nil {
-		c.logger.Debug("refreshed ChatGPT SIWC access token", "expires_at", updated.ExpiresAt)
+		c.logger.Debug("refreshed ChatGPT SIWC access token", "expires_at", persisted.ExpiresAt)
 	}
 
-	return updated.AccessToken, strings.TrimSpace(updated.Model), nil
+	return persisted.AccessToken, strings.TrimSpace(persisted.Model), nil
+}
+
+var errSIWCTokenIdentityChanged = errors.New("ChatGPT credentials changed during token refresh; please retry")
+
+func (c *SIWCClient) clearPendingRefreshLocked() {
+	c.refresh.pendingRefresh = nil
+	c.refresh.pendingOrigin = nil
+	c.refresh.pendingFromGen = ""
+}
+
+func (c *SIWCClient) persistRefreshedRecord(ctx context.Context, origin, rotated credentials.Record, baseGen string) (credentials.Record, error) {
+	return c.store.UpdateExisting(ctx, credentials.ProviderChatGPT, func(current credentials.Record) (credentials.Record, error) {
+		genMatches := baseGen != "" && siwcRecordGen(&current) == baseGen
+		if !genMatches && !siwcSameTokenIdentity(&current, &origin) {
+			return credentials.Record{}, errSIWCTokenIdentityChanged
+		}
+		merged := rotated
+		merged.Provider = credentials.ProviderChatGPT
+		merged.Kind = credentials.KindOAuthPKCE
+		merged.Model = current.Model
+		return merged, nil
+	})
 }
 
 func siwcSameTokenIdentity(a, b *credentials.Record) bool {
