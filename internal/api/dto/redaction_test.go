@@ -36,6 +36,7 @@ var (
 // TestResponseDTOsNeverExposeSecrets verifies via AST parsing that this list
 // stays complete whenever new *Response structs are added.
 var allResponseDTOs = map[string]reflect.Type{
+	"AcceptRuleResponse":            reflect.TypeOf(AcceptRuleResponse{}),
 	"ActiveSyncsResponse":           reflect.TypeOf(ActiveSyncsResponse{}),
 	"AllSyncsResponse":              reflect.TypeOf(AllSyncsResponse{}),
 	"ApplySyncProposalResponse":     reflect.TypeOf(ApplySyncProposalResponse{}),
@@ -95,6 +96,9 @@ var allResponseDTOs = map[string]reflect.Type{
 	"ProviderStatsResponse":         reflect.TypeOf(ProviderStatsResponse{}),
 	"ProviderTargetResponse":        reflect.TypeOf(ProviderTargetResponse{}),
 	"ProvidersResponse":             reflect.TypeOf(ProvidersResponse{}),
+	"RuleItemResponse":              reflect.TypeOf(RuleItemResponse{}),
+	"RulesCountResponse":            reflect.TypeOf(RulesCountResponse{}),
+	"RulesListResponse":             reflect.TypeOf(RulesListResponse{}),
 	"SaveAPIKeyResponse":            reflect.TypeOf(SaveAPIKeyResponse{}),
 	"SelectLocalResponse":           reflect.TypeOf(SelectLocalResponse{}),
 	"SetActiveAuthResponse":         reflect.TypeOf(SetActiveAuthResponse{}),

@@ -621,6 +621,7 @@ func TestServer_LiveAndPrivilegedRoutesRequireSameSiteAdmission(t *testing.T) {
 		"/api/auth/status",
 		"/api/auth/local/discover",
 		"/api/connect/targets",
+		"/api/rules",
 	}
 
 	for _, path := range guardedRoutes {

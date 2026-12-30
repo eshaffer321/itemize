@@ -20,14 +20,18 @@ import (
 // and deterministic rule suggestion endpoints.
 type CacheHandler struct {
 	*Base
-	cfg *config.Config
+	cfg          *config.Config
+	effectiveCfg func() *config.Config
 }
 
 // NewCacheHandler creates a cache handler backed by repo and optional app config.
-func NewCacheHandler(repo storage.Repository, cfg *config.Config) *CacheHandler {
+// When effectiveCfg is non-nil and returns a non-nil *config.Config, it is used
+// in place of static cfg so rule suggestions reflect live /api/rules updates.
+func NewCacheHandler(repo storage.Repository, cfg *config.Config, effectiveCfg func() *config.Config) *CacheHandler {
 	return &CacheHandler{
-		Base: NewBase(repo),
-		cfg:  cfg,
+		Base:         NewBase(repo),
+		cfg:          cfg,
+		effectiveCfg: effectiveCfg,
 	}
 }
 
@@ -66,7 +70,7 @@ func (h *CacheHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	query := strings.TrimSpace(q.Get("q"))
-	threshold := appcache.ResolveReviewThreshold(h.cfg)
+	threshold := appcache.ResolveReviewThreshold(resolveEffectiveConfig(h.cfg, h.effectiveCfg))
 	rows, err := h.repo.ListCachedCategoriesFiltered(storage.CategoryCacheFilter{
 		Query:           query,
 		Source:          source,
@@ -120,7 +124,7 @@ func (h *CacheHandler) Upsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	threshold := appcache.ResolveReviewThreshold(h.cfg)
+	threshold := appcache.ResolveReviewThreshold(resolveEffectiveConfig(h.cfg, h.effectiveCfg))
 	h.WriteJSON(w, http.StatusOK, dto.CacheUpsertResponse{
 		Entry: toCacheEntryResponse(*entry, threshold),
 	})
@@ -263,8 +267,8 @@ func (h *CacheHandler) SuggestRules(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var existingRules []config.CategorizationRule
-	if h.cfg != nil {
-		existingRules = h.cfg.Categorizer.Rules
+	if cfg := resolveEffectiveConfig(h.cfg, h.effectiveCfg); cfg != nil {
+		existingRules = cfg.Categorizer.Rules
 	}
 	suggestions, err := appcache.SuggestRules(h.repo, appcache.SuggestRulesOptions{
 		MinHits:       minHits,

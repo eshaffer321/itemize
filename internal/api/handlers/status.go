@@ -23,12 +23,15 @@ type StatusHandler struct {
 	monarchProvider MonarchProvider
 	syncAvailable   bool
 	syncLazy        bool
+	effectiveCfg    func() *config.Config
 }
 
 // NewStatusHandler creates a status handler backed by offline SQLite queries
 // and offline subsystem readiness probes. When syncLazy is true (per-job client
 // resolution), sync_available requires Monarch and LLM credentials plus valid
-// categorizer review-threshold and rule configuration.
+// categorizer review-threshold and rule configuration. When effectiveCfg is
+// non-nil and returns a non-nil *config.Config, it is used in place of static
+// cfg so rule and owner changes take effect immediately.
 func NewStatusHandler(
 	repo storage.Repository,
 	cfg *config.Config,
@@ -36,6 +39,7 @@ func NewStatusHandler(
 	monarchProvider MonarchProvider,
 	syncAvailable bool,
 	syncLazy bool,
+	effectiveCfg func() *config.Config,
 ) *StatusHandler {
 	return &StatusHandler{
 		Base:            NewBase(repo),
@@ -44,6 +48,7 @@ func NewStatusHandler(
 		monarchProvider: monarchProvider,
 		syncAvailable:   syncAvailable,
 		syncLazy:        syncLazy,
+		effectiveCfg:    effectiveCfg,
 	}
 }
 
@@ -108,8 +113,8 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *StatusHandler) effectiveConfig() *config.Config {
-	if h.cfg != nil {
-		return h.cfg
+	if cfg := resolveEffectiveConfig(h.cfg, h.effectiveCfg); cfg != nil {
+		return cfg
 	}
 	return &config.Config{}
 }

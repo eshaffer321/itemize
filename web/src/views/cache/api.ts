@@ -1,5 +1,7 @@
 import { deleteJSON, getJSON, postJSON, putJSON } from "../../api";
 import type {
+  AcceptRuleRequest,
+  AcceptRuleResponse,
   CacheClearResponse,
   CacheDeleteResponse,
   CacheListResponse,
@@ -9,6 +11,7 @@ import type {
   CategoryListResponse,
   LearnRequest,
   LearnResponse,
+  RulesListResponse,
 } from "../../types.generated";
 
 export interface CacheListParams {
@@ -94,4 +97,15 @@ export function runLearn(
   opts?: { signal?: AbortSignal },
 ): Promise<LearnResponse> {
   return postJSON<LearnResponse>("/api/learn", req, opts);
+}
+
+export function listRules(signal?: AbortSignal): Promise<RulesListResponse> {
+  return getJSON<RulesListResponse>("/api/rules", signal ? { signal } : undefined);
+}
+
+export function acceptRule(
+  req: AcceptRuleRequest,
+  opts?: { signal?: AbortSignal },
+): Promise<AcceptRuleResponse> {
+  return postJSON<AcceptRuleResponse>("/api/rules", req, opts);
 }

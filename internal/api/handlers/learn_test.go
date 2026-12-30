@@ -120,13 +120,13 @@ func TestLearnHandler_Run(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
 
 	t.Run("enforces 503, 415, 413, and 400 request/parameter validation", func(t *testing.T) {
-		hNil := NewLearnHandler(nil, nil, nil, nil)
+		hNil := NewLearnHandler(nil, nil, nil, nil, nil)
 		recNil := httptest.NewRecorder()
 		hNil.Run(recNil, httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`)))
 		assert.Equal(t, http.StatusServiceUnavailable, recNil.Code)
 
 		repo := storage.NewMockRepository()
-		h := NewLearnHandler(repo, nil, nil, nil)
+		h := NewLearnHandler(repo, nil, nil, nil, nil)
 
 		// Missing Content-Type -> 415
 		rec415 := httptest.NewRecorder()
@@ -165,7 +165,7 @@ func TestLearnHandler_Run(t *testing.T) {
 			{"nil client", func() (*monarch.Client, error) { return nil, nil }, "Monarch is not configured"},
 			{"generic provider error", func() (*monarch.Client, error) { return nil, errors.New("keyring unavailable") }, "Monarch client is unavailable"},
 		} {
-			hProv := NewLearnHandler(repo, nil, tc.provider, slog.New(slog.DiscardHandler))
+			hProv := NewLearnHandler(repo, nil, tc.provider, slog.New(slog.DiscardHandler), nil)
 			req503 := httptest.NewRequest(http.MethodPost, "/api/learn", nil)
 			req503.Header.Set("Content-Type", "application/json")
 			rec503 := httptest.NewRecorder()
@@ -244,7 +244,7 @@ func TestLearnHandler_Run(t *testing.T) {
 				},
 			},
 		}
-		h := NewLearnHandler(repo, cfg, func() (*monarch.Client, error) { return mClient, nil }, slog.New(slog.DiscardHandler))
+		h := NewLearnHandler(repo, cfg, func() (*monarch.Client, error) { return mClient, nil }, slog.New(slog.DiscardHandler), nil)
 		h.now = func() time.Time { return now }
 
 		// 1. Dry-run preview with mixed-case provider -> normalizes provider, writes nothing, extends write deadline to 65s.
@@ -335,7 +335,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hBadRules := NewLearnHandler(repo, badCfg, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: &stubLearnTxService{}}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		reqBad := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqBad.Header.Set("Content-Type", "application/json")
 		recBad := httptest.NewRecorder()
@@ -346,7 +346,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		authClient := newTestMonarchClient(t, func(*http.Request) (*http.Response, error) {
 			return jsonResponse(http.StatusUnauthorized, map[string]any{"detail": "not authenticated"}), nil
 		})
-		hAuth := NewLearnHandler(repo, nil, func() (*monarch.Client, error) { return authClient, nil }, slog.New(slog.DiscardHandler))
+		hAuth := NewLearnHandler(repo, nil, func() (*monarch.Client, error) { return authClient, nil }, slog.New(slog.DiscardHandler), nil)
 		hAuth.now = func() time.Time { return now }
 		reqAuth := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqAuth.Header.Set("Content-Type", "application/json")
@@ -361,7 +361,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		errClient := newTestMonarchClient(t, func(*http.Request) (*http.Response, error) {
 			return nil, errors.New("dial failure session_id=secret999")
 		})
-		hGW := NewLearnHandler(repo, nil, func() (*monarch.Client, error) { return errClient, nil }, slog.New(slog.DiscardHandler))
+		hGW := NewLearnHandler(repo, nil, func() (*monarch.Client, error) { return errClient, nil }, slog.New(slog.DiscardHandler), nil)
 		hGW.now = func() time.Time { return now }
 		reqGW := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqGW.Header.Set("Content-Type", "application/json")
@@ -377,7 +377,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		failList := &failingLearnRepo{MockRepository: repo, listErr: errors.New("sqlite locked")}
 		hListErr := NewLearnHandler(failList, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: &stubLearnTxService{}}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		reqList := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqList.Header.Set("Content-Type", "application/json")
 		recList := httptest.NewRecorder()
@@ -392,7 +392,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hUpsertErr := NewLearnHandler(failUpsert, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: txSvc}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		hUpsertErr.now = func() time.Time { return now }
 		reqUpsert := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqUpsert.Header.Set("Content-Type", "application/json")
@@ -403,7 +403,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		// Deadline setter failure -> 500
 		hDeadline := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: txSvc}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		reqDL := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqDL.Header.Set("Content-Type", "application/json")
 		wDL := &recordingDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), deadlineErr: errors.New("deadline unsupported")}
@@ -419,7 +419,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hSlow := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: slowTxSvc}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		hSlow.timeout = 40 * time.Millisecond
 		hSlow.now = func() time.Time { return now }
 		reqSlow := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
@@ -446,7 +446,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hRedacted := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: txRedacted}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		hRedacted.now = func() time.Time { return now }
 		reqRedacted := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{"dry_run":true}`))
 		reqRedacted.Header.Set("Content-Type", "application/json")
@@ -470,7 +470,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hAuthGet := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: txAuthGet}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		hAuthGet.now = func() time.Time { return now }
 		reqAuthGet := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqAuthGet.Header.Set("Content-Type", "application/json")
@@ -496,7 +496,7 @@ func TestLearnHandler_Run(t *testing.T) {
 		}
 		hAuthSplits := NewLearnHandler(repoSplits, nil, func() (*monarch.Client, error) {
 			return &monarch.Client{Transactions: txAuthSplits}, nil
-		}, slog.New(slog.DiscardHandler))
+		}, slog.New(slog.DiscardHandler), nil)
 		hAuthSplits.now = func() time.Time { return now }
 		reqAuthSplits := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
 		reqAuthSplits.Header.Set("Content-Type", "application/json")

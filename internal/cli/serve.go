@@ -25,6 +25,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
+	apprules "github.com/eshaffer321/itemize/internal/application/rules"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -149,6 +150,7 @@ type serveDeps struct {
 	discoverTargets   func(cfg *config.Config) (targets.Discovery, error)
 	discoverCostco    func() ([]string, bool, error)
 	ownersPath        func() (string, error)
+	rulesPath         func(cfg *config.Config) (string, error)
 	providerFactory   func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
 	openBrowser       func(ctx context.Context, targetURL string) error
 	isInteractive     func() bool
@@ -177,6 +179,7 @@ func defaultServeDeps() serveDeps {
 		discoverTargets: DiscoverTargets,
 		discoverCostco:  connectadapter.DiscoverCostcoState,
 		ownersPath:      config.DefaultOwnersPath,
+		rulesPath:       config.ResolveRulesConfigPath,
 		providerFactory: newServeProviderFactory,
 		openBrowser:     oauth.OpenBrowser,
 		isInteractive:   defaultBrowserInteractiveEnv,
@@ -243,6 +246,33 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		}
 	}
 
+	// Initialize thread-safe categorization rules service so /api/rules mutations
+	// persist to config.yaml and take effect across sync, cache suggestions,
+	// doctor, status, and learn without restarting `itemize serve`.
+	var rulesSvc *apprules.Service
+	if deps.rulesPath != nil {
+		if rulesPath, pathErr := deps.rulesPath(cfg); pathErr != nil {
+			logger.Warn("failed to resolve rules config path, rules endpoints will be disabled", slog.Any("error", pathErr))
+		} else if svc, svcErr := apprules.NewService(cfg, rulesPath); svcErr != nil {
+			logger.Warn("failed to initialize rules service, rules endpoints will be disabled", slog.Any("error", svcErr))
+		} else {
+			rulesSvc = svc
+		}
+	}
+
+	effectiveSyncConfig := func() *config.Config {
+		cur := cfg
+		if ownersSvc != nil {
+			if eff := ownersSvc.EffectiveConfig(); eff != nil {
+				cur = eff
+			}
+		}
+		if rulesSvc != nil {
+			return rulesSvc.ApplyToConfig(cur)
+		}
+		return cur
+	}
+
 	// Initialize credential store, shared AI auth service, and connect service
 	// before Monarch/LLM setup so /api/auth/* and /api/connect/* are always
 	// mounted even without configured credentials.
@@ -284,7 +314,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		syncOpts := []service.SyncServiceOption{
 			service.WithFixHintForError(targetFixHintForError(cfg)),
 			service.WithClientFactory(func() (*clients.Clients, error) {
-				return deps.initClients(cfg, clients.ClientOptions{
+				return deps.initClients(effectiveSyncConfig(), clients.ClientOptions{
 					Cache:       catCache,
 					Logger:      rootLogger,
 					Store:       credStore,
@@ -336,6 +366,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}
 	if ownersSvc != nil {
 		serverOpts = append(serverOpts, api.WithOwnersService(ownersSvc))
+	}
+	if rulesSvc != nil {
+		serverOpts = append(serverOpts, api.WithRulesService(rulesSvc))
 	}
 	if deps.newMonarch != nil {
 		// Resolve Monarch lazily on demand for /api/transactions, /api/categories,

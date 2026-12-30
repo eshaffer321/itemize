@@ -34,7 +34,7 @@ func (f *failingStatusRepo) ListSyncRuns(filters storage.SyncRunFilters) (*stora
 
 func TestStatusHandler_Get(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewStatusHandler(nil, nil, nil, nil, false, false)
+		h := NewStatusHandler(nil, nil, nil, nil, false, false, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 
@@ -45,7 +45,7 @@ func TestStatusHandler_Get(t *testing.T) {
 	})
 
 	t.Run("rejects negative and non-integer days with 400", func(t *testing.T) {
-		h := NewStatusHandler(storage.NewMockRepository(), nil, nil, nil, false, false)
+		h := NewStatusHandler(storage.NewMockRepository(), nil, nil, nil, false, false, nil)
 		for _, raw := range []string{"-1", "-30", "abc", "1.5"} {
 			rec := httptest.NewRecorder()
 			h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status?days="+raw, nil))
@@ -61,7 +61,7 @@ func TestStatusHandler_Get(t *testing.T) {
 			Repository:      storage.NewMockRepository(),
 			listSyncRunsErr: errors.New("sqlite locked"),
 		}
-		h := NewStatusHandler(repo, nil, nil, nil, false, false)
+		h := NewStatusHandler(repo, nil, nil, nil, false, false, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 
@@ -80,6 +80,7 @@ func TestStatusHandler_Get(t *testing.T) {
 			func() (*monarch.Client, error) { return nil, clients.ErrMissingMonarchCookie() },
 			false,
 			false,
+			nil,
 		)
 
 		rec := httptest.NewRecorder()
@@ -172,7 +173,7 @@ func TestStatusHandler_Get(t *testing.T) {
 		}
 
 		// No monarchProvider -> falls back to offline doctorDeps.CheckMonarch.
-		h := NewStatusHandler(repo, nil, deps, nil, true, false)
+		h := NewStatusHandler(repo, nil, deps, nil, true, false, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status?provider=Home+Depot&days=0", nil))
 
@@ -223,7 +224,7 @@ func TestStatusHandler_Get(t *testing.T) {
 				return doctor.LLMStatus{Provider: "openrouter"}, nil
 			},
 		}
-		h := NewStatusHandler(repo, nil, deps, nil, true, true)
+		h := NewStatusHandler(repo, nil, deps, nil, true, true, nil)
 
 		rec1 := httptest.NewRecorder()
 		h.Get(rec1, httptest.NewRequest(http.MethodGet, "/api/status", nil))
@@ -249,7 +250,7 @@ func TestStatusHandler_Get(t *testing.T) {
 				Rules: []config.CategorizationRule{{Regex: "[", Category: "Pets"}},
 			},
 		}
-		hBadRule := NewStatusHandler(repo, badRuleCfg, deps, nil, true, true)
+		hBadRule := NewStatusHandler(repo, badRuleCfg, deps, nil, true, true, nil)
 		recBadRule := httptest.NewRecorder()
 		hBadRule.Get(recBadRule, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 		require.Equal(t, http.StatusOK, recBadRule.Code)
@@ -264,12 +265,26 @@ func TestStatusHandler_Get(t *testing.T) {
 		badThreshCfg := &config.Config{
 			Categorizer: config.CategorizerConfig{ReviewThreshold: &badThresh},
 		}
-		hBadThresh := NewStatusHandler(repo, badThreshCfg, deps, nil, true, true)
+		hBadThresh := NewStatusHandler(repo, badThreshCfg, deps, nil, true, true, nil)
 		recBadThresh := httptest.NewRecorder()
 		hBadThresh.Get(recBadThresh, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 		require.Equal(t, http.StatusOK, recBadThresh.Code)
 		var respBadThresh dto.StatusResponse
 		require.NoError(t, json.NewDecoder(recBadThresh.Body).Decode(&respBadThresh))
 		assert.False(t, respBadThresh.Subsystems.SyncAvailable)
+
+		// Live effectiveCfg overrides static cfg when checking sync rule validity.
+		liveCfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{{Exact: "milk", Category: "Groceries"}},
+			},
+		}
+		hLive := NewStatusHandler(repo, badRuleCfg, deps, nil, true, true, func() *config.Config { return liveCfg })
+		recLive := httptest.NewRecorder()
+		hLive.Get(recLive, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, recLive.Code)
+		var respLive dto.StatusResponse
+		require.NoError(t, json.NewDecoder(recLive.Body).Decode(&respLive))
+		assert.True(t, respLive.Subsystems.SyncAvailable)
 	})
 }

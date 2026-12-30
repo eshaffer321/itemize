@@ -151,13 +151,15 @@
   padding: 0 0.35rem;
 }
 
-.cache-yaml-card {
+.cache-yaml-card,
+.cache-rules-card {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
 }
 
-.cache-yaml-head {
+.cache-yaml-head,
+.cache-rules-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -165,10 +167,18 @@
   gap: 0.5rem;
 }
 
-.cache-yaml-head h3 {
+.cache-yaml-head h3,
+.cache-rules-head h3 {
   margin: 0;
   font-size: var(--text-lg);
   font-weight: 660;
+}
+
+.cache-rules-counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
 }
 
 .cache-copy-btn-copied {
