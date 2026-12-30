@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -231,6 +232,7 @@ func TestStageFileAtomicAndWriteFileAtomic(t *testing.T) {
 }
 
 func TestFileStore_ActivateExisting(t *testing.T) {
+	testenv.Isolate(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX file fallback is not applicable on Windows")
 	}
@@ -278,6 +280,18 @@ func TestFileStore_ActivateExisting(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, ProviderOpenAI, active)
 
+	// Pure activation without model change preserves WriteID and WriteSeq (F3).
+	beforeChat, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	beforeWriteID := beforeChat.WriteID
+	beforeWriteSeq := beforeChat.WriteSeq
+	_, err = f1.ActivateExisting(ctx, ProviderChatGPT, nil)
+	require.NoError(t, err)
+	afterChat, err := f1.Get(ctx, ProviderChatGPT)
+	require.NoError(t, err)
+	assert.Equal(t, beforeWriteID, afterChat.WriteID, "unchanged activation must preserve WriteID")
+	assert.Equal(t, beforeWriteSeq, afterChat.WriteSeq, "unchanged activation must preserve WriteSeq")
+
 	var wg sync.WaitGroup
 	errs := make(chan error, 20)
 	for i := range 10 {
@@ -315,8 +329,8 @@ func TestFileStore_ActivateExisting(t *testing.T) {
 
 	got, err := f1.Get(ctx, ProviderChatGPT)
 	require.NoError(t, err)
-	assert.NotEmpty(t, got.AccessToken)
-	assert.NotEmpty(t, got.RefreshToken)
+	assert.Equal(t, "tok-rotated", got.AccessToken)
+	assert.Equal(t, "ref-rotated", got.RefreshToken)
 	active, err = f1.GetActive(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, ProviderChatGPT, active)

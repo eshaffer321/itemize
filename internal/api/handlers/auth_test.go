@@ -964,6 +964,9 @@ func TestAuthHandler_SaveAPIKey(t *testing.T) {
 		})
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseCommit()
 		blocking := &blockingCommitStore{Store: baseStore, entered: entered, release: release}
 		_, svcBlock, rBlock := newTestAuthHandler(t, blocking, AuthDeps{
 			ValidateRecord: func(context.Context, credentials.Record) error { return nil },
@@ -996,7 +999,7 @@ func TestAuthHandler_SaveAPIKey(t *testing.T) {
 		conflictRec := httptest.NewRecorder()
 		rBlock.ServeHTTP(conflictRec, conflictReq)
 		require.Equal(t, http.StatusConflict, conflictRec.Code)
-		close(release)
+		releaseCommit()
 
 		// FallbackCleanupError returns 200 and surfaces sanitized warning in effective_backend.warnings.
 		cleanBase := credentials.NewStore(credentials.StoreOptions{
@@ -1173,9 +1176,29 @@ func TestAuthHandler_SetActive(t *testing.T) {
 	assert.Contains(t, resolveShadowResp.ShadowWarning, "Active configuration overrides saved openai")
 	t.Setenv("CATEGORIZER_PROVIDER", "")
 
+	// Refreshable ChatGPT OAuth record with past access-token ExpiresAt succeeds (F2).
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider:     credentials.ProviderChatGPT,
+		Kind:         credentials.KindOAuthPKCE,
+		AccessToken:  "tok-expired-access",
+		RefreshToken: "refresh-live-token",
+		ClientID:     "client-123",
+		ExpiresAt:    time.Now().UTC().Add(-time.Hour),
+	}))
+	recRefreshable := put(`{"provider":"chatgpt","model":"gpt-5-codex"}`, "application/json")
+	require.Equal(t, http.StatusOK, recRefreshable.Code)
+	var refreshableResp dto.SetActiveAuthResponse
+	require.NoError(t, json.NewDecoder(recRefreshable.Body).Decode(&refreshableResp))
+	assert.Equal(t, credentials.ProviderChatGPT, refreshableResp.ActiveProvider)
+	assert.False(t, refreshableResp.Credential.Expired)
+	assert.Equal(t, "gpt-5-codex", refreshableResp.Credential.Model)
+
 	// Committing flow -> 409 conflict.
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseCommit()
 	blocking := &blockingCommitStore{Store: store, entered: entered, release: release}
 	_, svcBlock, rBlock := newTestAuthHandler(t, blocking, AuthDeps{}, nil)
 	svcBlock.RegisterProvider(&stubAuthProvider{
@@ -1206,7 +1229,7 @@ func TestAuthHandler_SetActive(t *testing.T) {
 	rec409 := httptest.NewRecorder()
 	rBlock.ServeHTTP(rec409, req409)
 	require.Equal(t, http.StatusConflict, rec409.Code)
-	close(release)
+	releaseCommit()
 }
 
 func TestDefaultValidateRecordAndHints(t *testing.T) {

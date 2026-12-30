@@ -25,6 +25,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 func newTestCredStore(t *testing.T) credentials.Store {
@@ -1584,4 +1585,75 @@ func TestSIWCAuthProvider_CallbackWaitExpiryClassification(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.NotErrorIs(t, err, auth.ErrFlowExpired)
 	})
+}
+
+func TestSIWCClient_ConcurrentActivateExistingDuringRefreshPreservesRotatedTokensAndModel(t *testing.T) {
+	testenv.Isolate(t)
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	store := newTestCredStore(t)
+	require.NoError(t, store.SetActiveRecord(t.Context(), credentials.Record{
+		Provider:     credentials.ProviderChatGPT,
+		Kind:         credentials.KindOAuthPKCE,
+		AccessToken:  "access-expired",
+		RefreshToken: "refresh-single-use-1",
+		ClientID:     "client-1",
+		Scopes:       []string{siwcScopeDirect, "offline_access"},
+		Model:        "gpt-5-mini",
+		ExpiresAt:    now.Add(-time.Minute),
+	}))
+
+	refreshStarted := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRefresh) }) }
+	defer release()
+
+	authStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != siwcTokenPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		close(refreshStarted)
+		<-releaseRefresh
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"access-rotated-2","refresh_token":"refresh-single-use-2","expires_in":3600,"scope":"` + siwcScopeDirect + ` offline_access"}`))
+	}))
+	t.Cleanup(authStub.Close)
+
+	client := NewSIWCClient(SIWCOptions{
+		AuthBaseURL: authStub.URL,
+		Store:       store,
+		HTTPClient:  authStub.Client(),
+		Now:         func() time.Time { return now },
+	})
+
+	type tokResult struct {
+		tok   string
+		model string
+		err   error
+	}
+	resCh := make(chan tokResult, 1)
+	go func() {
+		tok, model, err := client.validAccessToken(t.Context(), false, "")
+		resCh <- tokResult{tok: tok, model: model, err: err}
+	}()
+
+	<-refreshStarted
+	// While the OAuth refresh HTTP request is in flight, update ChatGPT's model via ActivateExisting.
+	newModel := "gpt-5-codex"
+	_, err := store.ActivateExisting(t.Context(), credentials.ProviderChatGPT, &newModel)
+	require.NoError(t, err)
+	release()
+
+	res := <-resCh
+	require.NoError(t, res.err)
+	assert.Equal(t, "access-rotated-2", res.tok)
+	assert.Equal(t, "gpt-5-codex", res.model)
+
+	stored, err := store.Get(t.Context(), credentials.ProviderChatGPT)
+	require.NoError(t, err)
+	assert.Equal(t, "access-rotated-2", stored.AccessToken)
+	assert.Equal(t, "refresh-single-use-2", stored.RefreshToken)
+	assert.Equal(t, "gpt-5-codex", stored.Model)
 }

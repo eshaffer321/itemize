@@ -3762,4 +3762,119 @@ describe("ConnectView", () => {
       expect(container.textContent).toContain("API token required");
     });
   });
+
+  it("keeps pending OpenRouter OAuth polling alive after a failed API-key save and disables API-key submit while OAuth start is in flight", async () => {
+    vi.useFakeTimers();
+
+    let resolveStart!: (resp: Response) => void;
+    let flowPollCount = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/openrouter/start" && init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveStart = resolve;
+        });
+      }
+      if (url === "/api/auth/flows/or-flow-1") {
+        flowPollCount += 1;
+        if (flowPollCount === 1) {
+          return Promise.resolve(
+            jsonResponse({
+              flow_id: "or-flow-1",
+              provider: "openrouter",
+              status: "pending",
+              auth_url: "https://openrouter.ai/auth",
+            }),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({
+            flow_id: "or-flow-1",
+            provider: "openrouter",
+            status: "completed",
+            credential: {
+              provider: "openrouter",
+              kind: "oauth_pkce",
+              has_secret: true,
+            },
+          }),
+        );
+      }
+      if (url === "/api/auth/api-key" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeValidation, message: "invalid OpenRouter API key" },
+            422,
+            "Unprocessable Entity",
+          ),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#api-key-provider")).not.toBeNull();
+    });
+
+    // Select OpenRouter in the API-key form.
+    const providerSelect = container.querySelector<HTMLSelectElement>("#api-key-provider");
+    if (providerSelect) {
+      providerSelect.value = "openrouter";
+      providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const keyInput = container.querySelector<HTMLInputElement>("#api-key-secret");
+    if (keyInput) {
+      keyInput.value = "sk-or-invalid-key";
+      keyInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    flush();
+
+    // Start OpenRouter OAuth flow -> while start is in flight, API-key submit must be disabled.
+    const orCard = findCard(container, "OpenRouter");
+    findButton(orCard, "Connect OpenRouter")?.click();
+    flush();
+    expect(findButton(container, "Save & verify key")?.disabled).toBe(true);
+
+    // Resolve OAuth start as pending -> API-key submit re-enables.
+    resolveStart(
+      jsonResponse(
+        {
+          flow_id: "or-flow-1",
+          provider: "openrouter",
+          status: "pending",
+          auth_url: "https://openrouter.ai/auth",
+          redirect_uri: "http://127.0.0.1:43210/cb",
+          expires_at: "2027-02-01T00:05:00Z",
+          browser_opened: false,
+        },
+        202,
+        "Accepted",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(orCard.textContent).toContain("Waiting for authorization…");
+      expect(findButton(container, "Save & verify key")?.disabled).toBe(false);
+    });
+
+    // Submit an invalid OpenRouter API key (422) while OAuth is pending.
+    findButton(container, "Save & verify key")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Validation error: invalid OpenRouter API key");
+    });
+
+    // Advance poll timer: OAuth polling must NOT have been killed by the failed API-key save.
+    await vi.advanceTimersByTimeAsync(1100);
+    flush();
+    await vi.advanceTimersByTimeAsync(1100);
+    await vi.waitFor(() => {
+      flush();
+      expect(flowPollCount).toBeGreaterThanOrEqual(2);
+      expect(orCard.textContent).toContain("Completed");
+    });
+  });
 });

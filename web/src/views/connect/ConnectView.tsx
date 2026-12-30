@@ -1697,10 +1697,10 @@ export function ConnectView() {
 
   async function handleSaveAPIKey(e: SubmitEvent) {
     e.preventDefault();
-    if (savingApiKey()) {
+    const provider = apiKeyProvider();
+    if (savingApiKey() || authBusy()[provider] || disconnectBusy()[`cred:${provider}`]) {
       return;
     }
-    const provider = apiKeyProvider();
     const trimmedKey = apiKeyInput().trim();
     if (!trimmedKey) {
       setApiKeyFeedback({ kind: "error", message: "Enter an API key before saving." });
@@ -1708,7 +1708,7 @@ export function ConnectView() {
     }
     const trimmedModel = apiKeyModel().trim();
     const seq = ++saveApiKeySeq;
-    const actionSeq = nextAuthActionSeq(provider);
+    const startActionSeq = authActionSeq.get(provider);
     setApiKeyFeedback(null);
     setApiKeyNotice(null);
     setCredFeedback(null);
@@ -1725,7 +1725,10 @@ export function ConnectView() {
       // Clear secret input immediately once saved.
       setApiKeyInput("");
       setApiKeyModel("");
-      if (actionSeq === authActionSeq.get(provider)) {
+      // Only invalidate pending OAuth polling once the server confirms the save
+      // succeeded (and only if no newer OAuth action took ownership in between).
+      if (authActionSeq.get(provider) === startActionSeq && !authBusy()[provider]) {
+        nextAuthActionSeq(provider);
         stopAuthPoll(provider);
         removeAuthFlow(provider);
       }
@@ -2526,7 +2529,11 @@ export function ConnectView() {
                       <button
                         type="submit"
                         class="btn-primary"
-                        disabled={savingApiKey()}
+                        disabled={Boolean(
+                          savingApiKey() ||
+                            authBusy()[apiKeyProvider()] ||
+                            disconnectBusy()[`cred:${apiKeyProvider()}`],
+                        )}
                         aria-busy={savingApiKey() ? "true" : "false"}
                       >
                         {savingApiKey() ? "Verifying…" : "Save & verify key"}

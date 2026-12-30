@@ -159,9 +159,22 @@ func (r Record) HasSecret() bool {
 		strings.TrimSpace(r.SessionCookie) != ""
 }
 
+// CanRefresh reports whether r carries OAuth PKCE refresh credentials capable
+// of minting a fresh access token on demand after ExpiresAt passes.
+func (r Record) CanRefresh() bool {
+	return r.Kind == KindOAuthPKCE &&
+		strings.TrimSpace(r.RefreshToken) != "" &&
+		strings.TrimSpace(r.ClientID) != ""
+}
+
+// IsExpired reports whether r has passed ExpiresAt and cannot refresh itself.
+func (r Record) IsExpired(now time.Time) bool {
+	return !r.ExpiresAt.IsZero() && !r.ExpiresAt.After(now) && !r.CanRefresh()
+}
+
 // Redacted returns a secret-free summary of r suitable for CLI/API/JSON output.
 func (r Record) Redacted(now time.Time) RedactedStatus {
-	expired := !r.ExpiresAt.IsZero() && !r.ExpiresAt.After(now)
+	expired := r.IsExpired(now)
 	var scopes []string
 	if len(r.Scopes) > 0 {
 		scopes = append([]string(nil), r.Scopes...)
@@ -542,7 +555,7 @@ func (s *fallbackStore) getWithInfoLocked(ctx context.Context, provider string) 
 	if lockErr != nil {
 		return s.getFromFileWithInfoLocked(ctx, key)
 	}
-	rec, info, _, _, fallbackToFile, err := s.readRecordUnderKeyringLockLocked(key)
+	rec, info, _, _, fallbackToFile, err := s.readRecordUnderKeyringLockLocked(key, false)
 	unlockShared()
 	if fallbackToFile {
 		return s.getFromFileWithInfoLocked(ctx, key)
@@ -551,10 +564,13 @@ func (s *fallbackStore) getWithInfoLocked(ctx context.Context, provider string) 
 }
 
 // readRecordUnderKeyringLockLocked reads the authoritative record for key while
-// the caller holds both s.mu and lockKeyringShared(). When keyring reads fail
-// with a non-NotFound error, fallbackToFile is true and prevGetErr carries the
-// keyring error so the caller can release the keyring lock and fall back to file.
-func (s *fallbackStore) readRecordUnderKeyringLockLocked(key string) (rec *Record, info StoreInfo, prevRaw string, prevGetErr error, fallbackToFile bool, err error) {
+// the caller holds both s.mu and lockKeyringShared(). When fileAlreadyLocked is
+// true, the caller also holds s.file.lockExclusive() and retains it past return
+// so concurrent FileStore writers cannot interleave before commit/retire.
+// When keyring reads fail with a non-NotFound error, fallbackToFile is true and
+// prevGetErr carries the keyring error so the caller can release locks and fall
+// back to file storage.
+func (s *fallbackStore) readRecordUnderKeyringLockLocked(key string, fileAlreadyLocked bool) (rec *Record, info StoreInfo, prevRaw string, prevGetErr error, fallbackToFile bool, err error) {
 	raw, getErr := s.keyring.Get(ServiceName, providerKeyringUser(key))
 	if getErr == nil {
 		var krRec Record
@@ -566,17 +582,23 @@ func (s *fallbackStore) readRecordUnderKeyringLockLocked(key string) (rec *Recor
 			return nil, StoreInfo{}, raw, nil, false, statErr
 		}
 		if fileExists {
-			unlockFile, fLockErr := s.file.lockExclusive()
-			if fLockErr != nil {
-				return nil, StoreInfo{}, raw, nil, false, fLockErr
+			var unlockFile func()
+			if !fileAlreadyLocked {
+				var fLockErr error
+				unlockFile, fLockErr = s.file.lockExclusive()
+				if fLockErr != nil {
+					return nil, StoreInfo{}, raw, nil, false, fLockErr
+				}
 			}
 			fileRec, fileTomb, fileErr := s.file.getRecordAndTombstoneUnlocked(key)
-			unlockFile()
+			if unlockFile != nil {
+				unlockFile()
+			}
 			if fileErr != nil {
 				return nil, StoreInfo{}, raw, nil, false, fileErr
 			}
 			if fileTomb != nil && tombstoneMasksKeyring(*fileTomb, krRec) {
-				s.reconcileTombstonedKeyringLocked(key)
+				s.reconcileTombstonedKeyringWithFileLockLocked(key, fileAlreadyLocked)
 				return nil, StoreInfo{}, "", ErrKeyringNotFound, false, ErrNotFound
 			}
 			if fileRec != nil && fileRecordBeatsKeyring(*fileRec, krRec) {
@@ -591,15 +613,21 @@ func (s *fallbackStore) readRecordUnderKeyringLockLocked(key string) (rec *Recor
 			return nil, StoreInfo{}, "", getErr, false, statErr
 		}
 		if fileExists {
-			unlockFile, fLockErr := s.file.lockExclusive()
-			if fLockErr != nil {
-				return nil, StoreInfo{}, "", getErr, false, fLockErr
+			var unlockFile func()
+			if !fileAlreadyLocked {
+				var fLockErr error
+				unlockFile, fLockErr = s.file.lockExclusive()
+				if fLockErr != nil {
+					return nil, StoreInfo{}, "", getErr, false, fLockErr
+				}
 			}
 			fileRec, fileTomb, fileErr := s.file.getRecordAndTombstoneUnlocked(key)
 			if fileErr == nil && fileRec == nil && fileTomb != nil {
 				_ = s.file.clearTombstoneUnlocked(key)
 			}
-			unlockFile()
+			if unlockFile != nil {
+				unlockFile()
+			}
 			if fileErr != nil {
 				return nil, StoreInfo{}, "", getErr, false, fileErr
 			}
@@ -765,16 +793,18 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		return fmt.Errorf("read existing credential for %q: %w", key, prevGetErr)
 	}
 
-	_, err := s.commitActiveUnderKeyringLockLocked(ctx, key, rec, activeTS, prevRaw, prevGetErr, unlockShared)
+	_, err := s.commitActiveUnderKeyringLockLocked(ctx, key, rec, activeTS, prevRaw, prevGetErr, false, unlockShared)
 	return err
 }
+
+var beforeActivateKeyringCommit func()
 
 // ActivateExisting atomically reads the existing AI credential for provider,
 // optionally updates its model (preserving existing secrets and rotated tokens),
 // and marks provider active under the store and keyring/file locks.
-// WHY: Performing read-modify-activate under one lock prevents clobbering
-// concurrently refreshed ChatGPT SIWC OAuth tokens written by an in-flight sync
-// or CLI process.
+// WHY: Holding s.mu, lockKeyringShared(), and s.file.lockExclusive() across the
+// full read-modify-commit-retire sequence prevents clobbering concurrently
+// rotated ChatGPT SIWC OAuth tokens or retiring a newer fallback-file write.
 func (s *fallbackStore) ActivateExisting(ctx context.Context, provider string, model *string) (Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -810,32 +840,142 @@ func (s *fallbackStore) ActivateExisting(ctx context.Context, provider string, m
 		}
 	}
 
-	existing, _, prevRaw, prevGetErr, fallbackToFile, readErr := s.readRecordUnderKeyringLockLocked(key)
+	// Acquire the file lock in the same s.mu -> lockKeyringShared -> file.lockExclusive
+	// order used by deleteLocked so a concurrent FileStore.Set cannot write newer
+	// tokens between readRecordUnderKeyringLockLocked and retireRecordIfSuperseded.
+	var unlockFile func()
+	fileAlreadyLocked := false
+	if s.file != nil && s.goos != osWindows && strings.TrimSpace(s.file.path) != "" {
+		var fLockErr error
+		unlockFile, fLockErr = s.file.lockExclusive()
+		if fLockErr != nil {
+			unlockShared()
+			return Record{}, fLockErr
+		}
+		fileAlreadyLocked = true
+	}
+	releaseLocks := func() {
+		if unlockFile != nil {
+			unlockFile()
+			unlockFile = nil
+		}
+		if unlockShared != nil {
+			unlockShared()
+			unlockShared = nil
+		}
+	}
+
+	existing, sourceInfo, prevRaw, prevGetErr, fallbackToFile, readErr := s.readRecordUnderKeyringLockLocked(key, fileAlreadyLocked)
 	if fallbackToFile {
-		unlockShared()
+		releaseLocks()
 		if s.file != nil && s.goos != osWindows {
 			return s.activateExistingInFileLocked(ctx, key, model, true, prevGetErr)
 		}
 		return Record{}, fmt.Errorf("read existing credential for %q: %w", key, prevGetErr)
 	}
 	if readErr != nil {
-		unlockShared()
+		releaseLocks()
 		return Record{}, readErr
 	}
 
 	activeTS := s.now().UTC()
-	updatedRec, prepErr := prepareActivatedRecord(key, *existing, model, activeTS)
+	updatedRec, recordChanged, prepErr := prepareActivatedRecord(key, *existing, model, activeTS)
 	if prepErr != nil {
-		unlockShared()
+		releaseLocks()
 		return Record{}, prepErr
 	}
 
-	return s.commitActiveUnderKeyringLockLocked(ctx, key, updatedRec, activeTS, prevRaw, prevGetErr, unlockShared)
+	if beforeActivateKeyringCommit != nil {
+		beforeActivateKeyringCommit()
+	}
+
+	// When activating an unchanged record that is already authoritative in the
+	// keyring, update only the keyring index (if needed) and active pointer
+	// without minting a new WriteID so concurrent SIWC token refreshes don't
+	// trip their WriteID CAS check and discard rotated single-use refresh tokens.
+	if sourceInfo.Backend == BackendKeyring && prevGetErr == nil && !recordChanged {
+		return s.activateUnchangedKeyringRecordLocked(ctx, key, updatedRec, activeTS, fileAlreadyLocked, releaseLocks)
+	}
+
+	return s.commitActiveUnderKeyringLockLocked(ctx, key, updatedRec, activeTS, prevRaw, prevGetErr, fileAlreadyLocked, releaseLocks)
+}
+
+func (s *fallbackStore) activateUnchangedKeyringRecordLocked(
+	ctx context.Context,
+	key string,
+	rec Record,
+	activeTS time.Time,
+	fileAlreadyLocked bool,
+	releaseLocks func(),
+) (Record, error) {
+	_, _, prevKRSeq, _, prevKRActErr := s.loadKeyringActiveLocked()
+	krActiveUnreadable := prevKRActErr != nil && !errors.Is(prevKRActErr, ErrKeyringNotFound)
+	activeSeq, obsFileActiveID := s.nextActiveSeqWithFileLockLocked(prevKRSeq, fileAlreadyLocked)
+
+	prevIdx, idxErr := s.loadKeyringIndexLocked()
+	var idxModified bool
+	if idxErr == nil {
+		updated := prevIdx
+		updated.Providers = addUniqueSorted(append([]string(nil), prevIdx.Providers...), key)
+		if len(updated.Providers) != len(prevIdx.Providers) {
+			idxErr = s.saveKeyringIndexLocked(updated)
+			if idxErr == nil {
+				idxModified = true
+			}
+		}
+	}
+	if idxErr != nil {
+		releaseLocks()
+		if s.file != nil && s.goos != osWindows {
+			activeMeta := fileActiveMeta{
+				Provider:          key,
+				UpdatedAt:         activeTS,
+				Seq:               activeSeq,
+				WriteID:           uuid.NewString(),
+				SupersedesKeyring: krActiveUnreadable,
+			}
+			rec.ObservedFileWriteID = ""
+			if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, idxErr); fbErr != nil {
+				return Record{}, fbErr
+			}
+			return rec, nil
+		}
+		return Record{}, idxErr
+	}
+
+	if actErr := s.saveKeyringActiveLocked(key, activeTS, activeSeq, obsFileActiveID); actErr != nil {
+		if idxModified {
+			if idxRBErr := s.saveKeyringIndexLocked(prevIdx); idxRBErr != nil {
+				releaseLocks()
+				return Record{}, fmt.Errorf("activate credential for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, actErr, idxRBErr)
+			}
+		}
+		releaseLocks()
+		if s.file != nil && s.goos != osWindows {
+			activeMeta := fileActiveMeta{
+				Provider:          key,
+				UpdatedAt:         activeTS,
+				Seq:               activeSeq,
+				WriteID:           uuid.NewString(),
+				SupersedesKeyring: krActiveUnreadable,
+			}
+			rec.ObservedFileWriteID = ""
+			if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, actErr); fbErr != nil {
+				return Record{}, fbErr
+			}
+			return rec, nil
+		}
+		return Record{}, actErr
+	}
+
+	releaseLocks()
+	return rec, nil
 }
 
 // commitActiveUnderKeyringLockLocked writes rec and marks key active while the
-// caller holds both s.mu and unlockShared. It always releases unlockShared
-// before returning or falling back to file storage.
+// caller holds s.mu, lockKeyringShared(), and (when fileAlreadyLocked is true)
+// s.file.lockExclusive(). It always invokes releaseLocks before returning or
+// falling back to file storage.
 func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	ctx context.Context,
 	key string,
@@ -843,7 +983,8 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	activeTS time.Time,
 	prevRaw string,
 	prevGetErr error,
-	unlockShared func(),
+	fileAlreadyLocked bool,
+	releaseLocks func(),
 ) (Record, error) {
 	rec.Provider = key
 	rec.WrittenAt = activeTS
@@ -861,20 +1002,20 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 
 	_, _, prevKRSeq, _, prevKRActErr := s.loadKeyringActiveLocked()
 	krActiveUnreadable := prevKRActErr != nil && !errors.Is(prevKRActErr, ErrKeyringNotFound)
-	activeSeq, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
+	activeSeq, obsFileActiveID := s.nextActiveSeqWithFileLockLocked(prevKRSeq, fileAlreadyLocked)
 	activeMeta.Seq = activeSeq
 
-	nextSeq, obsFileWriteID := s.nextWriteSeqLocked(key, prevRaw, prevGetErr)
+	nextSeq, obsFileWriteID := s.nextWriteSeqWithFileLockLocked(key, prevRaw, prevGetErr, fileAlreadyLocked)
 	rec.WriteSeq = nextSeq
 	rec.ObservedFileWriteID = obsFileWriteID
 	encoded, err := json.Marshal(rec)
 	if err != nil {
-		unlockShared()
+		releaseLocks()
 		return Record{}, fmt.Errorf("encode credential for %q: %w", key, err)
 	}
 
 	if setErr := s.keyring.Set(ServiceName, providerKeyringUser(key), string(encoded)); setErr != nil {
-		unlockShared()
+		releaseLocks()
 		rec.ObservedFileWriteID = ""
 		activeMeta.SupersedesKeyring = krActiveUnreadable
 		if fbErr := s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, setErr); fbErr != nil {
@@ -895,7 +1036,7 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	}
 	if idxErr != nil {
 		rbErr := s.rollbackKeyringRecordLocked(key, string(encoded), prevRaw, prevGetErr)
-		unlockShared()
+		releaseLocks()
 		if rbErr != nil {
 			return Record{}, fmt.Errorf("update credential index for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, idxErr, rbErr)
 		}
@@ -917,7 +1058,7 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 				rbErrs = append(rbErrs, idxRBErr)
 			}
 		}
-		unlockShared()
+		releaseLocks()
 		if len(rbErrs) > 0 {
 			return Record{}, fmt.Errorf("activate credential for %q failed (%w) and rollback failed (%w); credential store may be partially updated", key, actErr, errors.Join(rbErrs...))
 		}
@@ -933,12 +1074,18 @@ func (s *fallbackStore) commitActiveUnderKeyringLockLocked(
 	}
 
 	if s.file != nil && s.goos != osWindows {
-		if retireErr := s.file.retireRecordIfSuperseded(key, rec); retireErr != nil {
-			unlockShared()
+		var retireErr error
+		if fileAlreadyLocked {
+			retireErr = s.file.retireRecordIfSupersededUnlocked(key, rec)
+		} else {
+			retireErr = s.file.retireRecordIfSuperseded(key, rec)
+		}
+		if retireErr != nil {
+			releaseLocks()
 			return rec, &FallbackCleanupError{Provider: key, Err: retireErr}
 		}
 	}
-	unlockShared()
+	releaseLocks()
 	return rec, nil
 }
 
@@ -976,35 +1123,37 @@ func (s *fallbackStore) activateExistingInFileLocked(
 	return activated, nil
 }
 
-func prepareActivatedRecord(key string, rec Record, model *string, now time.Time) (Record, error) {
+func prepareActivatedRecord(key string, rec Record, model *string, now time.Time) (updated Record, changed bool, err error) {
 	rec.Provider = key
 	if IsNonAIRecord(rec) {
-		return Record{}, fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+		return Record{}, false, fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 	}
 	isLocal := rec.Kind == KindLocal || key == ProviderOllama || key == ProviderLMStudio
 	isKeylessAllowed := isLocal || (rec.Kind == KindCLI && key == ProviderAgyCLI)
 	if !isKeylessAllowed && !rec.HasSecret() {
-		return Record{}, fmt.Errorf("%w: %q", ErrCredentialMissingSecret, key)
+		return Record{}, false, fmt.Errorf("%w: %q", ErrCredentialMissingSecret, key)
 	}
-	if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
-		return Record{}, fmt.Errorf("%w: %q", ErrCredentialExpired, key)
+	if rec.IsExpired(now) {
+		return Record{}, false, fmt.Errorf("%w: %q", ErrCredentialExpired, key)
 	}
 	if model != nil {
 		trimmed := strings.TrimSpace(*model)
 		if isLocal && trimmed == "" {
-			return Record{}, fmt.Errorf("%w: %q", ErrLocalModelRequired, key)
+			return Record{}, false, fmt.Errorf("%w: %q", ErrLocalModelRequired, key)
 		}
 		if trimmed != rec.Model {
 			rec.Model = trimmed
 			rec.UpdatedAt = now
+			changed = true
 		}
 	} else if isLocal && strings.TrimSpace(rec.Model) == "" {
-		return Record{}, fmt.Errorf("%w: %q", ErrLocalModelRequired, key)
+		return Record{}, false, fmt.Errorf("%w: %q", ErrLocalModelRequired, key)
 	}
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = now
+		changed = true
 	}
-	return rec, nil
+	return rec, changed, nil
 }
 
 func (s *fallbackStore) rollbackKeyringRecordLocked(key, expectedEncoded, prevRaw string, prevGetErr error) error {
@@ -1395,6 +1544,10 @@ func (s *fallbackStore) resolveActiveFromFileValuesLocked(krActive string, krTS 
 }
 
 func (s *fallbackStore) nextWriteSeqLocked(key, prevRaw string, prevGetErr error) (uint64, string) {
+	return s.nextWriteSeqWithFileLockLocked(key, prevRaw, prevGetErr, false)
+}
+
+func (s *fallbackStore) nextWriteSeqWithFileLockLocked(key, prevRaw string, prevGetErr error, fileAlreadyLocked bool) (uint64, string) {
 	var maxSeq uint64
 	if prevGetErr == nil && strings.TrimSpace(prevRaw) != "" {
 		var prevKR Record
@@ -1404,7 +1557,13 @@ func (s *fallbackStore) nextWriteSeqLocked(key, prevRaw string, prevGetErr error
 	}
 	var obsFileID string
 	if s.file != nil && s.goos != osWindows {
-		fSeq, fWriteID := s.file.getRecordVersionHint(key)
+		var fSeq uint64
+		var fWriteID string
+		if fileAlreadyLocked {
+			fSeq, fWriteID = s.file.getRecordVersionHintUnlocked(key)
+		} else {
+			fSeq, fWriteID = s.file.getRecordVersionHint(key)
+		}
 		if fSeq > maxSeq {
 			maxSeq = fSeq
 		}
@@ -1414,9 +1573,19 @@ func (s *fallbackStore) nextWriteSeqLocked(key, prevRaw string, prevGetErr error
 }
 
 func (s *fallbackStore) nextActiveSeqLocked(krSeq uint64) (nextSeq uint64, obsFileActiveID string) {
+	return s.nextActiveSeqWithFileLockLocked(krSeq, false)
+}
+
+func (s *fallbackStore) nextActiveSeqWithFileLockLocked(krSeq uint64, fileAlreadyLocked bool) (nextSeq uint64, obsFileActiveID string) {
 	maxSeq := krSeq
 	if s.file != nil && s.goos != osWindows {
-		fSeq, fWriteID := s.file.getActiveMetaHint()
+		var fSeq uint64
+		var fWriteID string
+		if fileAlreadyLocked {
+			fSeq, fWriteID = s.file.getActiveMetaHintUnlocked()
+		} else {
+			fSeq, fWriteID = s.file.getActiveMetaHint()
+		}
 		if fSeq > maxSeq {
 			maxSeq = fSeq
 		}
@@ -1565,6 +1734,10 @@ func (s *fallbackStore) writeActiveRecordToFileLocked(ctx context.Context, rec R
 }
 
 func (s *fallbackStore) reconcileTombstonedKeyringLocked(key string) {
+	s.reconcileTombstonedKeyringWithFileLockLocked(key, false)
+}
+
+func (s *fallbackStore) reconcileTombstonedKeyringWithFileLockLocked(key string, fileAlreadyLocked bool) {
 	delErr := s.keyring.Delete(ServiceName, providerKeyringUser(key))
 	if delErr != nil && !errors.Is(delErr, ErrKeyringNotFound) {
 		return
@@ -1584,7 +1757,9 @@ func (s *fallbackStore) reconcileTombstonedKeyringLocked(key string) {
 		var fileMeta fileActiveMeta
 		fileActiveErr := errors.New("fallback file unavailable")
 		if s.file != nil && s.goos != osWindows && strings.TrimSpace(s.file.path) != "" {
-			if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {
+			if fileAlreadyLocked {
+				fileMeta, fileActiveErr = s.file.getActiveMetaFullUnlocked()
+			} else if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {
 				fileMeta, fileActiveErr = s.file.getActiveMetaFullUnlocked()
 				unlockFile()
 			}
@@ -1597,7 +1772,9 @@ func (s *fallbackStore) reconcileTombstonedKeyringLocked(key string) {
 		}
 	}
 	if s.file != nil && s.goos != osWindows {
-		if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {
+		if fileAlreadyLocked {
+			_ = s.file.clearTombstoneUnlocked(key)
+		} else if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {
 			_ = s.file.clearTombstoneUnlocked(key)
 			unlockFile()
 		}

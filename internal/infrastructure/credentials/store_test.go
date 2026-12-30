@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2231,6 +2232,7 @@ func TestStore_DeletePreservesLegacyKeyringActivePointer(t *testing.T) {
 }
 
 func TestStore_ActivateExisting(t *testing.T) {
+	testenv.Isolate(t)
 	ctx := t.Context()
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	strPtr := func(s string) *string { return &s }
@@ -2558,5 +2560,205 @@ func TestStore_ActivateExisting(t *testing.T) {
 		active, err := s.GetActive(ctx)
 		require.NoError(t, err)
 		assert.Equal(t, ProviderChatGPT, active)
+	})
+
+	t.Run("refreshable OAuth PKCE record with past access-token ExpiresAt is not treated as expired (F2)", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+			Now:        func() time.Time { return now },
+		})
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-open",
+		}))
+		refreshable := Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-expired",
+			RefreshToken: "refresh-valid",
+			ClientID:     "client-id-1",
+			ExpiresAt:    now.Add(-time.Hour),
+		}
+		assert.True(t, refreshable.CanRefresh())
+		assert.False(t, refreshable.IsExpired(now))
+		assert.False(t, refreshable.Redacted(now).Expired)
+
+		require.NoError(t, s.Set(ctx, refreshable))
+		before, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+
+		// Pure switch preserves WriteID (F3) and succeeds despite past access-token ExpiresAt.
+		activated, err := s.ActivateExisting(ctx, ProviderChatGPT, nil)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderChatGPT, activated.Provider)
+		assert.Equal(t, "refresh-valid", activated.RefreshToken)
+		after, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, before.WriteID, after.WriteID, "unchanged keyring activation must preserve WriteID")
+
+		active, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderChatGPT, active)
+	})
+
+	t.Run("fallback file read-to-retire holds file lock so concurrent FileStore.Set tokens remain authoritative (F4)", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is not applicable on Windows")
+		}
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		lockPath := filepath.Join(t.TempDir(), "keyring.lock")
+		fs := newFileStoreWithOS(filePath, "linux")
+		fs.now = func() time.Time { return now }
+
+		// Seed older copy in keyring and newer authoritative copy in fallback file.
+		s := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now },
+		})
+		require.NoError(t, s.SetActiveRecord(ctx, Record{
+			Provider:     ProviderChatGPT,
+			Kind:         KindOAuthPKCE,
+			AccessToken:  "access-v0",
+			RefreshToken: "refresh-v0",
+			ClientID:     "cid",
+			ExpiresAt:    now.Add(time.Hour),
+		}))
+		require.NoError(t, fs.Set(ctx, Record{
+			Provider:          ProviderChatGPT,
+			Kind:              KindOAuthPKCE,
+			AccessToken:       "access-v1",
+			RefreshToken:      "refresh-v1",
+			ClientID:          "cid",
+			ExpiresAt:         now.Add(time.Hour),
+			WriteSeq:          2,
+			WriteID:           "file-v1",
+			SupersedesKeyring: true,
+		}))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		beforeActivateKeyringCommit = func() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		t.Cleanup(func() { beforeActivateKeyringCommit = nil })
+
+		actDone := make(chan error, 1)
+		go func() {
+			_, actErr := s.ActivateExisting(ctx, ProviderChatGPT, strPtr("gpt-5-codex"))
+			actDone <- actErr
+		}()
+
+		<-entered
+		// Start concurrent FileStore.Set rotating tokens while ActivateExisting is mid-commit.
+		// Because ActivateExisting holds the file lock, FileStore.Set waits until retire finishes,
+		// then writes v2-rotated with a higher sequence that stays authoritative.
+		setDone := make(chan error, 1)
+		go func() {
+			setDone <- fs.Set(ctx, Record{
+				Provider:          ProviderChatGPT,
+				Kind:              KindOAuthPKCE,
+				AccessToken:       "access-v2-rotated",
+				RefreshToken:      "refresh-v2-rotated",
+				ClientID:          "cid",
+				ExpiresAt:         now.Add(2 * time.Hour),
+				WriteSeq:          5,
+				WriteID:           "file-v2",
+				SupersedesKeyring: true,
+			})
+		}()
+
+		select {
+		case err := <-setDone:
+			t.Fatalf("FileStore.Set completed while ActivateExisting held file lock (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		require.NoError(t, <-actDone)
+		require.NoError(t, <-setDone)
+
+		got, err := s.Get(ctx, ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "access-v2-rotated", got.AccessToken, "concurrent FileStore.Set rotated tokens must remain authoritative")
+		assert.Equal(t, "refresh-v2-rotated", got.RefreshToken)
+	})
+
+	t.Run("file-direct ActivateExisting preserves SupersedesKeyring and ActiveSupersedesKeyring across keyring recovery (F5)", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is not applicable on Windows")
+		}
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		lockPath := filepath.Join(t.TempDir(), "keyring.lock")
+
+		// Seed keyring with high sequence numbers (seq 10) for Anthropic active and OpenAI old key.
+		require.NoError(t, kr.Set(ServiceName, keyringIndexUser, `{"providers":["anthropic","openai"]}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderOpenAI), `{"provider":"openai","kind":"api_key","api_key":"sk-stale-keyring","model":"gpt-4o-old","write_seq":10,"written_at":"2026-05-01T10:00:00Z","updated_at":"2026-05-01T10:00:00Z"}`))
+		require.NoError(t, kr.Set(ServiceName, providerKeyringUser(ProviderAnthropic), `{"provider":"anthropic","kind":"api_key","api_key":"sk-ant-old","write_seq":10,"written_at":"2026-05-01T10:00:00Z","updated_at":"2026-05-01T10:00:00Z"}`))
+		require.NoError(t, kr.Set(ServiceName, keyringActiveUser, `{"provider":"anthropic","active_seq":10,"updated_at":"2026-05-01T10:00:00Z"}`))
+
+		// Write superseding fallback file record (seq 1, SupersedesKeyring: true) and active (seq 1, ActiveSupersedesKeyring: true).
+		fs := newFileStoreWithOS(filePath, "linux")
+		fs.now = func() time.Time { return now }
+		require.NoError(t, fs.setActiveRecordWithMeta(ctx, Record{
+			Provider:          ProviderOpenAI,
+			Kind:              KindAPIKey,
+			APIKey:            "sk-fresh-fallback",
+			Model:             "gpt-4.1-mini",
+			WriteSeq:          1,
+			WriteID:           "fb-rec-1",
+			SupersedesKeyring: true,
+			WrittenAt:         now,
+			UpdatedAt:         now,
+		}, fileActiveMeta{
+			Provider:          ProviderOpenAI,
+			UpdatedAt:         now,
+			Seq:               1,
+			WriteID:           "fb-act-1",
+			SupersedesKeyring: true,
+		}))
+
+		// Now run file-direct ActivateExisting (e.g., ITEMIZE_DISABLE_KEYCHAIN=1) updating model.
+		direct := NewStore(StoreOptions{
+			FilePath:        filePath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			WarnWriter:      io.Discard,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now.Add(time.Minute) },
+		})
+		_, err := direct.ActivateExisting(ctx, ProviderOpenAI, strPtr("gpt-4.1"))
+		require.NoError(t, err)
+
+		// When normal keyring access resumes, fallback record and active selection must still beat seq-10 keyring.
+		recovered := NewStore(StoreOptions{
+			Keyring:         kr,
+			FilePath:        filePath,
+			KeyringLockPath: lockPath,
+			WarnWriter:      io.Discard,
+			GOOS:            "linux",
+			Now:             func() time.Time { return now.Add(2 * time.Minute) },
+		})
+		got, err := recovered.Get(ctx, ProviderOpenAI)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-fresh-fallback", got.APIKey)
+		assert.Equal(t, "gpt-4.1", got.Model)
+		active, err := recovered.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
 	})
 }

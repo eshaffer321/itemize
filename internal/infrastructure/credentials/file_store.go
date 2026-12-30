@@ -266,6 +266,20 @@ func (f *FileStore) getRecordVersionHint(provider string) (uint64, string) {
 	}
 	defer unlock()
 
+	return f.getRecordVersionHintUnlocked(key)
+}
+
+func (f *FileStore) getRecordVersionHintUnlocked(provider string) (uint64, string) {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
+		return 0, ""
+	}
+	key := normalizeProvider(provider)
+	if key == "" {
+		return 0, ""
+	}
+	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
+		return 0, ""
+	}
 	payload, loadErr := f.loadLocked()
 	if loadErr != nil {
 		return 0, ""
@@ -302,6 +316,17 @@ func (f *FileStore) retireRecordIfSuperseded(key string, replacement Record) err
 	}
 	defer unlock()
 
+	return f.retireRecordIfSupersededUnlocked(key, replacement)
+}
+
+func (f *FileStore) retireRecordIfSupersededUnlocked(key string, replacement Record) error {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
+		return nil
+	}
+	key = normalizeProvider(key)
+	if key == "" {
+		return nil
+	}
 	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
@@ -395,22 +420,28 @@ func (f *FileStore) activateExistingWithMeta(
 		if now.IsZero() {
 			now = f.now().UTC()
 		}
-		updated, prepErr := prepareActivatedRecord(key, existing, model, now)
+		updated, recordChanged, prepErr := prepareActivatedRecord(key, existing, model, now)
 		if prepErr != nil {
 			return prepErr
 		}
-		updated.WrittenAt = now
-		updated.WriteID = uuid.NewString()
-		updated.SupersedesKeyring = recordSupersedesKeyring
-		updated.ObservedFileWriteID = ""
-		if updated.WriteSeq <= existing.WriteSeq {
-			updated.WriteSeq = existing.WriteSeq + 1
-		}
-		if tomb, hasTomb := payload.Tombstones[key]; hasTomb {
-			if updated.WriteSeq <= tomb.WriteSeq {
-				updated.WriteSeq = tomb.WriteSeq + 1
+		tomb, hasTomb := payload.Tombstones[key]
+		needsRecordWrite := recordChanged || (recordSupersedesKeyring && !existing.SupersedesKeyring) || hasTomb
+		if needsRecordWrite {
+			updated.WrittenAt = now
+			updated.WriteID = uuid.NewString()
+			// Preserve an existing SupersedesKeyring marker until keyring reconciliation clears it.
+			updated.SupersedesKeyring = existing.SupersedesKeyring || recordSupersedesKeyring
+			updated.ObservedFileWriteID = ""
+			if updated.WriteSeq <= existing.WriteSeq {
+				updated.WriteSeq = existing.WriteSeq + 1
 			}
-			delete(payload.Tombstones, key)
+			if hasTomb {
+				if updated.WriteSeq <= tomb.WriteSeq {
+					updated.WriteSeq = tomb.WriteSeq + 1
+				}
+				delete(payload.Tombstones, key)
+			}
+			payload.Records[key] = updated
 		}
 		if meta.UpdatedAt.IsZero() {
 			meta.UpdatedAt = now
@@ -421,12 +452,12 @@ func (f *FileStore) activateExistingWithMeta(
 		if meta.Seq <= payload.ActiveSeq {
 			meta.Seq = payload.ActiveSeq + 1
 		}
-		payload.Records[key] = updated
 		payload.ActiveProvider = key
 		payload.ActiveUpdatedAt = meta.UpdatedAt
 		payload.ActiveSeq = meta.Seq
 		payload.ActiveWriteID = meta.WriteID
-		payload.ActiveSupersedesKeyring = meta.SupersedesKeyring
+		// Preserve an existing ActiveSupersedesKeyring marker until keyring reconciliation clears it.
+		payload.ActiveSupersedesKeyring = payload.ActiveSupersedesKeyring || meta.SupersedesKeyring
 		activated = updated
 		return nil
 	})
@@ -771,6 +802,20 @@ func (f *FileStore) getActiveMetaHint() (uint64, string) {
 		return 0, ""
 	}
 	meta, err := f.getActiveMetaFull()
+	if err != nil {
+		return 0, ""
+	}
+	return meta.Seq, meta.WriteID
+}
+
+func (f *FileStore) getActiveMetaHintUnlocked() (uint64, string) {
+	if f.goos == osWindows || strings.TrimSpace(f.path) == "" {
+		return 0, ""
+	}
+	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
+		return 0, ""
+	}
+	meta, err := f.getActiveMetaFullUnlocked()
 	if err != nil {
 		return 0, ""
 	}

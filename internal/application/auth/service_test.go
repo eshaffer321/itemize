@@ -1604,6 +1604,7 @@ func (s *blockingSetActiveStore) SetActiveRecord(ctx context.Context, rec creden
 }
 
 func TestService_SaveAPIKey(t *testing.T) {
+	testenv.Isolate(t)
 	ctx := t.Context()
 
 	t.Run("saves all supported cloud API key providers and overwrites OAuth openrouter cleanly", func(t *testing.T) {
@@ -1702,6 +1703,9 @@ func TestService_SaveAPIKey(t *testing.T) {
 		})
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseCommit()
 		blocking := &blockingSetActiveStore{Store: baseStore, entered: entered, release: release}
 		svc := NewService(blocking, nil)
 
@@ -1763,7 +1767,7 @@ func TestService_SaveAPIKey(t *testing.T) {
 		require.ErrorIs(t, err, ErrFlowNotCancellable)
 		assert.False(t, validateCalled, "committing flow must reject before running network validation")
 
-		close(release)
+		releaseCommit()
 		require.NoError(t, <-waitDone)
 	})
 
@@ -1786,6 +1790,7 @@ func TestService_SaveAPIKey(t *testing.T) {
 }
 
 func TestService_SwitchActive(t *testing.T) {
+	testenv.Isolate(t)
 	ctx := t.Context()
 	strPtr := func(s string) *string { return &s }
 
@@ -1867,6 +1872,9 @@ func TestService_SwitchActive(t *testing.T) {
 
 		entered := make(chan struct{})
 		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseCommit := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseCommit()
 		blocking := &blockingSetActiveStore{Store: baseStore, entered: entered, release: release}
 		svc := NewService(blocking, nil)
 		svc.RegisterProvider(&fakeAuthProvider{
@@ -1897,7 +1905,7 @@ func TestService_SwitchActive(t *testing.T) {
 		_, _, err = svc.SwitchActive(ctx, credentials.ProviderOpenRouter, nil)
 		require.ErrorIs(t, err, ErrFlowNotCancellable)
 
-		close(release)
+		releaseCommit()
 		require.NoError(t, <-waitDone)
 
 		// FallbackCleanupError returns both credential and cleanup error.
