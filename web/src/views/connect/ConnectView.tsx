@@ -9,6 +9,7 @@ import {
   type ConnectFlowResponse,
   type ConnectTargetResponse,
   type ConnectTargetsResponse,
+  type EffectiveBackendResponse,
   ErrCodeConflict,
   ErrCodeForbidden,
   ErrCodeLocalServerUnreachable,
@@ -31,7 +32,9 @@ import {
   getConnectFlow,
   listConnectTargets,
   listProviders,
+  saveAPIKey,
   selectLocalLLM,
+  setActiveAuth,
   startAuth,
   startConnect,
 } from "./api";
@@ -74,8 +77,61 @@ const AI_PROVIDER_LABELS: Record<string, string> = {
   gemini: "Gemini",
 };
 
+interface APIKeyProviderOption {
+  value: "openai" | "anthropic" | "gemini" | "openrouter";
+  label: string;
+  portalUrl: string;
+  portalLabel: string;
+  modelPlaceholder: string;
+}
+
+const DEFAULT_API_KEY_PROVIDER: APIKeyProviderOption = {
+  value: "openai",
+  label: "OpenAI",
+  portalUrl: "https://platform.openai.com/api-keys",
+  portalLabel: "OpenAI API keys",
+  modelPlaceholder: "Provider default (e.g. gpt-4.1-mini)",
+};
+
+const API_KEY_PROVIDERS: readonly APIKeyProviderOption[] = [
+  DEFAULT_API_KEY_PROVIDER,
+  {
+    value: "anthropic",
+    label: "Anthropic",
+    portalUrl: "https://platform.claude.com/settings/keys",
+    portalLabel: "Anthropic Console keys",
+    modelPlaceholder: "Provider default (e.g. claude-sonnet-4-5)",
+  },
+  {
+    value: "gemini",
+    label: "Gemini",
+    portalUrl: "https://aistudio.google.com/apikey",
+    portalLabel: "Google AI Studio keys",
+    modelPlaceholder: "Provider default (e.g. gemini-2.5-flash)",
+  },
+  {
+    value: "openrouter",
+    label: "OpenRouter",
+    portalUrl: "https://openrouter.ai/keys",
+    portalLabel: "OpenRouter keys",
+    modelPlaceholder: "Provider default (e.g. openrouter/free)",
+  },
+];
+
 function providerLabel(name: string): string {
   return AI_PROVIDER_LABELS[name.toLowerCase()] ?? name;
+}
+
+function isLocalProvider(cred: RedactedStatus): boolean {
+  const lower = cred.provider.toLowerCase();
+  return cred.kind === "local" || lower === "ollama" || lower === "lmstudio";
+}
+
+function canActivateCredential(cred: RedactedStatus): boolean {
+  if (cred.expired) {
+    return false;
+  }
+  return isLocalProvider(cred) || cred.has_secret;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -375,6 +431,23 @@ export function ConnectView() {
   const [disconnectBusy, setDisconnectBusy] = createSignal<Record<string, boolean>>({});
   const [credFeedback, setCredFeedback] = createSignal<ActionFeedback | null>(null);
 
+  // Cloud AI API-key form state (key input is cleared on success and unmount)
+  const [apiKeyProvider, setApiKeyProvider] = createSignal<APIKeyProviderOption["value"]>("openai");
+  const [apiKeyInput, setApiKeyInput] = createSignal("");
+  const [apiKeyModel, setApiKeyModel] = createSignal("");
+  const [savingApiKey, setSavingApiKey] = createSignal(false);
+  const [apiKeyFeedback, setApiKeyFeedback] = createSignal<ActionFeedback | null>(null);
+  const [apiKeyNotice, setApiKeyNotice] = createSignal<string | null>(null);
+  const [authShadowWarning, setAuthShadowWarning] = createSignal<{
+    provider: string;
+    message: string;
+  } | null>(null);
+
+  // Active-provider switching and inline model editor
+  const [switchingProvider, setSwitchingProvider] = createSignal<string | null>(null);
+  const [editingModelProvider, setEditingModelProvider] = createSignal<string | null>(null);
+  const [modelDraft, setModelDraft] = createSignal("");
+
   // Local LLM discovery & selection (explicit user action only)
   const [localServers, setLocalServers] = createSignal<LocalServerResponse[] | null>(null);
   const [discovering, setDiscovering] = createSignal(false);
@@ -394,6 +467,8 @@ export function ConnectView() {
   let discoverSeq = 0;
   let selectLocalSeq = 0;
   let lastAppliedSelectSeq = 0;
+  let saveApiKeySeq = 0;
+  let switchActiveSeq = 0;
 
   const connectPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const connectPollControllers = new Map<string, AbortController>();
@@ -448,6 +523,9 @@ export function ConnectView() {
   onSettled(() => {
     return () => {
       disposed = true;
+      setApiKeyInput("");
+      setApiKeyModel("");
+      setModelDraft("");
       for (const timer of connectPollTimers.values()) {
         clearTimeout(timer);
       }
@@ -532,6 +610,10 @@ export function ConnectView() {
     const lower = provider.toLowerCase();
     return st.credentials.find((c) => c.provider.toLowerCase() === lower);
   }
+
+  const selectedApiKeyOption = createMemo<APIKeyProviderOption>(
+    () => API_KEY_PROVIDERS.find((p) => p.value === apiKeyProvider()) ?? DEFAULT_API_KEY_PROVIDER,
+  );
 
   const effectiveWarnings = createMemo<string[]>(() => {
     const st = authStatus();
@@ -782,6 +864,12 @@ export function ConnectView() {
         return;
       }
       setAuthRefreshFeedback(null);
+      setAuthShadowWarning((prev) => {
+        if (!prev) {
+          return null;
+        }
+        return (data.active_provider ?? "").toLowerCase() === prev.provider ? prev : null;
+      });
       setLocalSelectionWarnings((prev) => {
         if (!prev) {
           return null;
@@ -1428,6 +1516,8 @@ export function ConnectView() {
       setLocalSelectionWarnings((prev) =>
         prev && (prev.provider === lower || prev.effectiveProvider === lower) ? null : prev,
       );
+      setAuthShadowWarning((prev) => (prev && prev.provider === lower ? null : prev));
+      setEditingModelProvider((cur) => (cur?.toLowerCase() === lower ? null : cur));
       await refreshAuthStatus();
     } catch (err) {
       if (disposed || actionSeq !== authActionSeq.get(provider)) {
@@ -1539,35 +1629,7 @@ export function ConnectView() {
         return;
       }
       lastAppliedSelectSeq = seq;
-      // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
-      const warnings = res.effective_backend.warnings ?? [];
-      setLocalSelectionWarnings(
-        warnings.length > 0
-          ? {
-              provider: res.credential.provider.toLowerCase(),
-              effectiveProvider: (res.effective_backend.provider ?? "").toLowerCase(),
-              warnings,
-            }
-          : null,
-      );
-      setAuthStatusOverride((prev) => {
-        const base = prev ?? initialAuthStatus();
-        if (base.kind !== "ok") {
-          return prev;
-        }
-        const remaining = base.data.credentials.filter(
-          (c) => c.provider.toLowerCase() !== res.credential.provider.toLowerCase(),
-        );
-        return {
-          kind: "ok",
-          data: {
-            ...base.data,
-            credentials: [...remaining, res.credential],
-            effective_backend: res.effective_backend,
-          },
-        };
-      });
-      void refreshAuthStatus();
+      applyAuthMutationResult(res.credential, res.effective_backend);
     } catch (err) {
       if (disposed || seq !== selectLocalSeq) {
         return;
@@ -1587,6 +1649,178 @@ export function ConnectView() {
         setSelectingLocalFlag(key, false);
       }
     }
+  }
+
+  function applyAuthMutationResult(
+    cred: RedactedStatus,
+    effectiveBackend: EffectiveBackendResponse,
+    shadowWarning?: string,
+  ) {
+    // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
+    const warnings = effectiveBackend.warnings ?? [];
+    setLocalSelectionWarnings(
+      warnings.length > 0
+        ? {
+            provider: cred.provider.toLowerCase(),
+            effectiveProvider: (effectiveBackend.provider ?? "").toLowerCase(),
+            warnings,
+          }
+        : null,
+    );
+    const trimmedShadow = shadowWarning?.trim() ?? "";
+    setAuthShadowWarning(
+      trimmedShadow.length > 0
+        ? { provider: cred.provider.toLowerCase(), message: trimmedShadow }
+        : null,
+    );
+    setAuthStatusOverride((prev) => {
+      const base = prev ?? initialAuthStatus();
+      if (base.kind !== "ok") {
+        return prev;
+      }
+      const remaining = base.data.credentials.filter(
+        (c) => c.provider.toLowerCase() !== cred.provider.toLowerCase(),
+      );
+      const nextCreds = [...remaining, cred].sort((a, b) => a.provider.localeCompare(b.provider));
+      return {
+        kind: "ok",
+        data: {
+          ...base.data,
+          active_provider: cred.provider,
+          credentials: nextCreds,
+          effective_backend: effectiveBackend,
+        },
+      };
+    });
+    void refreshAuthStatus();
+  }
+
+  async function handleSaveAPIKey(e: SubmitEvent) {
+    e.preventDefault();
+    if (savingApiKey()) {
+      return;
+    }
+    const provider = apiKeyProvider();
+    const trimmedKey = apiKeyInput().trim();
+    if (!trimmedKey) {
+      setApiKeyFeedback({ kind: "error", message: "Enter an API key before saving." });
+      return;
+    }
+    const trimmedModel = apiKeyModel().trim();
+    const seq = ++saveApiKeySeq;
+    const actionSeq = nextAuthActionSeq(provider);
+    setApiKeyFeedback(null);
+    setApiKeyNotice(null);
+    setCredFeedback(null);
+    setSavingApiKey(true);
+    try {
+      const res = await saveAPIKey({
+        provider,
+        api_key: trimmedKey,
+        ...(trimmedModel ? { model: trimmedModel } : {}),
+      });
+      if (disposed || seq !== saveApiKeySeq) {
+        return;
+      }
+      // Clear secret input immediately once saved.
+      setApiKeyInput("");
+      setApiKeyModel("");
+      if (actionSeq === authActionSeq.get(provider)) {
+        stopAuthPoll(provider);
+        removeAuthFlow(provider);
+      }
+      setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
+      setEditingModelProvider((cur) => (cur?.toLowerCase() === provider ? null : cur));
+      applyAuthMutationResult(res.credential, res.effective_backend, res.shadow_warning);
+      setApiKeyNotice(`Saved and activated ${providerLabel(res.credential.provider)}.`);
+    } catch (err) {
+      if (disposed || seq !== saveApiKeySeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setApiKeyFeedback({ kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed && seq === saveApiKeySeq) {
+        setSavingApiKey(false);
+      }
+    }
+  }
+
+  async function handleSwitchActive(provider: string, model?: string) {
+    if (
+      switchingProvider() !== null ||
+      authBusy()[provider] ||
+      disconnectBusy()[`cred:${provider}`]
+    ) {
+      return;
+    }
+    const seq = ++switchActiveSeq;
+    setCredFeedback(null);
+    setApiKeyNotice(null);
+    setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
+    setSwitchingProvider(provider);
+    try {
+      const res = await setActiveAuth(model === undefined ? { provider } : { provider, model });
+      if (disposed || seq !== switchActiveSeq) {
+        return;
+      }
+      if (editingModelProvider()?.toLowerCase() === provider.toLowerCase()) {
+        setEditingModelProvider(null);
+        setModelDraft("");
+      }
+      applyAuthMutationResult(res.credential, res.effective_backend, res.shadow_warning);
+    } catch (err) {
+      if (disposed || seq !== switchActiveSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setCredFeedback({ kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed && seq === switchActiveSeq) {
+        setSwitchingProvider(null);
+      }
+    }
+  }
+
+  function openModelEditor(cred: RedactedStatus) {
+    setCredFeedback(null);
+    setConfirmDisconnectKey(null);
+    setEditingModelProvider(cred.provider);
+    setModelDraft(cred.model ?? "");
+  }
+
+  function closeModelEditor() {
+    setEditingModelProvider(null);
+    setModelDraft("");
+  }
+
+  function handleSaveModelEdit(e: SubmitEvent, cred: RedactedStatus) {
+    e.preventDefault();
+    const trimmed = modelDraft().trim();
+    if (isLocalProvider(cred) && trimmed.length === 0) {
+      setCredFeedback({
+        kind: "error",
+        message: `Enter a non-empty model name for ${providerLabel(cred.provider)}.`,
+      });
+      return;
+    }
+    void handleSwitchActive(cred.provider, trimmed);
   }
 
   return (
@@ -2051,6 +2285,13 @@ export function ConnectView() {
                     <dd>{st().storage}</dd>
                   </div>
                 </dl>
+                <Show when={authShadowWarning()}>
+                  {(shadow) => (
+                    <p role="status" class="notice-banner">
+                      {shadow().message}
+                    </p>
+                  )}
+                </Show>
                 <Show when={effectiveWarnings().length > 0}>
                   <ul class="connect-warnings">
                     <For each={effectiveWarnings()}>{(warning) => <li>{warning}</li>}</For>
@@ -2218,6 +2459,101 @@ export function ConnectView() {
               </div>
 
               <div class="connect-subsection">
+                <h3>API keys</h3>
+                <article class="card connect-card">
+                  <div class="connect-card-head">
+                    <h4 class="connect-card-title">Enter an AI provider API key</h4>
+                    <a
+                      href={selectedApiKeyOption().portalUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="connect-portal-link"
+                    >
+                      Get key ({selectedApiKeyOption().portalLabel})
+                    </a>
+                  </div>
+                  <form class="connect-apikey-form" onSubmit={(e) => void handleSaveAPIKey(e)}>
+                    <div class="connect-apikey-fields">
+                      <div class="field">
+                        <label for="api-key-provider">Provider</label>
+                        <select
+                          id="api-key-provider"
+                          class="select"
+                          value={apiKeyProvider()}
+                          disabled={savingApiKey()}
+                          onChange={(e) => {
+                            const val = e.currentTarget.value as APIKeyProviderOption["value"];
+                            setApiKeyProvider(val);
+                            setApiKeyFeedback(null);
+                            setApiKeyNotice(null);
+                          }}
+                        >
+                          <For each={API_KEY_PROVIDERS}>
+                            {(opt) => <option value={opt.value}>{opt.label}</option>}
+                          </For>
+                        </select>
+                      </div>
+                      <div class="field connect-apikey-secret-field">
+                        <label for="api-key-secret">API key</label>
+                        <input
+                          id="api-key-secret"
+                          type="password"
+                          class="input"
+                          autocomplete="off"
+                          spellcheck={false}
+                          placeholder="Paste API key"
+                          value={apiKeyInput()}
+                          disabled={savingApiKey()}
+                          onInput={(e) => setApiKeyInput(e.currentTarget.value)}
+                        />
+                      </div>
+                      <div class="field">
+                        <label for="api-key-model">Default model (optional)</label>
+                        <input
+                          id="api-key-model"
+                          type="text"
+                          class="input"
+                          autocomplete="off"
+                          spellcheck={false}
+                          placeholder={selectedApiKeyOption().modelPlaceholder}
+                          value={apiKeyModel()}
+                          disabled={savingApiKey()}
+                          onInput={(e) => setApiKeyModel(e.currentTarget.value)}
+                        />
+                      </div>
+                    </div>
+                    <div class="connect-actions">
+                      <button
+                        type="submit"
+                        class="btn-primary"
+                        disabled={savingApiKey()}
+                        aria-busy={savingApiKey() ? "true" : "false"}
+                      >
+                        {savingApiKey() ? "Verifying…" : "Save & verify key"}
+                      </button>
+                    </div>
+                  </form>
+                  <Show when={apiKeyNotice()}>
+                    {(msg) => (
+                      <p role="status" class="notice-banner">
+                        {msg()}
+                      </p>
+                    )}
+                  </Show>
+                  <Show when={apiKeyFeedback()}>
+                    {(fb) => (
+                      <p
+                        role={fb().kind === "unavailable" ? "status" : "alert"}
+                        class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+                      >
+                        {fb().message}
+                      </p>
+                    )}
+                  </Show>
+                </article>
+              </div>
+
+              <div class="connect-subsection">
                 <h3>Saved credentials</h3>
                 <Show when={credFeedback()}>
                   {(fb) => (
@@ -2238,11 +2574,24 @@ export function ConnectView() {
                       {(cred) => {
                         const confirmKey = () => `cred:${cred.provider}`;
                         const disconnecting = () => Boolean(disconnectBusy()[confirmKey()]);
+                        const isActive = () =>
+                          (st().active_provider ?? "").toLowerCase() ===
+                          cred.provider.toLowerCase();
+                        const canActivate = () => canActivateCredential(cred);
+                        const isEditingModel = () =>
+                          editingModelProvider()?.toLowerCase() === cred.provider.toLowerCase();
+                        const isSwitching = () => switchingProvider() !== null;
+                        const isBusy = () =>
+                          Boolean(authBusy()[cred.provider]) || disconnecting() || isSwitching();
+                        const modelInputId = () => `cred-model-${cred.provider.toLowerCase()}`;
                         return (
                           <li class="connect-cred-row">
                             <div class="connect-cred-main">
                               <div class="connect-cred-info">
                                 <strong>{providerLabel(cred.provider)}</strong>
+                                <Show when={isActive()}>
+                                  <StatusBadge tone="ok">Active</StatusBadge>
+                                </Show>
                                 <StatusBadge tone="muted">{cred.kind}</StatusBadge>
                                 <Show when={cred.expired}>
                                   <StatusBadge tone="fail">Expired</StatusBadge>
@@ -2265,16 +2614,94 @@ export function ConnectView() {
                                 </Show>
                               </div>
                               <Show when={confirmDisconnectKey() !== confirmKey()}>
-                                <button
-                                  type="button"
-                                  class="btn-secondary"
-                                  disabled={Boolean(authBusy()[cred.provider]) || disconnecting()}
-                                  onClick={() => setConfirmDisconnectKey(confirmKey())}
-                                >
-                                  Disconnect
-                                </button>
+                                <div class="connect-actions">
+                                  <Show when={!isActive()}>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary"
+                                      disabled={!canActivate() || isBusy()}
+                                      onClick={() => void handleSwitchActive(cred.provider)}
+                                    >
+                                      {switchingProvider() === cred.provider
+                                        ? "Switching…"
+                                        : "Set active"}
+                                    </button>
+                                  </Show>
+                                  <Show when={!isEditingModel()}>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary"
+                                      disabled={!canActivate() || isBusy()}
+                                      onClick={() => openModelEditor(cred)}
+                                    >
+                                      Edit model
+                                    </button>
+                                  </Show>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={isBusy()}
+                                    onClick={() => setConfirmDisconnectKey(confirmKey())}
+                                  >
+                                    Disconnect
+                                  </button>
+                                </div>
                               </Show>
                             </div>
+                            <Show when={isEditingModel()}>
+                              <form
+                                class="connect-model-editor"
+                                onSubmit={(e) => handleSaveModelEdit(e, cred)}
+                              >
+                                <div class="field">
+                                  <label for={modelInputId()}>
+                                    Model for {providerLabel(cred.provider)}
+                                  </label>
+                                  <input
+                                    id={modelInputId()}
+                                    type="text"
+                                    class="input"
+                                    autocomplete="off"
+                                    spellcheck={false}
+                                    placeholder={
+                                      isLocalProvider(cred)
+                                        ? "Required local model"
+                                        : "Provider default"
+                                    }
+                                    value={modelDraft()}
+                                    disabled={isSwitching()}
+                                    onInput={(e) => setModelDraft(e.currentTarget.value)}
+                                  />
+                                </div>
+                                <div class="connect-actions">
+                                  <button
+                                    type="submit"
+                                    class="btn-primary"
+                                    disabled={isSwitching()}
+                                  >
+                                    {switchingProvider() === cred.provider ? "Saving…" : "Save"}
+                                  </button>
+                                  <Show when={!isLocalProvider(cred)}>
+                                    <button
+                                      type="button"
+                                      class="btn-secondary"
+                                      disabled={isSwitching()}
+                                      onClick={() => void handleSwitchActive(cred.provider, "")}
+                                    >
+                                      Reset to default
+                                    </button>
+                                  </Show>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={isSwitching()}
+                                    onClick={closeModelEditor}
+                                  >
+                                    Cancel
+                                  </button>
+                                </div>
+                              </form>
+                            </Show>
                             <Show when={confirmDisconnectKey() === confirmKey()}>
                               <section
                                 class="inline-confirm"
