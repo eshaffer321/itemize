@@ -69,6 +69,40 @@ func TestLoadOrEnv_RecordsConfigPath(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, defPath, target)
 	})
+
+	t.Run("failed cwd config.yaml retains ConfigPath and never falls back to home config", func(t *testing.T) {
+		testenv.Isolate(t)
+		wd, err := os.Getwd()
+		require.NoError(t, err)
+
+		cwdCfg := filepath.Join(wd, "config.yaml")
+		broken := "categorizer:\n  rules: [unclosed\n"
+		require.NoError(t, os.WriteFile(cwdCfg, []byte(broken), 0600))
+
+		cfg := LoadOrEnv()
+		require.Error(t, cfg.LoadError)
+		assert.False(t, cfg.FromConfigFile)
+		assert.Equal(t, cwdCfg, cfg.ConfigPath)
+
+		target, err := ResolveRulesConfigPath(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, cwdCfg, target)
+
+		_, err = AppendRuleInFile(target, CategorizationRule{Exact: "milk", Category: "Groceries"})
+		require.ErrorIs(t, err, ErrInvalidRuleConfig)
+
+		homeCfg, err := DefaultConfigPath()
+		require.NoError(t, err)
+		assert.NoFileExists(t, homeCfg, "failed cwd config must never create ~/.itemize/config.yaml")
+
+		after, readErr := os.ReadFile(cwdCfg)
+		require.NoError(t, readErr)
+		assert.Equal(t, broken, string(after))
+
+		// Manual Config with LoadError and no ConfigPath refuses fallback too.
+		_, err = ResolveRulesConfigPath(&Config{LoadError: ErrInvalidRuleConfig})
+		require.ErrorIs(t, err, ErrInvalidRuleConfig)
+	})
 }
 
 func TestCloneConfig_DeepCopiesCategorizerRules(t *testing.T) {
@@ -207,6 +241,159 @@ func TestAppendRuleInFile_CreatesDefaultConfigOnEnvOnlyStartup(t *testing.T) {
 	assert.Equal(t, targetPath, reloaded.ConfigPath)
 	require.Len(t, reloaded.Categorizer.Rules, 1)
 	assert.Equal(t, "kirkland milk", reloaded.Categorizer.Rules[0].Exact)
+}
+
+func TestAppendRuleInFile_EnvOnlyProviderSettingsSurviveRestart(t *testing.T) {
+	testenv.Isolate(t)
+	t.Setenv("WALMART_MAX_ORDERS", "1")
+	t.Setenv("WALMART_LOOKBACK_DAYS", "30")
+	t.Setenv("COSTCO_LOOKBACK_DAYS", "7")
+	t.Setenv("COSTCO_MAX_ORDERS", "2")
+	t.Setenv("AMAZON_LOOKBACK_DAYS", "21")
+	t.Setenv("AMAZON_MAX_ORDERS", "4")
+	t.Setenv("AMAZON_ACCOUNT_NAME", "personal")
+	t.Setenv("AMAZON_COOKIE_FILE", "/tmp/amz-cookies.json")
+	t.Setenv("TARGET_LOOKBACK_DAYS", "10")
+	t.Setenv("TARGET_MAX_ORDERS", "3")
+	t.Setenv("TARGET_ACCOUNT_NAME", "partner")
+	t.Setenv("HOMEDEPOT_LOOKBACK_DAYS", "18")
+	t.Setenv("HOMEDEPOT_MAX_ORDERS", "5")
+
+	beforeCfg := LoadOrEnv()
+	assert.False(t, beforeCfg.FromConfigFile)
+	assert.Equal(t, 1, beforeCfg.Providers.Walmart.MaxOrders)
+	assert.Equal(t, 30, beforeCfg.Providers.Walmart.LookbackDays)
+
+	targetPath, err := ResolveRulesConfigPath(beforeCfg)
+	require.NoError(t, err)
+	_, err = AppendRuleInFile(targetPath, CategorizationRule{
+		Exact:    "oat milk",
+		Category: "Groceries",
+	})
+	require.NoError(t, err)
+
+	// Simulate restart: LoadOrEnv now loads the newly created ~/.itemize/config.yaml.
+	afterCfg := LoadOrEnv()
+	assert.True(t, afterCfg.FromConfigFile)
+	assert.Equal(t, targetPath, afterCfg.ConfigPath)
+	require.Len(t, afterCfg.Categorizer.Rules, 1)
+	assert.Equal(t, 1, afterCfg.Providers.Walmart.MaxOrders)
+	assert.Equal(t, 30, afterCfg.Providers.Walmart.LookbackDays)
+	assert.Equal(t, 7, afterCfg.Providers.Costco.LookbackDays)
+	assert.Equal(t, 2, afterCfg.Providers.Costco.MaxOrders)
+	assert.Equal(t, 21, afterCfg.Providers.Amazon.LookbackDays)
+	assert.Equal(t, 4, afterCfg.Providers.Amazon.MaxOrders)
+	assert.Equal(t, "personal", afterCfg.Providers.Amazon.AccountName)
+	assert.Equal(t, "/tmp/amz-cookies.json", afterCfg.Providers.Amazon.CookieFile)
+	assert.Equal(t, 10, afterCfg.Providers.Target.LookbackDays)
+	assert.Equal(t, 3, afterCfg.Providers.Target.MaxOrders)
+	assert.Equal(t, "partner", afterCfg.Providers.Target.AccountName)
+	assert.Equal(t, 18, afterCfg.Providers.HomeDepot.LookbackDays)
+	assert.Equal(t, 5, afterCfg.Providers.HomeDepot.MaxOrders)
+
+	// Explicit YAML values still take precedence over env fallbacks.
+	explicitPath := filepath.Join(t.TempDir(), "explicit.yaml")
+	require.NoError(t, os.WriteFile(explicitPath, []byte("providers:\n  walmart:\n    lookback_days: 9\n    max_orders: 6\n"), 0600))
+	explicitCfg := LoadOrEnv_WithPath(explicitPath)
+	assert.Equal(t, 9, explicitCfg.Providers.Walmart.LookbackDays)
+	assert.Equal(t, 6, explicitCfg.Providers.Walmart.MaxOrders)
+}
+
+func TestAppendRuleInFile_RejectsEnvPlaceholdersAllowsDollarPrices(t *testing.T) {
+	testenv.Isolate(t)
+	t.Setenv("OPENAI_API_KEY", "sk-super-secret")
+	t.Setenv("MONARCH_COOKIE", "session_id=topsecret")
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, tc := range []CategorizationRule{
+		{Exact: "${OPENAI_API_KEY}", Category: "Groceries"},
+		{Contains: "$MONARCH_COOKIE", Category: "Groceries"},
+		{Exact: "$HOME milk", Category: "Groceries"},
+		{Exact: "Shirt $Sale", Category: "Clothing"},
+		{Exact: "milk", Category: "${OPENAI_API_KEY}"},
+	} {
+		_, err := AppendRuleInFile(path, tc)
+		require.ErrorIs(t, err, ErrInvalidRuleInput, "expected rejection for %+v", tc)
+	}
+	assert.NoFileExists(t, path)
+
+	// Literal dollar prices like "$5" or "$12.99" do not match $VAR syntax and round-trip cleanly.
+	rules, err := AppendRuleInFile(path, CategorizationRule{
+		Exact:    "$5 rotisserie chicken",
+		Category: "Groceries",
+	})
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "$5 rotisserie chicken", rules[0].Exact)
+
+	reloaded := LoadOrEnv_WithPath(path)
+	require.Len(t, reloaded.Categorizer.Rules, 1)
+	assert.Equal(t, "$5 rotisserie chicken", reloaded.Categorizer.Rules[0].Exact)
+}
+
+func TestAppendRuleInFile_RegexDuplicatePreservesCaseSensitivity(t *testing.T) {
+	testenv.Isolate(t)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+
+	_, err := AppendRuleInFile(path, CategorizationRule{Regex: `\d+`, Category: "Digits"})
+	require.NoError(t, err)
+
+	// \D+ is semantically opposite to \d+ and must not be rejected as a duplicate.
+	rules, err := AppendRuleInFile(path, CategorizationRule{Regex: `\D+`, Category: "NonDigits"})
+	require.NoError(t, err)
+	require.Len(t, rules, 2)
+
+	// Exact same case regex is still rejected as duplicate.
+	_, err = AppendRuleInFile(path, CategorizationRule{Regex: `\d+`, Category: "Other"})
+	require.ErrorIs(t, err, ErrDuplicateRule)
+}
+
+func TestAppendRuleInFile_RejectsYAMLMergeKeysWithoutDataLoss(t *testing.T) {
+	testenv.Isolate(t)
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name: "categorizer rules populated via merge key",
+			content: `defaults: &defaults
+  rules:
+    - exact: milk
+      category: Groceries
+categorizer:
+  <<: *defaults
+`,
+		},
+		{
+			name: "root categorizer populated via merge key",
+			content: `base: &base
+  categorizer:
+    provider: openai
+    rules:
+      - exact: milk
+        category: Groceries
+<<: *base
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.content), 0600))
+
+			_, err := AppendRuleInFile(path, CategorizationRule{
+				Contains: "coffee",
+				Category: "Beverages",
+			})
+			require.ErrorIs(t, err, ErrInvalidRuleConfig)
+
+			after, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.Equal(t, tc.content, string(after), "merge-key config.yaml must remain untouched")
+		})
+	}
 }
 
 func TestAppendRuleInFile_SpecialYAMLCharactersRoundTrip(t *testing.T) {

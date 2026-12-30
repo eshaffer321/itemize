@@ -1241,6 +1241,7 @@ func TestRunServe_RulesEndpointsAndLiveSyncWiring(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "monarch_rules_serve.db")
 	cfgPath := filepath.Join(dir, "config.yaml")
+	ownersPath := filepath.Join(dir, "owners.yaml")
 	require.NoError(t, os.WriteFile(cfgPath, []byte(`# Comment preserved
 monarch:
   cookie: "${MONARCH_COOKIE}"
@@ -1260,7 +1261,11 @@ categorizer:
 			_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+		if bytes.Contains(body, []byte("allTransactions")) {
+			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"myHousehold":{"id":"hh-1","name":"Shaffer Household","users":[{"id":"u-1","name":"Erick Shaffer","displayName":"Erick","email":"erick@example.com"}]}}}`))
 	}))
 	t.Cleanup(monarchSrv.Close)
 
@@ -1271,6 +1276,7 @@ categorizer:
 	require.NoError(t, err)
 
 	var seenRules []config.CategorizationRule
+	var seenOwner string
 	var seenMu sync.Mutex
 	deps := serveDeps{
 		openStorage: func(path string) (storage.Repository, error) {
@@ -1279,8 +1285,18 @@ categorizer:
 		initClients: func(c *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
 			seenMu.Lock()
 			seenRules = append([]config.CategorizationRule(nil), c.Categorizer.Rules...)
+			seenOwner = c.ResolveTargetOwner("walmart", "", false)
 			seenMu.Unlock()
 			return &clients.Clients{Monarch: monarchClient}, nil
+		},
+		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
+			return monarchClient, nil
+		},
+		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		},
+		ownersPath: func() (string, error) {
+			return ownersPath, nil
 		},
 		rulesPath: func(c *config.Config) (string, error) {
 			return config.ResolveRulesConfigPath(c)
@@ -1298,13 +1314,21 @@ categorizer:
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
 
-	// Accept a new rule via POST /api/rules.
+	// Update owner via PUT /api/owners/walmart AND accept a new rule via POST /api/rules.
+	putReq, err := http.NewRequest(http.MethodPut, baseURL+"/api/owners/walmart", bytes.NewBufferString(`{"owner":"Erick"}`))
+	require.NoError(t, err)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := httpClient.Do(putReq)
+	require.NoError(t, err)
+	defer putResp.Body.Close()
+	require.Equal(t, http.StatusOK, putResp.StatusCode)
+
 	postResp, err := httpClient.Post(baseURL+"/api/rules", "application/json", bytes.NewBufferString(`{"contains":"sparkling water","category":"Beverages"}`))
 	require.NoError(t, err)
 	defer postResp.Body.Close()
 	require.Equal(t, http.StatusCreated, postResp.StatusCode)
 
-	// Trigger POST /api/sync and verify initClients receives the live 2-rule snapshot.
+	// Trigger POST /api/sync and verify initClients receives BOTH the live owner AND the live 2-rule snapshot.
 	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
 	require.NoError(t, err)
 	defer syncResp.Body.Close()
@@ -1326,6 +1350,7 @@ categorizer:
 	}, 5*time.Second, 20*time.Millisecond)
 
 	seenMu.Lock()
+	assert.Equal(t, "Erick", seenOwner, "rulesSvc.ApplyToConfig must preserve live owners from ownersSvc.EffectiveConfig")
 	require.Len(t, seenRules, 2)
 	assert.Equal(t, "rotisserie chicken", seenRules[0].Exact)
 	assert.Equal(t, "sparkling water", seenRules[1].Contains)

@@ -14,6 +14,9 @@ import (
 )
 
 var (
+	// ErrInvalidRuleInput indicates malformed or unsupported rule fields supplied
+	// by a caller (such as env-var placeholder syntax or invalid match spec).
+	ErrInvalidRuleInput = errors.New("invalid categorization rule")
 	// ErrDuplicateRule indicates a categorization rule with the same normalized
 	// (match_type, pattern, provider) already exists in config.yaml.
 	ErrDuplicateRule = errors.New("categorization rule already exists")
@@ -27,10 +30,17 @@ var (
 // categorization rules. When cfg was loaded from a file (./config.yaml or
 // ~/.itemize/config.yaml), that exact path is returned; env-only startups
 // target DefaultConfigPath() (~/.itemize/config.yaml) and never create
-// ./config.yaml in an arbitrary working directory.
+// ./config.yaml in an arbitrary working directory. If cfg recorded a startup
+// LoadError without a retained ConfigPath, persistence is rejected so a failed
+// config load is never silently treated as an env-only startup.
 func ResolveRulesConfigPath(cfg *Config) (string, error) {
-	if cfg != nil && strings.TrimSpace(cfg.ConfigPath) != "" {
-		return filepath.Clean(cfg.ConfigPath), nil
+	if cfg != nil {
+		if strings.TrimSpace(cfg.ConfigPath) != "" {
+			return filepath.Clean(cfg.ConfigPath), nil
+		}
+		if cfg.LoadError != nil {
+			return "", fmt.Errorf("%w: startup config.yaml failed to load", ErrInvalidRuleConfig)
+		}
 	}
 	return DefaultConfigPath()
 }
@@ -75,7 +85,7 @@ func NormalizeRuleKey(r CategorizationRule) (matchType, pattern, provider string
 	if regexPattern != "" {
 		count++
 		matchType = "regex"
-		pattern = strings.ToLower(regexPattern)
+		pattern = regexPattern
 	}
 	if count != 1 {
 		return "", "", ""
@@ -104,8 +114,15 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 		Provider: strings.ToLower(strings.TrimSpace(rule.Provider)),
 		Category: strings.TrimSpace(rule.Category),
 	}
+	if ContainsEnvPlaceholder(cleanRule.Exact) ||
+		ContainsEnvPlaceholder(cleanRule.Contains) ||
+		ContainsEnvPlaceholder(cleanRule.Regex) ||
+		ContainsEnvPlaceholder(cleanRule.Provider) ||
+		ContainsEnvPlaceholder(cleanRule.Category) {
+		return nil, fmt.Errorf("%w: rule fields must not contain environment variable placeholders ($VAR or ${VAR})", ErrInvalidRuleInput)
+	}
 	if _, err := CompileCategorizerRules([]CategorizationRule{cleanRule}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRuleInput, err)
 	}
 
 	unlock, err := procguard.LockPath(cleanPath, nil)
@@ -155,14 +172,22 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 	for _, ex := range existingRules {
 		exType, exPattern, exProvider := NormalizeRuleKey(ex)
 		if exType != "" && exType == wantType && exPattern == wantPattern && exProvider == wantProvider {
-			return nil, fmt.Errorf("%w: %s rule for %q already exists", ErrDuplicateRule, wantType, ruleDisplayPattern(cleanRule))
+			// Return the freshly decoded on-disk rules alongside ErrDuplicateRule so
+			// in-memory services can refresh after external config.yaml edits.
+			return existingRules, fmt.Errorf("%w: %s rule for %q already exists", ErrDuplicateRule, wantType, ruleDisplayPattern(cleanRule))
 		}
 	}
 
 	root := ensureDocumentMapping(&doc)
+	if !hasMappingKey(root, "categorizer") && hasMergeKey(root) {
+		return nil, fmt.Errorf("%w: cannot edit config.yaml that populates root keys via YAML merge key (<<)", ErrInvalidRuleConfig)
+	}
 	catMap, err := ensureMappingChild(root, "categorizer")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRuleConfig, err)
+	}
+	if !hasMappingKey(catMap, "rules") && hasMergeKey(catMap) {
+		return nil, fmt.Errorf("%w: cannot edit config.yaml that populates categorizer keys via YAML merge key (<<)", ErrInvalidRuleConfig)
 	}
 	rulesSeq, err := ensureSequenceChild(catMap, "rules")
 	if err != nil {
@@ -186,6 +211,9 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRuleConfig, err)
 	}
+	if len(decoded.Categorizer.Rules) != len(existingRules)+1 {
+		return nil, fmt.Errorf("%w: encoded categorizer.rules count changed unexpectedly", ErrInvalidRuleConfig)
+	}
 	if _, err := CompileCategorizerRules(decoded.Categorizer.Rules); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidRuleConfig, err)
 	}
@@ -194,6 +222,31 @@ func AppendRuleInFile(path string, rule CategorizationRule) ([]CategorizationRul
 		return nil, err
 	}
 	return decoded.Categorizer.Rules, nil
+}
+
+func hasMappingKey(m *yaml.Node, key string) bool {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMergeKey(m *yaml.Node) bool {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := m.Content[i]
+		if k.Tag == "!!merge" || k.Value == "<<" {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeConfigBytes(data []byte) (*Config, error) {

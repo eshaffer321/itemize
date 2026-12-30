@@ -356,17 +356,26 @@ func loadRaw(path string) (*Config, error) {
 		return nil, err
 	}
 	cfg.FromConfigFile = true
-	cleanPath := filepath.Clean(path)
-	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
-		cfg.ConfigPath = absPath
-	} else {
-		cfg.ConfigPath = cleanPath
-	}
+	cfg.ConfigPath = resolveAbsConfigPath(path)
 
 	return &cfg, nil
 }
 
+func resolveAbsConfigPath(path string) string {
+	cleanPath := filepath.Clean(path)
+	if absPath, absErr := filepath.Abs(cleanPath); absErr == nil {
+		return absPath
+	}
+	return cleanPath
+}
+
 var envPlaceholderPattern = regexp.MustCompile(`\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*`)
+
+// ContainsEnvPlaceholder reports whether s contains ${VAR} or $VAR placeholder
+// syntax that expandYAMLNodeEnv would expand from process environment variables.
+func ContainsEnvPlaceholder(s string) bool {
+	return envPlaceholderPattern.MatchString(s)
+}
 
 // expandYAMLNodeEnv expands ${VAR} / $VAR inside YAML scalar nodes after YAML
 // lexing so special characters (quotes, backslashes, hashes) in secret env vars
@@ -613,9 +622,12 @@ func escapeFileURIPath(p string) string {
 // MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
 // MONARCH_REVIEW_LOW_CONFIDENCE, MONARCH_INCLUDE_ORDER_LINKS, ITEMIZE_API_TOKEN,
 // and ITEMIZE_API_ALLOWED_ORIGINS environment variables override config.yaml values.
-// HOMEDEPOT_COOKIE_FILE and COSTCO_ACCOUNT_NAME apply only when config.yaml sets no value.
-// If path exists on disk but fails to parse, LoadWarning is recorded on the
-// returned Config instead of silently hiding the broken file.
+// Provider lookback/max/account/cookie-file environment variables apply when
+// unset in config.yaml so creating a minimal rules-only config.yaml preserves
+// env-configured provider defaults across restarts.
+// If path exists on disk but fails to parse, LoadWarning and LoadError are
+// recorded on the returned Config (alongside ConfigPath) instead of silently
+// hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
 	return loadOrEnvWithPath(path, false)
 }
@@ -707,12 +719,7 @@ func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 		if b := getEnvBoolPtr("MONARCH_INCLUDE_ORDER_LINKS"); b != nil {
 			cfg.Monarch.IncludeOrderLinks = b
 		}
-		if cfg.Providers.HomeDepot.CookieFile == "" {
-			cfg.Providers.HomeDepot.CookieFile = strings.TrimSpace(os.Getenv("HOMEDEPOT_COOKIE_FILE"))
-		}
-		if strings.TrimSpace(cfg.Providers.Costco.AccountName) == "" {
-			cfg.Providers.Costco.AccountName = strings.TrimSpace(os.Getenv("COSTCO_ACCOUNT_NAME"))
-		}
+		applyProviderEnvFallbacks(cfg)
 		mergeDefaultOwnersOverlay(cfg)
 		applyServerEnvOverrides(cfg)
 		return cfg
@@ -720,12 +727,68 @@ func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 
 	fallback := LoadFromEnv()
 	if !errors.Is(err, os.ErrNotExist) {
+		fallback.ConfigPath = resolveAbsConfigPath(path)
 		fallback.LoadError = fmt.Errorf("failed to parse %s: %w", path, err)
 		prependLoadWarning(fallback, fallback.LoadError.Error())
 		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadError)
 	}
 	mergeDefaultOwnersOverlay(fallback)
 	return fallback
+}
+
+// applyProviderEnvFallbacks fills unset (zero/blank) provider settings from
+// environment variables so creating a minimal rules-only ~/.itemize/config.yaml
+// never drops env-configured provider defaults across restarts, while explicit
+// config.yaml values continue to take precedence.
+func applyProviderEnvFallbacks(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Providers.Walmart.LookbackDays == 0 {
+		cfg.Providers.Walmart.LookbackDays = getEnvInt("WALMART_LOOKBACK_DAYS", 0)
+	}
+	if cfg.Providers.Walmart.MaxOrders == 0 {
+		cfg.Providers.Walmart.MaxOrders = getEnvInt("WALMART_MAX_ORDERS", 0)
+	}
+	if cfg.Providers.Costco.LookbackDays == 0 {
+		cfg.Providers.Costco.LookbackDays = getEnvInt("COSTCO_LOOKBACK_DAYS", 0)
+	}
+	if cfg.Providers.Costco.MaxOrders == 0 {
+		cfg.Providers.Costco.MaxOrders = getEnvInt("COSTCO_MAX_ORDERS", 0)
+	}
+	if strings.TrimSpace(cfg.Providers.Costco.AccountName) == "" {
+		cfg.Providers.Costco.AccountName = strings.TrimSpace(os.Getenv("COSTCO_ACCOUNT_NAME"))
+	}
+	if cfg.Providers.Amazon.LookbackDays == 0 {
+		cfg.Providers.Amazon.LookbackDays = getEnvInt("AMAZON_LOOKBACK_DAYS", 0)
+	}
+	if cfg.Providers.Amazon.MaxOrders == 0 {
+		cfg.Providers.Amazon.MaxOrders = getEnvInt("AMAZON_MAX_ORDERS", 0)
+	}
+	if strings.TrimSpace(cfg.Providers.Amazon.AccountName) == "" {
+		cfg.Providers.Amazon.AccountName = strings.TrimSpace(os.Getenv("AMAZON_ACCOUNT_NAME"))
+	}
+	if strings.TrimSpace(cfg.Providers.Amazon.CookieFile) == "" {
+		cfg.Providers.Amazon.CookieFile = strings.TrimSpace(os.Getenv("AMAZON_COOKIE_FILE"))
+	}
+	if cfg.Providers.Target.LookbackDays == 0 {
+		cfg.Providers.Target.LookbackDays = getEnvInt("TARGET_LOOKBACK_DAYS", 0)
+	}
+	if cfg.Providers.Target.MaxOrders == 0 {
+		cfg.Providers.Target.MaxOrders = getEnvInt("TARGET_MAX_ORDERS", 0)
+	}
+	if strings.TrimSpace(cfg.Providers.Target.AccountName) == "" {
+		cfg.Providers.Target.AccountName = strings.TrimSpace(os.Getenv("TARGET_ACCOUNT_NAME"))
+	}
+	if cfg.Providers.HomeDepot.LookbackDays == 0 {
+		cfg.Providers.HomeDepot.LookbackDays = getEnvInt("HOMEDEPOT_LOOKBACK_DAYS", 0)
+	}
+	if cfg.Providers.HomeDepot.MaxOrders == 0 {
+		cfg.Providers.HomeDepot.MaxOrders = getEnvInt("HOMEDEPOT_MAX_ORDERS", 0)
+	}
+	if strings.TrimSpace(cfg.Providers.HomeDepot.CookieFile) == "" {
+		cfg.Providers.HomeDepot.CookieFile = strings.TrimSpace(os.Getenv("HOMEDEPOT_COOKIE_FILE"))
+	}
 }
 
 // applyServerEnvOverrides applies ITEMIZE_API_TOKEN and

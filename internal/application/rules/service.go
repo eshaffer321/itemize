@@ -26,7 +26,7 @@ const (
 
 var (
 	// ErrInvalidRule indicates malformed or unsupported rule input from a caller.
-	ErrInvalidRule = errors.New("invalid categorization rule")
+	ErrInvalidRule = config.ErrInvalidRuleInput
 	// ErrDuplicateRule indicates an active rule with the same normalized
 	// (match_type, pattern, provider) already exists.
 	ErrDuplicateRule = config.ErrDuplicateRule
@@ -167,6 +167,12 @@ func (s *Service) Accept(in AcceptInput) (AcceptResult, error) {
 		httpsec.HasControlChars(in.Category) {
 		return AcceptResult{}, fmt.Errorf("%w: rule fields must not contain control or newline characters", ErrInvalidRule)
 	}
+	if config.ContainsEnvPlaceholder(in.Exact) ||
+		config.ContainsEnvPlaceholder(in.Contains) ||
+		config.ContainsEnvPlaceholder(in.Provider) ||
+		config.ContainsEnvPlaceholder(in.Category) {
+		return AcceptResult{}, fmt.Errorf("%w: rule fields must not contain environment variable placeholders ($VAR or ${VAR})", ErrInvalidRule)
+	}
 
 	exact := strings.TrimSpace(in.Exact)
 	contains := strings.TrimSpace(in.Contains)
@@ -211,6 +217,14 @@ func (s *Service) Accept(in AcceptInput) (AcceptResult, error) {
 
 	updatedRules, err := config.AppendRuleInFile(s.configPath, newRule)
 	if err != nil {
+		if errors.Is(err, ErrDuplicateRule) && len(updatedRules) > 0 {
+			// Refresh in-memory snapshot so external config.yaml edits become
+			// visible immediately when callers refresh after a 409 Conflict.
+			next := s.base.WithCategorizerRules(updatedRules)
+			s.mu.Lock()
+			s.effective = next
+			s.mu.Unlock()
+		}
 		return AcceptResult{}, err
 	}
 
@@ -252,14 +266,28 @@ func projectRules(cfgRules []config.CategorizationRule) ([]RuleItem, Counts) {
 }
 
 func classifyRule(r config.CategorizationRule) (matchType, pattern string) {
-	if v := strings.TrimSpace(r.Exact); v != "" {
-		return MatchTypeExact, v
+	exact := strings.TrimSpace(r.Exact)
+	contains := strings.TrimSpace(r.Contains)
+	regexPattern := strings.TrimSpace(r.Regex)
+
+	count := 0
+	if exact != "" {
+		count++
+		matchType = MatchTypeExact
+		pattern = exact
 	}
-	if v := strings.TrimSpace(r.Contains); v != "" {
-		return MatchTypeContains, v
+	if contains != "" {
+		count++
+		matchType = MatchTypeContains
+		pattern = contains
 	}
-	if v := strings.TrimSpace(r.Regex); v != "" {
-		return MatchTypeRegex, v
+	if regexPattern != "" {
+		count++
+		matchType = MatchTypeRegex
+		pattern = regexPattern
 	}
-	return "", ""
+	if count != 1 {
+		return "", ""
+	}
+	return matchType, pattern
 }

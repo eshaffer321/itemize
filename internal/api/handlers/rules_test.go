@@ -106,7 +106,8 @@ func TestRulesHandler_ListAndAccept(t *testing.T) {
 		h.Accept(rec413, req413)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, rec413.Code)
 
-		// 400 on unknown fields (including regex or client-supplied path), trailing JSON, bad inputs
+		// 400 on unknown fields (including regex or client-supplied path), trailing JSON, bad inputs, or env placeholders
+		t.Setenv("OPENAI_API_KEY", "sk-secret-never-echo")
 		for _, body := range []string{
 			`{"regex":"milk","category":"Groceries"}`,
 			`{"exact":"milk","category":"Groceries","config_path":"/etc/passwd"}`,
@@ -116,12 +117,15 @@ func TestRulesHandler_ListAndAccept(t *testing.T) {
 			`{"exact":"milk","category":""}`,
 			`{"exact":"milk\nnext","category":"Groceries"}`,
 			`{"exact":"milk","provider":"invalid","category":"Groceries"}`,
+			`{"exact":"${OPENAI_API_KEY}","category":"Groceries"}`,
+			`{"contains":"$HOME","category":"Groceries"}`,
 		} {
 			req := httptest.NewRequest(http.MethodPost, "/api/rules", strings.NewReader(body))
 			req.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
 			h.Accept(rec, req)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", body)
+			assert.NotContains(t, rec.Body.String(), "sk-secret-never-echo")
 		}
 
 		// 201 Created on valid rule

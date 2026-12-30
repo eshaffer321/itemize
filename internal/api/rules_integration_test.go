@@ -307,6 +307,52 @@ categorizer:
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&listFinal))
 	_ = resp.Body.Close()
 	assert.Equal(t, 2+workers, listFinal.Counts.Total)
+
+	// 10. External edit to config.yaml followed by duplicate POST /api/rules -> 409
+	// refreshes the live snapshot so GET /api/rules and GET /api/cache/suggest-rules sync immediately.
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "almond butter",
+		ItemName:     "Almond Butter",
+		CategoryID:   "cat_groc",
+		CategoryName: "Groceries",
+		Source:       storage.CacheSourceUser,
+	}))
+	for range 3 {
+		_, err = repo.GetCachedCategory("almond butter")
+		require.NoError(t, err)
+	}
+	_, err = config.AppendRuleInFile(cfgPath, config.CategorizationRule{
+		Exact:    "Almond Butter",
+		Category: "Groceries",
+	})
+	require.NoError(t, err)
+
+	resp, err = client.Post(
+		ts.URL+"/api/rules",
+		"application/json",
+		strings.NewReader(`{"exact":"Almond Butter","category":"Groceries"}`),
+	)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusConflict, resp.StatusCode)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+
+	resp, err = client.Get(ts.URL + "/api/rules")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var listRefreshed dto.RulesListResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&listRefreshed))
+	_ = resp.Body.Close()
+	assert.Equal(t, 3+workers, listRefreshed.Counts.Total)
+	assert.Equal(t, "Almond Butter", listRefreshed.Rules[len(listRefreshed.Rules)-1].Pattern)
+
+	resp, err = client.Get(ts.URL + "/api/cache/suggest-rules?min_hits=2")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var sugRefreshed dto.CacheSuggestRulesResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&sugRefreshed))
+	_ = resp.Body.Close()
+	assert.Empty(t, sugRefreshed.Suggestions)
 }
 
 func TestServer_Rules_NonLoopbackAndCrossSiteEnforcement(t *testing.T) {

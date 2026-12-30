@@ -46,6 +46,7 @@ func TestService_ListAndValidDiagnostics(t *testing.T) {
 				Rules: []config.CategorizationRule{
 					{Regex: "[unclosed", Category: "Pets"},
 					{Category: "MissingPattern"},
+					{Exact: "milk", Contains: "oat", Category: "Groceries"},
 				},
 			},
 		}
@@ -55,9 +56,11 @@ func TestService_ListAndValidDiagnostics(t *testing.T) {
 		res := svc.List()
 		assert.False(t, res.Valid)
 		assert.Contains(t, res.Error, "invalid regex")
-		assert.Equal(t, Counts{Total: 2, Regex: 1}, res.Counts)
-		require.Len(t, res.Rules, 2)
+		assert.Equal(t, Counts{Total: 3, Regex: 1}, res.Counts)
+		require.Len(t, res.Rules, 3)
 		assert.Equal(t, "", res.Rules[1].MatchType)
+		assert.Equal(t, "", res.Rules[2].MatchType, "multi-matcher malformed rule must not be misclassified as exact")
+		assert.Equal(t, "", res.Rules[2].Pattern)
 	})
 
 	t.Run("nil receiver helpers degrade safely", func(t *testing.T) {
@@ -100,6 +103,9 @@ categorizer:
 		{"carriage return in contains", AcceptInput{Contains: "water\r", Category: "Beverages"}},
 		{"null byte in category", AcceptInput{Exact: "milk", Category: "Groceries\x00"}},
 		{"control char in provider", AcceptInput{Exact: "milk", Provider: "costco\t", Category: "Groceries"}},
+		{"env placeholder braces in exact", AcceptInput{Exact: "${OPENAI_API_KEY}", Category: "Groceries"}},
+		{"env placeholder dollar var in contains", AcceptInput{Contains: "$HOME milk", Category: "Groceries"}},
+		{"env placeholder in category", AcceptInput{Exact: "milk", Category: "$MONARCH_COOKIE"}},
 	}
 	for _, tc := range invalidCases {
 		t.Run("rejects_"+tc.name, func(t *testing.T) {
@@ -153,6 +159,27 @@ categorizer:
 	})
 	require.ErrorIs(t, err, ErrDuplicateRule)
 	assert.Len(t, svc.EffectiveConfig().Categorizer.Rules, 2)
+
+	// External edit to config.yaml followed by duplicate Accept refreshes s.effective.
+	extYAML := `categorizer:
+  rules:
+    - exact: "rotisserie chicken"
+      category: "Groceries"
+    - contains: "sparkling water"
+      provider: "costco"
+      category: "Beverages"
+    - exact: "external oat milk"
+      category: "Groceries"
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(extYAML), 0600))
+	_, err = svc.Accept(AcceptInput{
+		Exact:    "External Oat Milk",
+		Category: "Groceries",
+	})
+	require.ErrorIs(t, err, ErrDuplicateRule)
+	listed := svc.List()
+	require.Len(t, listed.Rules, 3)
+	assert.Equal(t, "external oat milk", listed.Rules[2].Pattern)
 }
 
 func TestService_EnvOnlyStartupCreatesDefaultConfig(t *testing.T) {
