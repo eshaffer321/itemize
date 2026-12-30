@@ -93,7 +93,7 @@ func TestCacheHandler_List(t *testing.T) {
 	floatPtr := func(v float64) *float64 { return &v }
 
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewCacheHandler(nil, nil)
+		h := NewCacheHandler(nil, nil, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
 
@@ -104,7 +104,7 @@ func TestCacheHandler_List(t *testing.T) {
 	})
 
 	t.Run("returns 200 with empty array and omitted query when empty", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
 
@@ -122,7 +122,7 @@ func TestCacheHandler_List(t *testing.T) {
 	})
 
 	t.Run("rejects invalid limit or malformed query string with 400", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 		for _, q := range []string{"limit=0", "limit=-1", "limit=abc", "q=2%"} {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/api/cache", nil)
@@ -194,7 +194,7 @@ func TestCacheHandler_List(t *testing.T) {
 				ReviewThreshold: floatPtr(0.50),
 			},
 		}
-		h := NewCacheHandler(repo, cfg)
+		h := NewCacheHandler(repo, cfg, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?q=+milk+&limit=5000", nil))
 
@@ -239,7 +239,7 @@ func TestCacheHandler_List(t *testing.T) {
 			Repository: storage.NewMockRepository(),
 			listErr:    errors.New("sqlite locked"),
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
 
@@ -262,7 +262,7 @@ func TestCacheHandler_List(t *testing.T) {
 			CacheKey: "llm high", ItemName: "LLM High", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: floatPtr(0.95),
 		}))
 
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 
 		for _, badQ := range []string{"source=rule", "needs_review=maybe"} {
 			rec := httptest.NewRecorder()
@@ -288,7 +288,7 @@ func TestCacheHandler_Upsert(t *testing.T) {
 	testenv.Isolate(t)
 
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewCacheHandler(nil, nil)
+		h := NewCacheHandler(nil, nil, nil)
 		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(`{"item_name":"Milk","category_id":"c1","category_name":"Groceries"}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -297,7 +297,7 @@ func TestCacheHandler_Upsert(t *testing.T) {
 	})
 
 	t.Run("enforces strict JSON validation (415, 400 unknown fields, trailing tokens, missing fields, 413)", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 
 		// Missing Content-Type -> 415
 		rec := httptest.NewRecorder()
@@ -336,7 +336,7 @@ func TestCacheHandler_Upsert(t *testing.T) {
 			CacheKey: "kirkland towels", ItemName: "Kirkland Towels", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: &low, Model: "gpt-6-luna",
 		}))
 
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		body := `{"item_name":"Kirkland Towels","category_id":"cat_home","category_name":"Household"}`
 		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -362,7 +362,7 @@ func TestCacheHandler_Upsert(t *testing.T) {
 			Repository: storage.NewMockRepository(),
 			upsertErr:  errors.New("disk full"),
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		req := httptest.NewRequest(http.MethodPut, "/api/cache", strings.NewReader(`{"item_name":"Milk","category_id":"c1","category_name":"Groceries"}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -374,7 +374,7 @@ func TestCacheHandler_Upsert(t *testing.T) {
 
 func TestCacheHandler_Delete(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewCacheHandler(nil, nil)
+		h := NewCacheHandler(nil, nil, nil)
 		rec := httptest.NewRecorder()
 		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=milk", nil))
 
@@ -389,7 +389,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
 			CacheKey: "whole milk", ItemName: "Whole Milk", CategoryID: "cat_groc", CategoryName: "Groceries",
 		}))
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		for _, rawQuery := range []string{
 			"",
 			"key=a&pattern=b",
@@ -424,7 +424,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 				CacheKey: item, ItemName: item, CategoryID: "cat_groc", CategoryName: "Groceries",
 			}))
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 
 		rec := httptest.NewRecorder()
 		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=2%25+MILK+1%2F2+GAL", nil))
@@ -457,7 +457,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 				CacheKey: item, ItemName: item, CategoryID: "cat_1", CategoryName: "Pets",
 			}))
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 
 		rec := httptest.NewRecorder()
 		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?pattern=dog", nil))
@@ -483,7 +483,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 			deleteKeyErr:     errors.New("disk io error"),
 			deletePatternErr: errors.New("disk io error"),
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 
 		recKey := httptest.NewRecorder()
 		h.Delete(recKey, httptest.NewRequest(http.MethodDelete, "/api/cache?key=milk", nil))
@@ -497,7 +497,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 
 func TestCacheHandler_Clear(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewCacheHandler(nil, nil)
+		h := NewCacheHandler(nil, nil, nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -507,7 +507,7 @@ func TestCacheHandler_Clear(t *testing.T) {
 	})
 
 	t.Run("enforces Content-Type, strict JSON, and 64 KiB body bound", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 
 		// Missing Content-Type -> 415.
 		rec415 := httptest.NewRecorder()
@@ -537,7 +537,7 @@ func TestCacheHandler_Clear(t *testing.T) {
 				CacheKey: item, ItemName: item, CategoryID: "cat_1", CategoryName: "Groceries",
 			}))
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
@@ -565,7 +565,7 @@ func TestCacheHandler_Clear(t *testing.T) {
 			Repository: storage.NewMockRepository(),
 			clearErr:   errors.New("write failed"),
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -577,7 +577,7 @@ func TestCacheHandler_Clear(t *testing.T) {
 
 func TestCacheHandler_SuggestRules(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewCacheHandler(nil, nil)
+		h := NewCacheHandler(nil, nil, nil)
 		rec := httptest.NewRecorder()
 		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
 
@@ -585,7 +585,7 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 	})
 
 	t.Run("rejects invalid min_hits, limit, or malformed query string with 400", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 		for _, q := range []string{"min_hits=0", "min_hits=-2", "min_hits=abc", "limit=0", "limit=-1", "limit=xyz", "min_hits=2&limit=%ZZ"} {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil)
@@ -599,7 +599,7 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 	})
 
 	t.Run("returns empty array with defaults when no suggestions match", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		h := NewCacheHandler(storage.NewMockRepository(), nil, nil)
 		rec := httptest.NewRecorder()
 		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
 
@@ -644,7 +644,7 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 				},
 			},
 		}
-		h := NewCacheHandler(repo, cfg)
+		h := NewCacheHandler(repo, cfg, nil)
 		rec := httptest.NewRecorder()
 		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?min_hits=1&limit=999", nil))
 
@@ -675,7 +675,7 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 			Repository:       storage.NewMockRepository(),
 			listBySourcesErr: errors.New("query failed"),
 		}
-		h := NewCacheHandler(repo, nil)
+		h := NewCacheHandler(repo, nil, nil)
 		rec := httptest.NewRecorder()
 		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -685,9 +685,43 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 				Rules: []config.CategorizationRule{{Regex: "[invalid", Category: "Pets"}},
 			},
 		}
-		hBadRule := NewCacheHandler(storage.NewMockRepository(), badRuleCfg)
+		hBadRule := NewCacheHandler(storage.NewMockRepository(), badRuleCfg, nil)
 		recBadRule := httptest.NewRecorder()
 		hBadRule.SuggestRules(recBadRule, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
 		assert.Equal(t, http.StatusInternalServerError, recBadRule.Code)
+	})
+
+	t.Run("reads live rules from effectiveCfg so accepted rules drop out immediately", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "organic oat milk", ItemName: "Organic Oat Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+		}))
+		for range 2 {
+			_, err := repo.GetCachedCategory("organic oat milk")
+			require.NoError(t, err)
+		}
+
+		liveCfg := &config.Config{}
+		h := NewCacheHandler(repo, &config.Config{}, func() *config.Config { return liveCfg })
+
+		recBefore := httptest.NewRecorder()
+		h.SuggestRules(recBefore, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?min_hits=2", nil))
+		require.Equal(t, http.StatusOK, recBefore.Code)
+		var respBefore dto.CacheSuggestRulesResponse
+		require.NoError(t, json.Unmarshal(recBefore.Body.Bytes(), &respBefore))
+		require.Len(t, respBefore.Suggestions, 1)
+		assert.Equal(t, "Organic Oat Milk", respBefore.Suggestions[0].Exact)
+
+		// Swap live snapshot as /api/rules does on accept; next suggest-rules omits it.
+		liveCfg = liveCfg.WithCategorizerRules([]config.CategorizationRule{
+			{Exact: "Organic Oat Milk", Category: "Groceries"},
+		})
+
+		recAfter := httptest.NewRecorder()
+		h.SuggestRules(recAfter, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?min_hits=2", nil))
+		require.Equal(t, http.StatusOK, recAfter.Code)
+		var respAfter dto.CacheSuggestRulesResponse
+		require.NoError(t, json.Unmarshal(recAfter.Body.Bytes(), &respAfter))
+		assert.Empty(t, respAfter.Suggestions)
 	})
 }

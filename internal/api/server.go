@@ -23,6 +23,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
+	apprules "github.com/eshaffer321/itemize/internal/application/rules"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -207,6 +208,15 @@ func WithOwnersService(svc *owners.Service) ServerOption {
 	}
 }
 
+// WithRulesService injects the thread-safe live categorization-rules service
+// used by loopback-only /api/rules endpoints and live rule snapshots across
+// cache suggestions, doctor, status, and learn handlers.
+func WithRulesService(svc *apprules.Service) ServerOption {
+	return func(s *Server) {
+		s.rulesService = svc
+	}
+}
+
 // WithAuthService injects the shared AI auth service and mounts /api/auth/*
 // (strictly restricted to loopback binds and loopback clients).
 func WithAuthService(svc *authsvc.Service) ServerOption {
@@ -272,6 +282,7 @@ type Server struct {
 	discoverTargets func(*config.Config) (targets.Discovery, error)
 	monarchProvider MonarchProvider
 	ownersService   *owners.Service
+	rulesService    *apprules.Service
 	allowedOrigins  []string
 	authService     *authsvc.Service
 	authDeps        handlers.AuthDeps
@@ -364,13 +375,13 @@ func (s *Server) setupMiddleware() {
 
 // requiresSameSiteAdmission reports whether a safe-method request requires the
 // same Origin / Fetch Metadata admission as state-changing HTTP methods — either
-// because it targets /api/auth/* or /api/connect/* (all non-OPTIONS methods,
-// blocking cross-site reads and local discovery probes) or triggers live
+// because it targets /api/auth/*, /api/connect/*, or /api/rules (all non-OPTIONS
+// methods, blocking cross-site reads and local discovery probes) or triggers live
 // authenticated upstream calls (GET /api/doctor?offline=false,
 // GET /api/categories, GET /api/undo/plan, GET /api/owners,
 // GET /api/transactions, or GET /api/transactions/{id}).
 func requiresSameSiteAdmission(r *http.Request) bool {
-	if isAuthRoute(r.URL.Path) || isConnectRoute(r.URL.Path) {
+	if isAuthRoute(r.URL.Path) || isConnectRoute(r.URL.Path) || isRulesRoute(r.URL.Path) {
 		return r.Method != http.MethodOptions
 	}
 	if r.Method != http.MethodGet {
@@ -393,6 +404,10 @@ func isAuthRoute(path string) bool {
 
 func isConnectRoute(path string) bool {
 	return path == "/api/connect" || strings.HasPrefix(path, "/api/connect/")
+}
+
+func isRulesRoute(path string) bool {
+	return path == "/api/rules" || strings.HasPrefix(path, "/api/rules/")
 }
 
 // routeMatchMethods are the non-OPTIONS methods a preflight may target.
@@ -523,16 +538,12 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Get("/stats", statsHandler.Get)
 
 	monarchResolver := s.monarchResolver()
+	effectiveConfig := s.effectiveConfigFunc()
 
 	// Status (offline SQLite + subsystem readiness; always mounted)
 	syncLazy := s.syncService != nil && s.syncService.HasClientFactory()
-	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil, syncLazy)
+	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil, syncLazy, effectiveConfig)
 	r.Get("/status", statusHandler.Get)
-
-	var effectiveConfig func() *config.Config
-	if s.ownersService != nil {
-		effectiveConfig = s.ownersService.EffectiveConfig
-	}
 
 	// Doctor diagnostics (always mounted; returns 503 when deps are unconfigured)
 	doctorHandler := handlers.NewDoctorHandler(s.appConfig, s.doctorDeps, effectiveConfig)
@@ -559,16 +570,28 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Post("/undo", undoHandler.Apply)
 
 	// Learn (always mounted; returns 503 when storage or Monarch is unconfigured)
-	learnHandler := handlers.NewLearnHandler(s.repo, s.appConfig, monarchResolver, s.logger)
+	learnHandler := handlers.NewLearnHandler(s.repo, s.appConfig, monarchResolver, s.logger, effectiveConfig)
 	r.Post("/learn", learnHandler.Run)
 
 	// Category cache (always mounted; offline SQLite, returns 503 when repo is nil)
-	cacheHandler := handlers.NewCacheHandler(s.repo, s.appConfig)
+	cacheHandler := handlers.NewCacheHandler(s.repo, s.appConfig, effectiveConfig)
 	r.Get("/cache", cacheHandler.List)
 	r.Put("/cache", cacheHandler.Upsert)
 	r.Delete("/cache", cacheHandler.Delete)
 	r.Post("/cache/clear", cacheHandler.Clear)
 	r.Get("/cache/suggest-rules", cacheHandler.SuggestRules)
+
+	// Categorization rules inspection & accept (strictly loopback-only, even with a bearer token)
+	rulesHandler := handlers.NewRulesHandler(s.rulesService, s.logger)
+	r.Group(func(rulesRouter chi.Router) {
+		rulesRouter.Use(middleware.AuthLoopback(middleware.AuthLoopbackConfig{
+			LoopbackBind:   IsLoopbackHost(s.config.Host),
+			AllowedOrigins: s.allowedOrigins,
+			SameOrigin:     s.sameOrigin,
+		}))
+		rulesRouter.Get("/rules", rulesHandler.List)
+		rulesRouter.Post("/rules", rulesHandler.Accept)
+	})
 
 	// Household owners (always mounted; returns 503 when unconfigured;
 	// PUT/DELETE reject non-loopback binds with 403 Forbidden)
@@ -765,6 +788,25 @@ func (s *Server) Router() chi.Router {
 	return s.router
 }
 
+func (s *Server) effectiveConfigFunc() func() *config.Config {
+	switch {
+	case s.ownersService == nil && s.rulesService == nil:
+		return nil
+	case s.ownersService != nil && s.rulesService == nil:
+		return s.ownersService.EffectiveConfig
+	case s.ownersService == nil && s.rulesService != nil:
+		return s.rulesService.EffectiveConfig
+	default:
+		return func() *config.Config {
+			base := s.appConfig
+			if eff := s.ownersService.EffectiveConfig(); eff != nil {
+				base = eff
+			}
+			return s.rulesService.ApplyToConfig(base)
+		}
+	}
+}
+
 // apiRouteGroup maps an /api/* URL path to a safe, fixed allowlist label so
 // telemetry never records raw path parameters, IDs, or query strings.
 func apiRouteGroup(path string) string {
@@ -773,7 +815,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners", "auth", "connect":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "rules", "owners", "auth", "connect":
 		return segment
 	default:
 		return "other"

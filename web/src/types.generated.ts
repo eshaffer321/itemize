@@ -844,6 +844,62 @@ export interface LedgerListResponse {
 }
 
 //////////
+// source: rules.go
+
+/**
+ * RuleMatchType identifies how a deterministic categorization rule matches item names.
+ */
+export const RuleMatchTypeExact = "exact";
+export const RuleMatchTypeContains = "contains";
+export const RuleMatchTypeRegex = "regex";
+export type RuleMatchType = typeof RuleMatchTypeExact | typeof RuleMatchTypeContains | typeof RuleMatchTypeRegex;
+/**
+ * RuleItemResponse represents one configured categorization rule in evaluation order.
+ */
+export interface RuleItemResponse {
+  index: number /* int */;
+  match_type: RuleMatchType;
+  pattern: string;
+  provider?: string;
+  category: string;
+}
+/**
+ * RulesCountResponse summarizes configured categorization rules by match type.
+ */
+export interface RulesCountResponse {
+  total: number /* int */;
+  exact: number /* int */;
+  contains: number /* int */;
+  regex: number /* int */;
+}
+/**
+ * RulesListResponse is returned by GET /api/rules.
+ * Host filesystem paths are intentionally omitted.
+ */
+export interface RulesListResponse {
+  rules: RuleItemResponse[];
+  counts: RulesCountResponse;
+  valid: boolean;
+  error?: string;
+}
+/**
+ * AcceptRuleRequest is the request body for POST /api/rules.
+ */
+export interface AcceptRuleRequest {
+  exact?: string;
+  contains?: string;
+  provider?: string;
+  category: string;
+}
+/**
+ * AcceptRuleResponse is returned by POST /api/rules (201 Created).
+ */
+export interface AcceptRuleResponse {
+  rule: RuleItemResponse;
+  counts: RulesCountResponse;
+}
+
+//////////
 // source: status.go
 
 /**

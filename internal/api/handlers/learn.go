@@ -30,13 +30,22 @@ type LearnHandler struct {
 	cfg             *config.Config
 	monarchProvider MonarchProvider
 	logger          *slog.Logger
+	effectiveCfg    func() *config.Config
 	timeout         time.Duration
 	now             func() time.Time
 }
 
 // NewLearnHandler creates a learn handler backed by repo, app config, and a
-// lazy Monarch client provider.
-func NewLearnHandler(repo storage.Repository, cfg *config.Config, monarchProvider MonarchProvider, logger *slog.Logger) *LearnHandler {
+// lazy Monarch client provider. When effectiveCfg is non-nil and returns a
+// non-nil *config.Config, it is used in place of static cfg so rule updates
+// take effect immediately.
+func NewLearnHandler(
+	repo storage.Repository,
+	cfg *config.Config,
+	monarchProvider MonarchProvider,
+	logger *slog.Logger,
+	effectiveCfg func() *config.Config,
+) *LearnHandler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -45,6 +54,7 @@ func NewLearnHandler(repo storage.Repository, cfg *config.Config, monarchProvide
 		cfg:             cfg,
 		monarchProvider: monarchProvider,
 		logger:          logger,
+		effectiveCfg:    effectiveCfg,
 	}
 }
 
@@ -87,7 +97,7 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc, err := learnsvc.NewService(mClient, h.repo, h.cfg, h.logger)
+	svc, err := learnsvc.NewService(mClient, h.repo, resolveEffectiveConfig(h.cfg, h.effectiveCfg), h.logger)
 	if err != nil {
 		h.logger.Error("failed to initialize learn service", slog.Any("error", err))
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
