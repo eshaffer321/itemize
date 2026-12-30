@@ -2547,4 +2547,77 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
       "HD-9988",
     );
   });
+
+  it("cross-highlights Line Items when pinning SplitBar segments or right-rail Splits and clears via Clear or Escape", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelectorAll(".order-items-table tbody tr")).toHaveLength(2);
+      expect(container.querySelectorAll("svg rect[data-segment-label]")).toHaveLength(2);
+    });
+
+    const itemRows = () =>
+      Array.from(container.querySelectorAll<HTMLTableRowElement>(".order-items-table tbody tr"));
+    const toolsRect = container.querySelector<SVGRectElement>(
+      'svg rect[data-segment-label="Tools"]',
+    );
+    expect(toolsRect).not.toBeNull();
+
+    // 1. Clicking SplitBar SVG rect pins "Tools" -> highlights Tools row, dims Home Improvement row, shows filter chip.
+    toolsRect?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    flush();
+
+    expect(itemRows()[0]?.classList.contains("order-item-row-highlighted")).toBe(true);
+    expect(itemRows()[1]?.classList.contains("order-item-row-dimmed")).toBe(true);
+    expect(container.querySelector(".order-category-filter-chip")?.textContent).toContain(
+      "Showing: Tools",
+    );
+    const splitButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(".order-split-btn"),
+    );
+    expect(splitButtons[0]?.getAttribute("aria-pressed")).toBe("true");
+    expect(splitButtons[1]?.getAttribute("aria-pressed")).toBe("false");
+
+    // 2. Clicking right-rail "Home Improvement" split switches selection cleanly.
+    splitButtons[1]?.click();
+    flush();
+    expect(itemRows()[0]?.classList.contains("order-item-row-dimmed")).toBe(true);
+    expect(itemRows()[1]?.classList.contains("order-item-row-highlighted")).toBe(true);
+    expect(container.querySelector(".order-category-filter-chip")?.textContent).toContain(
+      "Showing: Home Improvement",
+    );
+    expect(splitButtons[1]?.getAttribute("aria-pressed")).toBe("true");
+
+    // 3. Pressing Escape resets selection and removes row highlighting and filter chip.
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    flush();
+    expect(container.querySelector(".order-category-filter-chip")).toBeNull();
+    expect(itemRows()[0]?.classList.contains("order-item-row-dimmed")).toBe(false);
+    expect(itemRows()[1]?.classList.contains("order-item-row-highlighted")).toBe(false);
+
+    // 4. Pinning again and clicking the inline "Clear" button clears selection.
+    splitButtons[0]?.click();
+    flush();
+    expect(container.querySelector(".order-category-filter-chip")).not.toBeNull();
+    container.querySelector<HTMLButtonElement>(".order-filter-clear-btn")?.click();
+    flush();
+    expect(container.querySelector(".order-category-filter-chip")).toBeNull();
+    expect(splitButtons[0]?.getAttribute("aria-pressed")).toBe("false");
+  });
 });

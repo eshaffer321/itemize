@@ -1,6 +1,6 @@
 import { render } from "@solidjs/web";
-import { flush } from "solid-js";
-import { afterEach, describe, expect, it } from "vitest";
+import { createSignal, flush } from "solid-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeReceiptBalance } from "../views/orders/OrderDetailView";
 import { classifyConfidence, ConfidencePill } from "./ConfidencePill";
 import { computeSplitSegments, SplitBar, type SplitBarSegment } from "./SplitBar";
@@ -148,8 +148,69 @@ describe("SplitBar", () => {
     flush();
 
     expect(container.querySelector(".split-bar-compact")).not.toBeNull();
-    expect(container.querySelector("svg rect")?.getAttribute("height")).toBe("8");
+    const compactRect = container.querySelector("svg rect");
+    expect(compactRect?.getAttribute("height")).toBe("8");
+    expect(compactRect?.getAttribute("rx")).toBe("3");
     expect(container.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("supports direct SVG rect hover/click and controlled selectedCategory callbacks", () => {
+    const segments: SplitBarSegment[] = [
+      { label: "Groceries", amount: 60 },
+      { label: "Household", amount: 40 },
+    ];
+    const [selected, setSelected] = createSignal<string | null>(null);
+    const onSelect = vi.fn((category: string | null) => setSelected(category));
+
+    const container = document.createElement("div");
+    document.body.append(container);
+    dispose = render(
+      () => (
+        <SplitBar
+          segments={segments}
+          label="Controlled receipt splits"
+          selectedCategory={selected()}
+          onSelectCategory={onSelect}
+        />
+      ),
+      container,
+    );
+    flush();
+
+    const rects = Array.from(container.querySelectorAll<SVGRectElement>("svg rect"));
+    expect(rects).toHaveLength(2);
+    expect(rects[0]?.getAttribute("rx")).toBe("4");
+    expect(rects[0]?.getAttribute("data-segment-label")).toBe("Groceries");
+    expect(rects[1]?.getAttribute("data-segment-label")).toBe("Household");
+    expect(rects[0]?.classList.contains("split-seg-interactive")).toBe(true);
+
+    // Hovering an SVG rect directly highlights it and dims sibling.
+    rects[1]?.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    flush();
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    // Clicking the SVG rect invokes onSelectCategory("Household") and pins controlled selection.
+    rects[1]?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    flush();
+    expect(onSelect).toHaveBeenCalledWith("Household");
+    expect(selected()).toBe("Household");
+
+    rects[1]?.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+    flush();
+    const legendButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button"));
+    expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("true");
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(true);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(true);
+
+    // Clicking the pinned SVG rect again clears selection via onSelectCategory(null).
+    rects[1]?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    flush();
+    expect(onSelect).toHaveBeenLastCalledWith(null);
+    expect(selected()).toBeNull();
+    expect(legendButtons[1]?.getAttribute("aria-pressed")).toBe("false");
+    expect(rects[1]?.classList.contains("split-seg-active")).toBe(false);
+    expect(rects[0]?.classList.contains("split-seg-dimmed")).toBe(false);
   });
 });
 

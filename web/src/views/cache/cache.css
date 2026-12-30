@@ -170,6 +170,23 @@
   font-weight: 660;
 }
 
+.cache-copy-btn-copied {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok-text);
+}
+
+.cache-copy-btn-copied:hover:not(:disabled) {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+
+.cache-copy-icon {
+  width: 0.8rem;
+  height: 0.8rem;
+  flex-shrink: 0;
+}
+
 /* Dark-ink YAML preview code card (crisp high-contrast obsidian ink in both themes) */
 .cache-yaml-pre {
   margin: 0;

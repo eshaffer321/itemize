@@ -3997,4 +3997,54 @@ describe("SyncView", () => {
       expect(document.body.querySelector('form [role="alert"]')).toBeNull();
     });
   });
+
+  it("syncs visual retailer quick-picker chips with the provider select, displays readiness strip, and reflects Dry-run vs Live mode banner states", async () => {
+    vi.stubGlobal("fetch", createBaseFetch());
+
+    mountAt("/sync");
+    await waitForLauncher();
+
+    const picker = document.body.querySelector(".sync-retailer-picker");
+    expect(picker).not.toBeNull();
+    const walmartChip = document.body.querySelector<HTMLButtonElement>(
+      '.sync-retailer-chip[data-provider-chip="walmart"]',
+    );
+    const costcoChip = document.body.querySelector<HTMLButtonElement>(
+      '.sync-retailer-chip[data-provider-chip="costco"]',
+    );
+    const providerSelect = document.body.querySelector<HTMLSelectElement>("#sync-provider");
+    expect(walmartChip?.getAttribute("aria-pressed")).toBe("true");
+    expect(costcoChip?.getAttribute("aria-pressed")).toBe("false");
+    expect(providerSelect?.value).toBe("walmart");
+
+    // Clicking Costco chip updates select, aria-pressed, and readiness strip.
+    costcoChip?.click();
+    flush();
+    expect(providerSelect?.value).toBe("costco");
+    expect(costcoChip?.getAttribute("aria-pressed")).toBe("true");
+    expect(walmartChip?.getAttribute("aria-pressed")).toBe("false");
+    expect(document.body.querySelector(".sync-readiness-strip")?.textContent).toContain(
+      "owner: Alice",
+    );
+
+    // Changing select back to walmart syncs active chip bidirectionally.
+    if (providerSelect) {
+      setInputValue(providerSelect, "walmart");
+      flush();
+    }
+    expect(walmartChip?.getAttribute("aria-pressed")).toBe("true");
+    expect(costcoChip?.getAttribute("aria-pressed")).toBe("false");
+
+    // Mode status banner reflects Dry-run -> Live confirmation required -> Live confirmed.
+    const modeBanner = () => document.body.querySelector(".sync-mode-banner")?.textContent ?? "";
+    expect(modeBanner()).toContain("Dry-run preview · No Monarch writes");
+
+    setCheckbox(document.body.querySelector("#sync-dry-run") as HTMLInputElement, false);
+    flush();
+    expect(modeBanner()).toContain("Live write mode · Confirmation required");
+
+    findButton("Confirm live sync").click();
+    flush();
+    expect(modeBanner()).toContain("Live write mode · Confirmed");
+  });
 });

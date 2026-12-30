@@ -2,7 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
-import { ChevronRightIcon } from "../../components/Icons";
+import { ChevronRightIcon, StatusIcon } from "../../components/Icons";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
 import { ScrollRegion } from "../../components/ScrollRegion";
@@ -49,8 +49,19 @@ import {
 import "./sync.css";
 
 const KNOWN_PROVIDERS = ["walmart", "costco", "amazon", "target", "homedepot"] as const;
+const PROVIDER_DISPLAY_LABELS: Record<string, string> = {
+  walmart: "Walmart",
+  costco: "Costco",
+  amazon: "Amazon",
+  target: "Target",
+  homedepot: "Home Depot",
+};
 const POLL_INTERVAL_MS = 1000;
 const RUNS_PAGE_SIZE = 20;
+
+function providerDisplayLabel(provider: string): string {
+  return PROVIDER_DISPLAY_LABELS[provider.toLowerCase()] ?? provider;
+}
 
 type SyncMode = "single" | "multi";
 type RunDryFilter = "all" | "true" | "false";
@@ -1202,6 +1213,21 @@ export function SyncView() {
 
   const isWalmart = createMemo(() => effectiveProvider() === "walmart");
 
+  const providerStatusByName = createMemo(() => {
+    const map = new Map<string, "ok" | "warn" | "muted">();
+    for (const target of providerTargets()) {
+      const prev = map.get(target.provider);
+      if (target.status === "configured") {
+        map.set(target.provider, "ok");
+      } else if (target.status === "not_configured" && prev !== "ok") {
+        map.set(target.provider, "warn");
+      } else if (!prev) {
+        map.set(target.provider, "muted");
+      }
+    }
+    return map;
+  });
+
   const activeProviderTarget = createMemo(() => {
     const matches = selectedProviderTargets();
     if (matches.length === 0) {
@@ -2330,6 +2356,37 @@ export function SyncView() {
               </>
             }
           >
+            <div class="sync-retailer-picker-block">
+              <span class="sync-picker-label">Retailer</span>
+              <div class="sync-retailer-picker">
+                <For each={providerNames()}>
+                  {(name) => {
+                    const isSelected = createMemo(() => effectiveProvider() === name);
+                    const dotTone = createMemo(() => providerStatusByName().get(name) ?? "muted");
+                    return (
+                      <button
+                        type="button"
+                        class={[
+                          "sync-retailer-chip",
+                          { "sync-retailer-chip-active": isSelected() },
+                        ]}
+                        aria-pressed={isSelected() ? "true" : "false"}
+                        data-provider-chip={name}
+                        onClick={() => handleProviderChange(name)}
+                      >
+                        <ProviderMark provider={name} size="sm" />
+                        <span>{providerDisplayLabel(name)}</span>
+                        <span
+                          class={["sync-status-dot", `sync-status-dot-${dotTone()}`]}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+            </div>
+
             <div class="sync-primary-row">
               <div class="field sync-provider-field">
                 <label for="sync-provider">Provider</label>
@@ -2368,7 +2425,7 @@ export function SyncView() {
 
             <Show when={activeProviderTarget()}>
               {(target) => (
-                <div class="sync-provider-meta">
+                <div class="sync-provider-meta sync-readiness-strip">
                   <StatusBadge tone={badgeClassToTone(providerStatusClass(target().status))}>
                     {target().status}
                   </StatusBadge>
@@ -2388,7 +2445,7 @@ export function SyncView() {
               )}
             </Show>
             <Show when={hasAmbiguousDefaultAccount()}>
-              <div class="sync-provider-meta">
+              <div class="sync-provider-meta sync-readiness-strip">
                 <span>
                   Select an account to view account-specific status; leaving Account blank uses the
                   server default.
@@ -2407,8 +2464,23 @@ export function SyncView() {
               />
               <span>Dry run (no Monarch writes)</span>
             </label>
-            <Show when={dryRun()}>
-              <span class="sync-mode-hint">Dry-run preview · No Monarch writes</span>
+            <Show
+              when={dryRun()}
+              fallback={
+                <span class="sync-mode-hint sync-mode-hint-live">
+                  <StatusIcon tone="warn" class="sync-mode-icon" />
+                  <span>
+                    {liveConfirmed()
+                      ? "Live write mode · Confirmed"
+                      : "Live write mode · Confirmation required"}
+                  </span>
+                </span>
+              }
+            >
+              <span class="sync-mode-hint">
+                <StatusIcon tone="ok" class="sync-mode-icon" />
+                <span>Dry-run preview · No Monarch writes</span>
+              </span>
             </Show>
           </div>
 
