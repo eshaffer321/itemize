@@ -720,6 +720,7 @@ export function OrdersView() {
                 when={data().orders.length > 0}
                 fallback={
                   <EmptyLedgerState
+                    variant={hasActiveFilters() ? "search" : "balanced"}
                     message={
                       hasActiveFilters()
                         ? "No orders match the current filters."
@@ -918,9 +919,11 @@ export function OrdersView() {
               <Show
                 when={data().items.length > 0}
                 fallback={
-                  <div class="card">
-                    <p class="empty-state">No items matched “{data().query}”.</p>
-                  </div>
+                  <EmptyLedgerState
+                    variant="search"
+                    compact
+                    message={`No items matched “${data().query}”.`}
+                  />
                 }
               >
                 <p class="meta-label tabular">

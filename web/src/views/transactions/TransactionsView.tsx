@@ -1,5 +1,6 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
+import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ProviderMark } from "../../components/ProviderMark";
 import { ScrollRegion } from "../../components/ScrollRegion";
@@ -529,11 +530,15 @@ export function TransactionsView() {
                     <Show
                       when={list().transactions.length > 0}
                       fallback={
-                        <p class="empty-state">
-                          {committedQuery().pending
-                            ? "No pending transactions on this page."
-                            : "No transactions match the current filters."}
-                        </p>
+                        <EmptyLedgerState
+                          variant="search"
+                          compact
+                          message={
+                            committedQuery().pending
+                              ? "No pending transactions on this page."
+                              : "No transactions match the current filters."
+                          }
+                        />
                       }
                     >
                       <ScrollRegion label="Monarch transactions table">

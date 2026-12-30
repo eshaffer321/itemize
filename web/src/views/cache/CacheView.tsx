@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
+import { EmptyLedgerState } from "../../components/EmptyLedgerState";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
@@ -1140,7 +1141,9 @@ export function CacheView() {
                 </div>
                 <Show
                   when={data().entries.length > 0}
-                  fallback={<p class="empty-state">No cached entries found.</p>}
+                  fallback={
+                    <EmptyLedgerState variant="search" compact message="No cached entries found." />
+                  }
                 >
                   <ScrollRegion label="Cached item categories table">
                     <table class="runs-table">
@@ -1632,9 +1635,11 @@ export function CacheView() {
               <Show
                 when={data().suggestions.length > 0}
                 fallback={
-                  <p class="empty-state">
-                    No new rule suggestions found from user or learned cache entries.
-                  </p>
+                  <EmptyLedgerState
+                    variant="search"
+                    compact
+                    message="No new rule suggestions found from user or learned cache entries."
+                  />
                 }
               >
                 <ScrollRegion label="Suggested rules table">
