@@ -1961,6 +1961,7 @@ describe("UnmatchedView", () => {
       flush();
       expect(requestedUrls).toContain("/api/unmatched?stale=true");
       expect(segments[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(segments[1]?.classList.contains("telemetry-cell-active")).toBe(true);
       expect(segments[0]?.getAttribute("aria-pressed")).toBe("false");
       expect(container.textContent).toContain("homedepot-refund:WN123456");
       expect(container.textContent).not.toContain("AMZ-WIFE-2");

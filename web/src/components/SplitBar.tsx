@@ -29,7 +29,7 @@ function round2(n: number): number {
 export function computeSplitSegments(
   segments: readonly SplitBarSegment[],
   viewWidth = VIEW_WIDTH,
-  gap = 4,
+  gap = 3,
   minWidth = 14,
 ): ComputedSplitSegment[] {
   const n = segments.length;
@@ -121,11 +121,11 @@ export function SplitBar(props: {
   compact?: boolean;
   label?: string;
   class?: string;
+  selectedCategory?: string | null;
+  onSelectCategory?: (categoryName: string | null) => void;
 }) {
   const [hoveredIndex, setHoveredIndex] = createSignal<number | null>(null);
-  const [pinnedIndex, setPinnedIndex] = createSignal<number | null>(null);
-  const activeIndex = createMemo(() => hoveredIndex() ?? pinnedIndex());
-  const hasActive = createMemo(() => activeIndex() !== null);
+  const [uncontrolledPinnedIndex, setUncontrolledPinnedIndex] = createSignal<number | null>(null);
 
   const computed = createMemo<DisplaySplitSegment[]>(() =>
     computeSplitSegments(props.segments).map((seg) => ({
@@ -134,8 +134,24 @@ export function SplitBar(props: {
       formattedPercent: `${seg.percent.toFixed(1)}%`,
     })),
   );
+
+  const pinnedIndex = createMemo<number | null>(() => {
+    if (props.selectedCategory !== undefined) {
+      const target = props.selectedCategory;
+      if (target === null) {
+        return null;
+      }
+      const match = computed().find((seg) => seg.label === target);
+      return match ? match.index : null;
+    }
+    return uncontrolledPinnedIndex();
+  });
+
+  const activeIndex = createMemo(() => hoveredIndex() ?? pinnedIndex());
+  const hasActive = createMemo(() => activeIndex() !== null);
+
   const barHeight = () => (props.compact ? 8 : 14);
-  const barRadius = () => (props.compact ? 4 : 5);
+  const barRadius = () => (props.compact ? 3 : 4);
 
   const ariaLabel = createMemo(() => {
     const prefix = props.label ?? "Split allocation";
@@ -146,12 +162,20 @@ export function SplitBar(props: {
   });
 
   function handleTogglePin(index: number) {
-    if (pinnedIndex() === index) {
-      setPinnedIndex(null);
+    const currentPinned = pinnedIndex();
+    if (currentPinned === index) {
+      if (props.selectedCategory === undefined) {
+        setUncontrolledPinnedIndex(null);
+      }
       setHoveredIndex((cur) => (cur === index ? null : cur));
-    } else {
-      setPinnedIndex(index);
+      props.onSelectCategory?.(null);
+      return;
     }
+    if (props.selectedCategory === undefined) {
+      setUncontrolledPinnedIndex(index);
+    }
+    const seg = computed()[index];
+    props.onSelectCategory?.(seg ? seg.label : null);
   }
 
   return (
@@ -169,21 +193,29 @@ export function SplitBar(props: {
               const isActive = createMemo(() => activeIndex() === seg.index);
               const isDimmed = createMemo(() => hasActive() && !isActive());
               return (
+                // biome-ignore lint/a11y/noStaticElementInteractions: keyboard-accessible mirror buttons live directly below in .split-legend
                 <rect
                   x={seg.x}
                   y={0}
                   width={seg.width}
                   height={barHeight()}
                   rx={barRadius()}
+                  data-segment-label={seg.label}
                   class={[
                     "split-seg",
+                    "split-seg-interactive",
                     `split-seg-${seg.colorIndex}`,
                     {
                       "split-seg-active": isActive(),
                       "split-seg-dimmed": isDimmed(),
                     },
                   ]}
-                />
+                  onMouseEnter={() => setHoveredIndex(seg.index)}
+                  onMouseLeave={() => setHoveredIndex((cur) => (cur === seg.index ? null : cur))}
+                  onClick={() => handleTogglePin(seg.index)}
+                >
+                  <title>{`${seg.label}: ${seg.formattedAmount} (${seg.formattedPercent})`}</title>
+                </rect>
               );
             }}
           </For>

@@ -1129,9 +1129,12 @@ describe("CacheView", () => {
     expect(yamlText).toContain('- contains: "sparkling water"');
 
     // Successful clipboard write
-    findButton(container, "Copy YAML")?.click();
+    const copyYamlBtn = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="Copy YAML"]');
+    copyYamlBtn()?.click();
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Copied YAML snippet to clipboard.");
+      expect(copyYamlBtn()?.textContent).toContain("Copied!");
     });
     expect(writeText).toHaveBeenCalledWith(yamlText);
 
@@ -1141,21 +1144,22 @@ describe("CacheView", () => {
         throw new Error("clipboard denied");
       }),
     });
-    findButton(container, "Copy YAML")?.click();
+    copyYamlBtn()?.click();
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Could not copy automatically.");
+      expect(copyYamlBtn()?.textContent).toBe("Copy YAML");
     });
 
     // Reset to success status so the undefined-clipboard assertion proves that branch executes.
     setClipboardMock({ writeText });
-    findButton(container, "Copy YAML")?.click();
+    copyYamlBtn()?.click();
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Copied YAML snippet to clipboard.");
     });
 
     // Missing clipboard API degrades gracefully too.
     setClipboardMock(undefined);
-    findButton(container, "Copy YAML")?.click();
+    copyYamlBtn()?.click();
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Could not copy automatically.");
       expect(container.textContent).not.toContain("Copied YAML snippet to clipboard.");
@@ -2025,6 +2029,66 @@ describe("CacheView", () => {
     );
     expect(yamlRegion?.getAttribute("tabindex")).toBe("0");
     expect(yamlRegion?.querySelector("pre code")?.textContent).toContain("categorizer:");
+  });
+
+  it("flips Copy YAML button to Copied! with check icon and reverts after 2.5s without leaking timers on unmount", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async () => {});
+    setClipboardMock({ writeText });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/cache?limit=200") {
+          return jsonResponse(sampleCacheList);
+        }
+        if (url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+          return jsonResponse(sampleSuggestions);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+
+    try {
+      const container = mountCacheApp();
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("2% Milk 1/2 Gal");
+      });
+
+      openTab(container, "Rule Suggestions");
+      await vi.waitFor(() => {
+        expect(container.querySelector("pre code")?.textContent).toContain("sparkling water");
+      });
+
+      const copyBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Copy YAML"]');
+      expect(copyBtn?.textContent).toBe("Copy YAML");
+
+      copyBtn?.click();
+      await vi.waitFor(() => {
+        expect(copyBtn?.textContent).toContain("Copied!");
+        expect(copyBtn?.classList.contains("cache-copy-btn-copied")).toBe(true);
+        expect(copyBtn?.querySelector(".cache-copy-icon")).not.toBeNull();
+      });
+
+      // Reverts cleanly after 2500ms.
+      await vi.advanceTimersByTimeAsync(2500);
+      flush();
+      expect(copyBtn?.textContent).toBe("Copy YAML");
+      expect(copyBtn?.classList.contains("cache-copy-btn-copied")).toBe(false);
+
+      // Clicking again and unmounting clears pending timer immediately.
+      copyBtn?.click();
+      await vi.waitFor(() => {
+        expect(copyBtn?.textContent).toContain("Copied!");
+      });
+      expect(vi.getTimerCount()).toBe(1);
+      dispose?.();
+      dispose = undefined;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

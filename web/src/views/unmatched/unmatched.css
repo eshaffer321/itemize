@@ -4,6 +4,17 @@
   gap: 1.35rem;
 }
 
+.unmatched-notice-ok {
+  margin: 0;
+  padding: 0.65rem 0.9rem;
+  border: 1px solid var(--ok-border);
+  border-radius: var(--radius-md);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+  font-size: var(--text-sm);
+  font-weight: 560;
+}
+
 .unmatched-confirm {
   flex-direction: column;
   align-items: stretch;

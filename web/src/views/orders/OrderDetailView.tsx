@@ -166,10 +166,30 @@ type AuditTabId = "txns" | "ledgers" | "attempts";
 
 const AUDIT_TABS: readonly AuditTabId[] = ["txns", "ledgers", "attempts"];
 
+function normalizeCategoryKey(raw: string | undefined): string {
+  return (raw ?? "").trim().toLowerCase();
+}
+
+function itemMatchesCategory(item: ItemResponse, selectedCategory: string): boolean {
+  const target = normalizeCategoryKey(selectedCategory);
+  if (!target) {
+    return false;
+  }
+  return (
+    normalizeCategoryKey(item.category) === target ||
+    normalizeCategoryKey(item.category_id) === target
+  );
+}
+
 export function OrderDetailView(props: { params: Record<string, string> }) {
   const orderId = () => props.params.id ?? "";
   const [auditTab, setAuditTab] = createSignal<AuditTabId>("txns");
+  const [selectedCategory, setSelectedCategory] = createSignal<string | null>(null);
   const auditTabRefs = new Map<AuditTabId, HTMLButtonElement>();
+
+  function toggleCategoryFilter(categoryName: string) {
+    setSelectedCategory((cur) => (cur === categoryName ? null : categoryName));
+  }
 
   function handleAuditTabKeyDown(e: KeyboardEvent, currentIndex: number) {
     let nextIndex = -1;
@@ -251,6 +271,10 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
         if (undoBusy() === null) {
           setConfirmingUndo(false);
         }
+        return true;
+      }
+      if (selectedCategory() !== null) {
+        setSelectedCategory(null);
         return true;
       }
       return false;
@@ -696,6 +720,8 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                   </div>
                   <SplitBar
                     segments={orderSplitSegments()}
+                    selectedCategory={selectedCategory()}
+                    onSelectCategory={(cat) => setSelectedCategory(cat)}
                     label={`Category split allocation for ${o().order_id}`}
                   />
                 </div>
@@ -705,7 +731,26 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
             <div class="order-folio-grid">
               <div class="order-folio-main">
                 <section class="detail-section" aria-labelledby="order-items-heading">
-                  <h3 id="order-items-heading">Items ({o().items?.length ?? 0})</h3>
+                  <div class="order-items-head">
+                    <h3 id="order-items-heading">Items ({o().items?.length ?? 0})</h3>
+                    <Show when={selectedCategory()}>
+                      {(cat) => (
+                        <div class="order-category-filter-chip" role="status">
+                          <span>
+                            Showing: <strong>{cat()}</strong>
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <button
+                            type="button"
+                            class="order-filter-clear-btn"
+                            onClick={() => setSelectedCategory(null)}
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      )}
+                    </Show>
+                  </div>
                   <Show when={overrideNotice()}>
                     {(msg) => (
                       <p role="status" class="ok-banner">
@@ -768,8 +813,21 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                           <For each={o().items ?? []}>
                             {(item, idx) => {
                               const isEditing = createMemo(() => editingItemIdx() === idx());
+                              const isHighlighted = createMemo(() => {
+                                const cat = selectedCategory();
+                                return cat !== null && itemMatchesCategory(item, cat);
+                              });
+                              const isDimmed = createMemo(() => {
+                                const cat = selectedCategory();
+                                return cat !== null && !itemMatchesCategory(item, cat);
+                              });
                               return (
-                                <tr>
+                                <tr
+                                  class={{
+                                    "order-item-row-highlighted": isHighlighted(),
+                                    "order-item-row-dimmed": isDimmed(),
+                                  }}
+                                >
                                   <td class="order-item-cell">
                                     <span class="order-item-name">{item.name}</span>
                                     <Show when={item.sku}>
@@ -1316,27 +1374,39 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
                   >
                     <ul class="order-splits-list">
                       <For each={o().splits ?? []}>
-                        {(split) => (
-                          <li class="order-split-row">
-                            <div class="order-split-row-main">
-                              <span class="order-split-cat">
-                                {split.category_name || split.category_id}
-                              </span>
-                              <span class="order-split-amt tabular">
-                                {formatCurrency(split.amount)}
-                              </span>
-                            </div>
-                            <div class="order-split-row-sub">
-                              <span class="meta-label tabular">
-                                {split.items?.length ?? 0}{" "}
-                                {(split.items?.length ?? 0) === 1 ? "item" : "items"}
-                              </span>
-                              <Show when={split.notes}>
-                                {(notes) => <span class="meta-label">{notes()}</span>}
-                              </Show>
-                            </div>
-                          </li>
-                        )}
+                        {(split) => {
+                          const label = () => split.category_name || split.category_id;
+                          const isSelected = createMemo(() => selectedCategory() === label());
+                          return (
+                            <li class="order-split-row">
+                              <button
+                                type="button"
+                                class={[
+                                  "order-split-btn",
+                                  { "order-split-btn-active": isSelected() },
+                                ]}
+                                aria-pressed={isSelected() ? "true" : "false"}
+                                onClick={() => toggleCategoryFilter(label())}
+                              >
+                                <div class="order-split-row-main">
+                                  <span class="order-split-cat">{label()}</span>
+                                  <span class="order-split-amt tabular">
+                                    {formatCurrency(split.amount)}
+                                  </span>
+                                </div>
+                                <div class="order-split-row-sub">
+                                  <span class="meta-label tabular">
+                                    {split.items?.length ?? 0}{" "}
+                                    {(split.items?.length ?? 0) === 1 ? "item" : "items"}
+                                  </span>
+                                  <Show when={split.notes}>
+                                    {(notes) => <span class="meta-label">{notes()}</span>}
+                                  </Show>
+                                </div>
+                              </button>
+                            </li>
+                          );
+                        }}
                       </For>
                     </ul>
                   </Show>

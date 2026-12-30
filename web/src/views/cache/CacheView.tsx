@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, isUnauthorizedError } from "../../api";
 import { ConfidencePill } from "../../components/ConfidencePill";
 import { EmptyLedgerState } from "../../components/EmptyLedgerState";
+import { StatusIcon } from "../../components/Icons";
 import { LoadingSkeleton } from "../../components/LoadingSkeleton";
 import { ScrollRegion } from "../../components/ScrollRegion";
 import { badgeClassToTone, StatusBadge } from "../../components/StatusBadge";
@@ -60,6 +61,7 @@ const MAX_LEARN_DAYS = 365;
 const DEFAULT_SUGGEST_MIN_HITS = 2;
 const DEFAULT_SUGGEST_LIMIT = 25;
 const MAX_SUGGEST_LIMIT = 200;
+const COPY_FEEDBACK_MS = 2500;
 
 function parseBoundedInt(
   raw: string,
@@ -171,6 +173,7 @@ export function CacheView() {
   const [suggestError, setSuggestError] = createSignal<string | null>(null);
   const [suggestUnavailable, setSuggestUnavailable] = createSignal<string | null>(null);
   const [copyStatus, setCopyStatus] = createSignal<{ ok: boolean; message: string } | null>(null);
+  const [copiedFeedback, setCopiedFeedback] = createSignal(false);
 
   let disposed = false;
   let cacheDirty = false;
@@ -183,7 +186,15 @@ export function CacheView() {
   let learnController: AbortController | undefined;
   let suggestSeq = 0;
   let suggestController: AbortController | undefined;
+  let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
   const tabRefs = new Map<CacheTabId, HTMLButtonElement>();
+
+  function clearCopyFeedbackTimer() {
+    if (copyResetTimer !== undefined) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = undefined;
+    }
+  }
 
   // Propagate 401 unauthorized from any action to App's enclosing <Errored>.
   const authGuard = createMemo(() => {
@@ -398,6 +409,8 @@ export function CacheView() {
     setSuggestLoading(true);
     setSuggestError(null);
     setSuggestUnavailable(null);
+    clearCopyFeedbackTimer();
+    setCopiedFeedback(false);
     setCopyStatus(null);
     try {
       const res = await suggestRules({ min_hits: minHits, limit }, controller.signal);
@@ -448,6 +461,8 @@ export function CacheView() {
     suggestSeq += 1;
     setSuggestLoading(false);
     setSuggestData(null);
+    clearCopyFeedbackTimer();
+    setCopiedFeedback(false);
     setCopyStatus(null);
     if (activeTab() === "rules") {
       const parsed = parseSuggestDrafts();
@@ -502,6 +517,7 @@ export function CacheView() {
       // Aborting an in-flight apply on unmount cannot roll back proposals already committed.
       learnController?.abort();
       suggestController?.abort();
+      clearCopyFeedbackTimer();
       offEscape();
     };
   });
@@ -863,10 +879,20 @@ export function CacheView() {
         return;
       }
       setCopyStatus({ ok: true, message: "Copied YAML snippet to clipboard." });
+      setCopiedFeedback(true);
+      clearCopyFeedbackTimer();
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = undefined;
+        if (!disposed) {
+          setCopiedFeedback(false);
+        }
+      }, COPY_FEEDBACK_MS);
     } catch {
       if (disposed) {
         return;
       }
+      clearCopyFeedbackTimer();
+      setCopiedFeedback(false);
       setCopyStatus({
         ok: false,
         message: "Could not copy automatically. Select the YAML snippet and copy it manually.",
@@ -1690,10 +1716,18 @@ export function CacheView() {
                     </h3>
                     <button
                       type="button"
-                      class="btn-secondary"
+                      class={[
+                        "btn-secondary",
+                        "cache-copy-btn",
+                        { "cache-copy-btn-copied": copiedFeedback() },
+                      ]}
+                      aria-label="Copy YAML"
                       onClick={() => void handleCopyYaml()}
                     >
-                      Copy YAML
+                      <Show when={copiedFeedback()} fallback="Copy YAML">
+                        <StatusIcon tone="ok" class="cache-copy-icon" />
+                        <span>Copied!</span>
+                      </Show>
                     </button>
                   </div>
                   <Show when={copyStatus()}>

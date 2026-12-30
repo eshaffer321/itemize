@@ -601,7 +601,7 @@ export function UnmatchedView() {
 
       <Show when={actionNotice()}>
         {(msg) => (
-          <p role="status" class="notice-banner">
+          <p role="status" class="notice-banner unmatched-notice-ok">
             {msg()}
           </p>
         )}
